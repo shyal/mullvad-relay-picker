@@ -50,7 +50,7 @@ impl Link {
             None,
             TUNNEL_INDEX.fetch_add(1, Ordering::Relaxed),
             None,
-        )?;
+        );
         let mut link = Link {
             udp,
             wireguard: Box::new(wireguard),

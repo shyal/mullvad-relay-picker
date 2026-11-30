@@ -6,7 +6,7 @@ description = "Find the fastest Mullvad relay and select it"
 
 [dependencies]
 base64 = "0.22"
-boringtun = "0.6"
+boringtun = "0.7"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
