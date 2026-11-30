@@ -45,13 +45,11 @@ jobs:
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
-
-  widget:
-    name: Menu bar widget (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Build the app bundle
+      # The menu bar widget is a step of this job, not a job of its own: GitHub
+      # has few macOS machines, and a second macOS job waited so long for one
+      # that the run failed with no step started.
+      - name: Menu bar widget
+        if: runner.os == 'macOS'
         run: |
           swiftc --version
           sh widget/build.sh
@@ -65,7 +63,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Syntax
         run: |
-          for script in tests/*.sh widget/build.sh; do
+          for script in tests/*.sh widget/build.sh docs/screenshots.sh; do
             sh -n "$script" && echo "$script: valid"
           done
 
