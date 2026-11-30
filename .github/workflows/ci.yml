@@ -1,0 +1,67 @@
+name: CI
+
+# Unit tests and builds. The tests that open real tunnels (tests/macos.sh and
+# tests/container.sh) are not here: they need a Mullvad account and the
+# Mullvad app.
+
+on:
+  push:
+    branches: [dev, master]
+  pull_request:
+
+# Read the code, and nothing more.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    # GitHub's own machines only. This repo is public, so no job runs on a
+    # self-hosted runner.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+          rustc --version
+      - name: Format
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --release --locked
+
+  widget:
+    name: Menu bar widget (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the app bundle
+        run: |
+          swiftc --version
+          sh widget/build.sh
+          test -x widget/build/RelayBar.app/Contents/MacOS/RelayBar
+          plutil -lint widget/build/RelayBar.app/Contents/Info.plist
+
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Syntax
+        run: |
+          for script in tests/*.sh widget/build.sh; do
+            sh -n "$script" && echo "$script: valid"
+          done
