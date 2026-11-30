@@ -2,6 +2,9 @@
 
 # mullvad-relay-picker
 
+[![CI](https://github.com/shyal/mullvad-relay-picker/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/shyal/mullvad-relay-picker/actions/workflows/ci.yml)
+![Platform: macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blue)
+
 My Mullvad VPN was the slowest component in my fibre internet setup. Everyday
 browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it could
 be disruptive. So I decided to write a little app that regularly pings and
