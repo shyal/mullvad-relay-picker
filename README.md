@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/shyal/mullvad-relay-picker/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/shyal/mullvad-relay-picker/actions/workflows/ci.yml)
 ![Platform: macOS and Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 My Mullvad VPN was the slowest component in my fibre internet setup. Everyday
 browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it could
@@ -135,3 +136,7 @@ container tests the Linux form.
 - `~/.config/mullvad-relay-picker/key.json`: the key of this program
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests
 - The relay list is the one that the Mullvad app stores on disk.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
