@@ -11,6 +11,10 @@ browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it cou
 be disruptive. So I decided to write a little app that regularly pings and
 benchmarks nearby relays for transfer speeds, and picks the fastest one.
 
+<img src="docs/screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 9 ms. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays as bars, and the last relay change.">
+
+*The menu bar item, with synthetic data for a user in Singapore. See [History page and menu bar item](#history-page-and-menu-bar-item).*
+
 The program is `mullvad-relay-picker`.
 
 The tests run in WireGuard tunnels inside this program (`boringtun` + `smoltcp`).
@@ -63,6 +67,28 @@ with a test (low result preferred). The set of tested relays grows slowly.
 A relay that is better than the current relay in the small test gets the full
 test, together with the current relay. Mullvad changes to it only if its score
 is below 0.8 of the current score, because each change breaks open connections.
+
+## History page and menu bar item
+
+```
+target/release/mullvad-relay-picker ui        # the history page at http://127.0.0.1:8765
+sh widget/build.sh                            # macOS: the menu bar item, widget/build/RelayBar.app
+```
+
+The page shows the tests of each relay, the relay changes, and the relays that
+`watch` refused. Only this computer can open it.
+
+![The history page: four summary tiles, three charts of the tests of the current relay, a table of all relays, and a list of relay changes.](docs/screenshot-dashboard.png)
+
+The menu bar item reads the data of the page, so the `ui` command must run. In
+the bar it shows a small graph of the last 2 hours of the current relay, the
+city code, and the newest small test. A red bar is a test with no handshake.
+The picture at the top of this page shows it with its menu open.
+
+The pictures show synthetic data for a user in Singapore, not a real history.
+The desktop around the menu bar item is a drawing.
+`sh docs/screenshots.sh` makes them again from `docs/demo-data.py`. It needs
+macOS, python3, and Chrome, Chromium, Brave or Edge.
 
 ## Handshake limit
 

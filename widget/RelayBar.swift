@@ -1,21 +1,30 @@
 // The menu bar item of the mullvad-relay-picker program.
 //
-// In the bar: the city code of the current relay and its newest small-test
-// time, for example "MNL 13 ms". On a click: the current relay, a chart of its
-// recent small tests, the best relays, the last relay change, and a link to the
-// full history page.
+// In the bar: a small graph of the recent small tests of the current relay, one
+// bar for each 6 minutes of the last 2 hours, and next to it the city code of
+// the relay above its newest small-test time. A red bar is a test with no
+// handshake. On a click: the current relay with its newest time, a chart of its
+// recent small tests, the best relays as bars, the last relay change, and a
+// link to the full history page.
 //
 // The data comes from the `mullvad-relay-picker ui` job at http://127.0.0.1:8765/data.json.
+// `--data <address>` reads the data from a different address.
 // This program only reads. It does not change Mullvad.
 
 import AppKit
 
-let dataURL = URL(string: "http://127.0.0.1:8765/data.json")!
+let dataURL: URL = {
+    let args = CommandLine.arguments
+    if let flag = args.firstIndex(of: "--data"), flag + 1 < args.count, let url = URL(string: args[flag + 1]) { return url }
+    return URL(string: "http://127.0.0.1:8765/data.json")!
+}()
 let pageURL = URL(string: "http://127.0.0.1:8765/")!
 /// Seconds between two reads of the data.
 let refreshSeconds = 60.0
 /// The chart shows the small tests of this many seconds.
 let chartSeconds = 2.0 * 3600
+/// The graph in the bar has this many bars for the same time.
+let barBuckets = 20
 /// Rows in the list of best relays.
 let bestRows = 8
 /// A relay below this part of the median download speed is not in the list of
@@ -153,26 +162,154 @@ final class ChartView: NSView {
         first.draw(at: NSPoint(x: plot.minX, y: 1), withAttributes: ink)
         last.draw(at: NSPoint(x: plot.maxX - last.size(withAttributes: ink).width, y: 1), withAttributes: ink)
 
-        let line = NSBezierPath()
-        line.lineWidth = 2
-        line.lineJoinStyle = .round
-        line.lineCapStyle = .round
-        var pen = false
+        // Each run of tests with a handshake is one line, with a fill below it.
+        var runs: [[NSPoint]] = [[]]
         for p in points {
-            guard let ms = p.ms else { pen = false; continue }
-            let at = NSPoint(x: x(p.at), y: y(ms))
-            if pen { line.line(to: at) } else { line.move(to: at) }
-            pen = true
+            if let ms = p.ms { runs[runs.count - 1].append(NSPoint(x: x(p.at), y: y(ms))) } else { runs.append([]) }
         }
-        NSColor.systemBlue.setStroke()
-        line.stroke()
-        // The newest test has a dot, so one test alone is visible too.
-        if let end = points.last(where: { $0.ms != nil }), let ms = end.ms {
-            let dot = NSBezierPath(ovalIn: NSRect(x: x(end.at) - 3.5, y: y(ms) - 3.5, width: 7, height: 7))
-            NSColor.systemBlue.setFill()
-            dot.fill()
+        let fill = NSGradient(starting: NSColor.systemBlue.withAlphaComponent(0.35), ending: NSColor.systemBlue.withAlphaComponent(0.03))
+        for run in runs where run.count > 1 {
+            let area = NSBezierPath()
+            area.move(to: NSPoint(x: run[0].x, y: plot.minY))
+            run.forEach { area.line(to: $0) }
+            area.line(to: NSPoint(x: run[run.count - 1].x, y: plot.minY))
+            area.close()
+            fill?.draw(in: area, angle: -90)
+            let line = NSBezierPath()
+            line.lineWidth = 1.5
+            line.lineJoinStyle = .round
+            line.lineCapStyle = .round
+            line.move(to: run[0])
+            run.dropFirst().forEach { line.line(to: $0) }
+            NSColor.systemBlue.setStroke()
+            line.stroke()
+        }
+        // Each test has a dot, so one test alone is visible too. The newest dot is larger.
+        NSColor.systemBlue.setFill()
+        let dots = runs.flatMap { $0 }
+        for (i, at) in dots.enumerated() {
+            let r = i == dots.count - 1 ? 3.5 : 1.5
+            NSBezierPath(ovalIn: NSRect(x: at.x - r, y: at.y - r, width: 2 * r, height: 2 * r)).fill()
+        }
+        // A test with no handshake is a red mark on the bottom line.
+        NSColor.systemRed.setFill()
+        for p in points where p.ms == nil {
+            NSBezierPath(roundedRect: NSRect(x: x(p.at) - 1.5, y: plot.minY, width: 3, height: 9), xRadius: 1.5, yRadius: 1.5).fill()
         }
     }
+}
+
+/// One bar of the graph in the menu bar.
+enum Bucket {
+    case empty
+    case ms(Double)
+    case lost
+}
+
+/// The small tests in `count` equal parts of the time. A part with more than one
+/// test shows the slowest one. A test with no handshake has priority.
+func buckets(_ points: [(at: Double, ms: Double?)], from: Double, to: Double, count: Int) -> [Bucket] {
+    var out = [Bucket](repeating: .empty, count: count)
+    for p in points where p.at >= from && to > from {
+        let i = min(count - 1, Int((p.at - from) / (to - from) * Double(count)))
+        switch (out[i], p.ms) {
+        case (.lost, _): break
+        case (_, nil): out[i] = .lost
+        case (.ms(let old), let ms?): out[i] = .ms(max(old, ms))
+        case (.empty, let ms?): out[i] = .ms(ms)
+        }
+    }
+    return out
+}
+
+/// The picture in the menu bar: the graph, then two short lines of text.
+func barImage(graph: [Bucket], top: String, bottom: String) -> NSImage {
+    let barWidth = 2.0, gap = 1.0, graphHeight = 14.0, floorY = 4.0
+    let graphWidth = Double(graph.count) * (barWidth + gap) - gap
+    let topInk: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9, weight: .semibold), .foregroundColor: NSColor.labelColor]
+    let bottomInk: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular), .foregroundColor: NSColor.labelColor]
+    let textWidth = ceil(max((top as NSString).size(withAttributes: topInk).width, (bottom as NSString).size(withAttributes: bottomInk).width))
+    let size = NSSize(width: graphWidth + 5 + textWidth, height: 22)
+    // The handler runs when the bar draws the picture, so the colors agree with a light or a dark bar.
+    return NSImage(size: size, flipped: false) { _ in
+        var highest = 1.0
+        for case .ms(let v) in graph { highest = max(highest, v) }
+        for (i, bucket) in graph.enumerated() {
+            let x = Double(i) * (barWidth + gap)
+            var height = 1.0
+            switch bucket {
+            case .empty: NSColor.tertiaryLabelColor.setFill()
+            case .ms(let v): NSColor.labelColor.setFill(); height = max(2, (v / highest * graphHeight).rounded())
+            case .lost: NSColor.systemRed.setFill(); height = graphHeight
+            }
+            NSRect(x: x, y: floorY, width: barWidth, height: height).fill()
+        }
+        (top as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 10.5), withAttributes: topInk)
+        (bottom as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 0.5), withAttributes: bottomInk)
+        return true
+    }
+}
+
+/// The top of the menu: a status dot, the relay, and its newest small-test time in large digits.
+final class HeaderView: NSView {
+    var relay = ""
+    var detail = ""
+    var connected = false
+    /// The newest small test: the time, or `nil` with `lost` for no handshake.
+    var value: String?
+    var lost = false
+
+    override func draw(_ dirtyRect: NSRect) {
+        (connected ? NSColor.systemGreen : NSColor.tertiaryLabelColor).setFill()
+        NSBezierPath(ovalIn: NSRect(x: 16, y: 28, width: 9, height: 9)).fill()
+        styled(relay, size: 15, weight: .semibold).draw(at: NSPoint(x: 31, y: 23))
+        styled(detail, size: 11, dim: true).draw(at: NSPoint(x: 16, y: 6))
+        if lost {
+            let text = NSAttributedString(string: "no answer", attributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.systemRed])
+            text.draw(at: NSPoint(x: bounds.width - 16 - text.size().width, y: 24))
+        } else if let value = value {
+            let unit = styled("ms", size: 11, dim: true)
+            let digits = styled(value, size: 26, weight: .light, digits: true)
+            let unitX = bounds.width - 16 - unit.size().width
+            unit.draw(at: NSPoint(x: unitX, y: 18))
+            digits.draw(at: NSPoint(x: unitX - 3 - digits.size().width, y: 13))
+        }
+    }
+}
+
+/// The best relays, one row each: the name, a bar for the score, the score, and the download speed.
+/// A shorter bar is a better score. The current relay is bold and has a blue bar.
+final class RankView: NSView {
+    static let rowHeight: CGFloat = 19
+    var rows: [(relay: String, score: Double, mbps: Double, current: Bool)] = []
+
+    override func draw(_ dirtyRect: NSRect) {
+        let longest = max(rows.map { $0.score }.max() ?? 1, 1)
+        let track = NSRect(x: 122, y: 0, width: bounds.width - 122 - 126, height: 6)
+        for (i, row) in rows.enumerated() {
+            let y = bounds.height - CGFloat(i + 1) * RankView.rowHeight
+            let name = NSAttributedString(string: row.relay, attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: row.current ? .bold : .regular), .foregroundColor: NSColor.labelColor])
+            name.draw(at: NSPoint(x: 16, y: y + 3))
+            let slot = track.offsetBy(dx: 0, dy: y + 6.5)
+            NSColor.quaternaryLabelColor.setFill()
+            NSBezierPath(roundedRect: slot, xRadius: 3, yRadius: 3).fill()
+            var bar = slot
+            bar.size.width = max(6, slot.width * row.score / longest)
+            (row.current ? NSColor.systemBlue : NSColor.secondaryLabelColor).setFill()
+            NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
+            let score = styled("\(whole(row.score)) ms", size: 11, weight: row.current ? .semibold : .regular, digits: true)
+            score.draw(at: NSPoint(x: bounds.width - 74 - score.size().width, y: y + 3))
+            let mbps = styled("\(whole(row.mbps)) Mbps", size: 10, dim: true, digits: true)
+            mbps.draw(at: NSPoint(x: bounds.width - 16 - mbps.size().width, y: y + 3.5))
+        }
+    }
+}
+
+func viewRow(_ view: NSView) -> NSMenuItem {
+    let item = NSMenuItem()
+    item.view = view
+    return item
 }
 
 /// Lines of text in a menu, with the left margin of a menu item.
@@ -198,8 +335,88 @@ func styled(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular
 
 // MARK: - App
 
+/// The top and the bottom line of the text in the bar, and the graph next to them.
+func barContent(_ history: History?, problem: String?) -> (graph: [Bucket], top: String, bottom: String) {
+    let none = [Bucket](repeating: .empty, count: barBuckets)
+    guard problem == nil, let h = history else { return (none, "VPN", "?") }
+    guard let relay = h.connected else { return (none, "VPN", "off") }
+    let now = Date().timeIntervalSince1970
+    let graph = buckets(h.smallTests(of: relay, since: now - chartSeconds), from: now - chartSeconds, to: now, count: barBuckets)
+    let newest = h.smallTests(of: relay, since: 0).last
+    if let newest = newest, let ms = newest.ms { return (graph, cityCode(relay), "\(whole(ms)) ms") }
+    return (graph, cityCode(relay), newest != nil ? "no answer" : "-")
+}
+
+/// The rows of the menu above "Open the full history".
+func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuItem] {
+    guard let h = history, problem == nil else {
+        return [
+            textRow(styled("No data from the mullvad-relay-picker ui job.", weight: .semibold), width: width),
+            textRow(styled(problem ?? "The first read is not complete.", size: 11, dim: true), width: width),
+        ]
+    }
+    var rows: [NSMenuItem] = []
+    let now = Date().timeIntervalSince1970
+
+    // The current relay, its newest small test, and its newest full test.
+    let relay = h.current
+    let city = relay.flatMap { h.cities[$0] }.flatMap { $0 == "-" ? nil : $0 }
+    let header = HeaderView(frame: NSRect(x: 0, y: 0, width: width, height: 46))
+    header.relay = relay ?? "No relay is selected"
+    header.connected = h.connected != nil
+    header.detail = [city, h.connected != nil ? "Mullvad is connected" : "Mullvad is not connected"].compactMap { $0 }.joined(separator: " - ")
+    if let relay = h.connected, let newest = h.smallTests(of: relay, since: 0).last {
+        header.value = newest.ms.map(whole)
+        header.lost = newest.ms == nil
+    }
+    rows.append(viewRow(header))
+    if let relay = relay, let test = h.tests.last(where: { $0.relay == relay && !$0.failed }) {
+        let line = "Last full test: score \(whole(test.score)) ms, \(whole(test.mbps)) Mbps, \(ago(test.at))"
+        rows.append(textRow(styled(line, size: 11, dim: true, digits: true), width: width))
+    }
+
+    // The small tests of the current relay.
+    if let relay = relay {
+        rows.append(.separator())
+        rows.append(textRow(styled("Small tests of this relay, ms, last 2 hours", size: 11, dim: true), width: width))
+        let chart = ChartView(frame: NSRect(x: 0, y: 0, width: width, height: 96))
+        chart.from = now - chartSeconds
+        chart.to = now
+        chart.points = h.smallTests(of: relay, since: now - chartSeconds)
+        rows.append(viewRow(chart))
+        let lost = chart.points.filter { $0.ms == nil }.count
+        if lost > 0 {
+            rows.append(textRow(styled("\(lost) of \(chart.points.count) tests had no handshake. A red mark shows each one.", size: 11, dim: true), width: width))
+        }
+    }
+
+    // The best relays.
+    let ranking = h.ranking()
+    if !ranking.isEmpty {
+        rows.append(.separator())
+        rows.append(textRow(styled("Best relays: median score of the full tests. A shorter bar is better. Bold is the current relay.", size: 11, dim: true), width: width))
+        let shown = ranking.prefix(bestRows)
+        let rank = RankView(frame: NSRect(x: 0, y: 0, width: width, height: CGFloat(shown.count) * RankView.rowHeight + 2))
+        rank.rows = shown.map { ($0.relay, $0.score, $0.mbps, $0.relay == relay) }
+        rows.append(viewRow(rank))
+        if ranking.count > bestRows {
+            rows.append(textRow(styled("and \(ranking.count - bestRows) more in the full history", size: 11, dim: true), width: width))
+        }
+    }
+
+    // The last relay change.
+    rows.append(.separator())
+    if let change = h.events.last(where: { $0.kind == "change" }) {
+        let line = "Last change: \(change.from ?? "?") to \(change.relay), by \(change.by ?? "?"), \(ago(change.at))"
+        rows.append(textRow(styled(line, size: 11, dim: true), width: width))
+    } else {
+        rows.append(textRow(styled("No relay change is in the history.", size: 11, dim: true), width: width))
+    }
+    return rows
+}
+
 final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    let width: CGFloat = 300
+    let width: CGFloat = 320
     var item: NSStatusItem!
     var history: History?
     var problem: String?
@@ -208,8 +425,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         // With a saved name, macOS keeps the place that the user gives the item (Cmd-drag).
         item.autosaveName = "com.orb.vpn-bar"
-        item.button?.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        item.button?.title = "VPN ..."
+        item.button?.imagePosition = .imageOnly
+        showBar()
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
@@ -219,7 +436,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        build(menu)
+        menu.removeAllItems()
+        menuRows(history, problem: problem, width: width).forEach { menu.addItem($0) }
+        menu.addItem(.separator())
+        let open = NSMenuItem(title: "Open the full history", action: #selector(openPage), keyEquivalent: "")
+        open.target = self
+        menu.addItem(open)
+        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         load()
     }
 
@@ -236,97 +459,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 } else {
                     self.problem = error?.localizedDescription ?? "The data is not valid."
                 }
-                self.showTitle()
+                self.showBar()
             }
         }.resume()
     }
 
-    /// The text in the bar.
-    func showTitle() {
-        guard problem == nil, let h = history else { item.button?.title = "VPN ?"; return }
-        guard let relay = h.connected else { item.button?.title = "VPN off"; return }
-        let newest = h.smallTests(of: relay, since: 0).last
-        if let newest = newest, let ms = newest.ms {
-            item.button?.title = "\(cityCode(relay)) \(whole(ms)) ms"
-        } else if newest != nil {
-            item.button?.title = "\(cityCode(relay)) no answer"
-        } else {
-            item.button?.title = cityCode(relay)
-        }
-    }
-
-    func build(_ menu: NSMenu) {
-        menu.removeAllItems()
-        defer {
-            menu.addItem(.separator())
-            let open = NSMenuItem(title: "Open the full history", action: #selector(openPage), keyEquivalent: "")
-            open.target = self
-            menu.addItem(open)
-            menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        }
-        guard let h = history, problem == nil else {
-            menu.addItem(textRow(styled("No data from the mullvad-relay-picker ui job.", weight: .semibold), width: width))
-            menu.addItem(textRow(styled(problem ?? "The first read is not complete.", size: 11, dim: true), width: width))
-            return
-        }
-
-        // The current relay and its newest full test.
-        let relay = h.current
-        let city = relay.flatMap { h.cities[$0] }.flatMap { $0 == "-" ? nil : $0 }
-        let state = h.connected != nil ? "Mullvad is connected" : "Mullvad is not connected"
-        menu.addItem(textRow(styled(relay ?? "No relay is selected", size: 15, weight: .semibold), width: width))
-        menu.addItem(textRow(styled([city, state].compactMap { $0 }.joined(separator: " - "), size: 11, dim: true), width: width))
-        if let relay = relay, let test = h.tests.last(where: { $0.relay == relay && !$0.failed }) {
-            let line = "Last full test: score \(whole(test.score)) ms, \(whole(test.mbps)) Mbps, \(ago(test.at))"
-            menu.addItem(textRow(styled(line, size: 11, dim: true, digits: true), width: width))
-        }
-
-        // The small tests of the current relay.
-        if let relay = relay {
-            menu.addItem(.separator())
-            menu.addItem(textRow(styled("Small tests of this relay, ms, last 2 hours", size: 11, dim: true), width: width))
-            let now = Date().timeIntervalSince1970
-            let chart = ChartView(frame: NSRect(x: 0, y: 0, width: width, height: 84))
-            chart.from = now - chartSeconds
-            chart.to = now
-            chart.points = h.smallTests(of: relay, since: now - chartSeconds)
-            let row = NSMenuItem()
-            row.view = chart
-            menu.addItem(row)
-            let lost = chart.points.filter { $0.ms == nil }.count
-            if lost > 0 {
-                menu.addItem(textRow(styled("\(lost) of \(chart.points.count) tests had no handshake. A gap in the line shows each one.", size: 11, dim: true), width: width))
-            }
-        }
-
-        // The best relays.
-        let ranking = h.ranking()
-        if !ranking.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(textRow(styled("Best relays: median score of the full tests. Bold is the current relay.", size: 11, dim: true), width: width))
-            for row in ranking.prefix(bestRows) {
-                let name = row.relay.padding(toLength: 15, withPad: " ", startingAt: 0)
-                let score = String(repeating: " ", count: max(0, 5 - whole(row.score).count)) + whole(row.score)
-                let mbps = String(repeating: " ", count: max(0, 4 - whole(row.mbps).count)) + whole(row.mbps)
-                // One line for each relay. The current relay is bold; a longer row breaks into two lines.
-                let text = NSAttributedString(
-                    string: "\(name)\(score) ms \(mbps) Mbps",
-                    attributes: [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: row.relay == relay ? .semibold : .regular), .foregroundColor: NSColor.labelColor])
-                menu.addItem(textRow(text, width: width))
-            }
-            if ranking.count > bestRows {
-                menu.addItem(textRow(styled("and \(ranking.count - bestRows) more in the full history", size: 11, dim: true), width: width))
-            }
-        }
-
-        // The last relay change.
-        menu.addItem(.separator())
-        if let change = h.events.last(where: { $0.kind == "change" }) {
-            let line = "Last change: \(change.from ?? "?") to \(change.relay), by \(change.by ?? "?"), \(ago(change.at))"
-            menu.addItem(textRow(styled(line, size: 11, dim: true), width: width))
-        } else {
-            menu.addItem(textRow(styled("No relay change is in the history.", size: 11, dim: true), width: width))
-        }
+    /// The picture in the bar. VoiceOver and the tooltip get the same data as text.
+    func showBar() {
+        let content = barContent(history, problem: problem)
+        item.button?.image = barImage(graph: content.graph, top: content.top, bottom: content.bottom)
+        item.button?.toolTip = "\(content.top) \(content.bottom)"
+        item.button?.setAccessibilityLabel("\(content.top) \(content.bottom)")
     }
 
     @objc func openPage() {
@@ -334,13 +477,26 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-// `--dump` prints the data that the menu shows, as text, and stops. It makes no menu bar item.
-if CommandLine.arguments.contains("--dump") {
+func readHistory() -> History {
     guard let data = try? Data(contentsOf: dataURL), let json = try? JSONSerialization.jsonObject(with: data),
           let h = History(json: json) else {
         print("no data from \(dataURL)")
         exit(1)
     }
+    return h
+}
+
+func writePNG(_ rep: NSBitmapImageRep, to path: String) {
+    guard let png = rep.representation(using: .png, properties: [:]), (try? png.write(to: URL(fileURLWithPath: path))) != nil else {
+        print("cannot write \(path)")
+        exit(1)
+    }
+    print("wrote \(path)")
+}
+
+// `--dump` prints the data that the menu shows, as text, and stops. It makes no menu bar item.
+if CommandLine.arguments.contains("--dump") {
+    let h = readHistory()
     let now = Date().timeIntervalSince1970
     print("current: \(h.current ?? "none") | connected: \(h.connected != nil)")
     if let relay = h.current {
@@ -355,6 +511,131 @@ if CommandLine.arguments.contains("--dump") {
     }
     print("relays in the ranking: \(h.ranking().count) | failed tests: \(h.tests.filter { $0.failed && $0.relay != "direct" }.count)")
     print("last change: \(h.events.last(where: { $0.kind == "change" }).map { "\($0.from ?? "?") to \($0.relay)" } ?? "none")")
+    exit(0)
+}
+
+// `--snapshot <directory>` draws widget.png and stops. It makes no menu bar item.
+// The picture is the top right corner of an invented macOS desktop, at 2x and in the
+// dark appearance: a wallpaper of colors, a menu bar with the item in it, and the open menu.
+if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < CommandLine.arguments.count {
+    let directory = CommandLine.arguments[flag + 1]
+    let h = readHistory()
+    _ = NSApplication.shared
+    let width: CGFloat = 320
+    let dark = NSAppearance(named: .darkAqua)!
+    let bitmap = { (size: NSSize) -> NSBitmapImageRep in
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2), bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        rep.size = size
+        return rep
+    }
+    dark.performAsCurrentDrawingAppearance {
+        // The rows of the menu from the top down, on no background. A separator is a line.
+        var rows = menuRows(h, problem: nil, width: width)
+        rows += [.separator(), textRow(styled("Open the full history"), width: width), textRow(styled("Quit"), width: width)]
+        let views: [NSView] = rows.map { row in
+            if let view = row.view { return view }
+            let line = NSBox(frame: NSRect(x: 0, y: 0, width: width, height: 11))
+            line.boxType = .separator
+            return line
+        }
+        let page = NSView(frame: NSRect(x: 0, y: 0, width: width, height: views.reduce(10) { $0 + $1.frame.height }))
+        var top = page.frame.height - 5
+        for view in views {
+            top -= view.frame.height
+            view.frame.origin = NSPoint(x: view is NSBox ? 10 : 0, y: top)
+            if view is NSBox { view.frame.size.width = width - 20 }
+            page.addSubview(view)
+        }
+        let window = NSWindow(contentRect: page.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = dark
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        window.contentView = page
+        let pageRep = bitmap(page.frame.size)
+        page.cacheDisplay(in: page.bounds, to: pageRep)
+
+        let content = barContent(h, problem: nil)
+        let picture = barImage(graph: content.graph, top: content.top, bottom: content.bottom)
+        let barHeight: CGFloat = 24
+        let size = NSSize(width: 470, height: barHeight + 6 + page.frame.height + 44)
+        let rep = bitmap(size)
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        let all = NSRect(origin: .zero, size: size)
+
+        // The wallpaper: a slope of colors with three soft lights. It is not a picture from macOS.
+        let rgb = { (r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat) in NSColor(srgbRed: r, green: g, blue: b, alpha: a) }
+        NSGradient(colors: [rgb(0.10, 0.07, 0.30, 1), rgb(0.36, 0.14, 0.52, 1), rgb(0.86, 0.33, 0.42, 1), rgb(0.98, 0.66, 0.36, 1)])?.draw(in: all, angle: 35)
+        for (x, y, radius, color) in [(0.15, 0.25, 330.0, rgb(0.10, 0.45, 0.85, 0.55)), (0.95, 0.35, 300.0, rgb(1.0, 0.80, 0.45, 0.45)), (0.55, 0.95, 280.0, rgb(0.75, 0.25, 0.75, 0.40))] {
+            let center = NSPoint(x: size.width * x, y: size.height * y)
+            NSGradient(starting: color, ending: color.withAlphaComponent(0))?.draw(fromCenter: center, radius: 0, toCenter: center, radius: radius, options: [])
+        }
+
+        // The menu bar, from the right: the clock, three invented status marks, then the item.
+        let barY = size.height - barHeight
+        NSColor(white: 0, alpha: 0.38).setFill()
+        NSRect(x: 0, y: barY, width: size.width, height: barHeight).fill(using: .sourceOver)
+        let white = NSColor(white: 1, alpha: 0.92)
+        let clock = DateFormatter()
+        clock.dateFormat = "EEE d MMM  HH:mm"
+        let time = NSAttributedString(string: clock.string(from: Date()), attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: white])
+        var x = size.width - 14 - time.size().width
+        time.draw(at: NSPoint(x: x, y: barY + (barHeight - time.size().height) / 2))
+        let midY = barY + barHeight / 2
+        white.set()
+        // Two switches.
+        x -= 34
+        for (row, knob) in [(3.5, 4.0), (-3.5, 12.0)] {
+            let pill = NSBezierPath(roundedRect: NSRect(x: x, y: midY + row - 2.75, width: 16, height: 5.5), xRadius: 2.75, yRadius: 2.75)
+            pill.lineWidth = 1.2
+            pill.stroke()
+            NSBezierPath(ovalIn: NSRect(x: x + knob - 2.75, y: midY + row - 2.75, width: 5.5, height: 5.5)).fill()
+        }
+        // A battery.
+        x -= 44
+        NSColor(white: 1, alpha: 0.5).setStroke()
+        let shell = NSBezierPath(roundedRect: NSRect(x: x, y: midY - 5.5, width: 23, height: 11), xRadius: 3.2, yRadius: 3.2)
+        shell.lineWidth = 1
+        shell.stroke()
+        NSColor(white: 1, alpha: 0.5).setFill()
+        NSBezierPath(roundedRect: NSRect(x: x + 24.2, y: midY - 2, width: 1.6, height: 4), xRadius: 0.8, yRadius: 0.8).fill()
+        white.set()
+        NSBezierPath(roundedRect: NSRect(x: x + 2, y: midY - 3.5, width: 15, height: 7), xRadius: 1.6, yRadius: 1.6).fill()
+        // Radio waves.
+        x -= 36
+        for radius in [5.0, 9.0, 13.0] {
+            let wave = NSBezierPath()
+            wave.appendArc(withCenter: NSPoint(x: x + 9, y: midY - 6), radius: radius, startAngle: 48, endAngle: 132)
+            wave.lineWidth = 2
+            wave.lineCapStyle = .round
+            wave.stroke()
+        }
+        NSBezierPath(ovalIn: NSRect(x: x + 7.2, y: midY - 7.5, width: 3.6, height: 3.6)).fill()
+        // The item, with the light background of an item that has its menu open.
+        x -= 26 + picture.size.width
+        NSColor(white: 1, alpha: 0.2).setFill()
+        NSBezierPath(roundedRect: NSRect(x: x - 8, y: barY + 1, width: picture.size.width + 16, height: barHeight - 2), xRadius: 5, yRadius: 5).fill()
+        picture.draw(at: NSPoint(x: x, y: barY + 1), from: .zero, operation: .sourceOver, fraction: 1)
+
+        // The open menu below the item: a dark panel with a shadow, then the rows.
+        let panel = NSRect(x: x - 8, y: barY - 6 - page.frame.height, width: width, height: page.frame.height)
+        let shape = NSBezierPath(roundedRect: panel, xRadius: 9, yRadius: 9)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor(white: 0, alpha: 0.5)
+        shadow.shadowBlurRadius = 24
+        shadow.shadowOffset = NSSize(width: 0, height: -10)
+        shadow.set()
+        NSColor(srgbRed: 0.15, green: 0.14, blue: 0.17, alpha: 0.96).setFill()
+        shape.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSColor(white: 1, alpha: 0.16).setStroke()
+        shape.lineWidth = 1
+        shape.stroke()
+        pageRep.draw(in: panel, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
+        NSGraphicsContext.current = nil
+        writePNG(rep, to: directory + "/widget.png")
+    }
     exit(0)
 }
 

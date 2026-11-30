@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Synthetic history for the pictures in the README. Prints the JSON of /data.json.
+
+The data is invented: no test ran. It shows a user in Singapore for 24 hours.
+A scan selects sg-sin-wg-002. In the evening that relay becomes slow, and the
+watch job changes to sg-sin-wg-001. The times are relative to now, and the
+random numbers have a fixed seed, so two runs give the same shapes.
+"""
+import json
+import random
+import time
+
+rng = random.Random(7)
+now = int(time.time())
+HOUR = 3600
+
+# hostname: (city, idle round trip in ms from Singapore, download in Mbps)
+RELAYS = {
+    "sg-sin-wg-001": ("Singapore", 3.1, 470),
+    "sg-sin-wg-002": ("Singapore", 3.4, 455),
+    "sg-sin-wg-003": ("Singapore", 4.2, 310),
+    "my-kul-wg-001": ("Kuala Lumpur", 9.5, 380),
+    "my-kul-wg-002": ("Kuala Lumpur", 10.4, 350),
+    "id-jpu-wg-001": ("Jakarta", 14.8, 300),
+    "id-jpu-wg-002": ("Jakarta", 15.6, 70),
+    "th-bkk-wg-001": ("Bangkok", 28.0, 280),
+    "hk-hkg-wg-201": ("Hong Kong", 36.5, 330),
+    "hk-hkg-wg-301": ("Hong Kong", 38.2, 310),
+    "au-per-wg-301": ("Perth", 48.0, 260),
+    "jp-tyo-wg-001": ("Tokyo", 69.0, 300),
+    "jp-tyo-wg-201": ("Tokyo", 72.5, 285),
+}
+# The extra round trip under load, in ms. sg-sin-wg-003 is a busy relay.
+LOAD = {"sg-sin-wg-003": 24.0, "id-jpu-wg-002": 40.0}
+
+START = now - 24 * HOUR
+SCAN = START + 20 * 60            # the scan selects sg-sin-wg-002
+SLOW = now - 10 * HOUR            # sg-sin-wg-002 becomes slow
+CHANGE = now - int(9.4 * HOUR)    # the watch job changes to sg-sin-wg-001
+FIRST, OLD, NEW = "my-kul-wg-001", "sg-sin-wg-002", "sg-sin-wg-001"
+
+samples, events = [], []
+
+
+def current(at):
+    return FIRST if at < SCAN else OLD if at < CHANGE else NEW
+
+
+def slow(relay, at):
+    """How slow sg-sin-wg-002 is at this time: 0 = normal, 1 = worst."""
+    if relay != OLD or at < SLOW:
+        return 0.0
+    return min(1.0, (at - SLOW) / (0.5 * HOUR))
+
+
+def full(relay, at, failed=False):
+    """One full test. Returns its score."""
+    _, idle, mbps = RELAYS[relay]
+    bad = slow(relay, at)
+    idle = idle * rng.uniform(0.95, 1.12)
+    dns = idle + rng.uniform(1.5, 3.5)
+    loaded = idle + LOAD.get(relay, 5.0) * rng.uniform(0.7, 1.4) + bad * rng.uniform(110, 170)
+    down = mbps * rng.uniform(0.9, 1.08) * (1 - 0.7 * bad)
+    if failed:
+        dns, loaded, down = 4000.0, 2000.0, 0.0
+    samples.append({"at": at, "relay": relay, "handshake_ms": round(idle * rng.uniform(0.9, 1.1), 3),
+                    "dns_ms": round(dns, 3), "idle_ms": round(idle, 3), "loaded_ms": round(loaded, 3), "down_mbps": round(down, 3)})
+    return dns + loaded
+
+
+def small(relay, at, calm=False):
+    """One small test of the watch job: DNS plus idle round trip."""
+    _, idle, _ = RELAYS[relay]
+    bad = slow(relay, at)
+    if not calm and (rng.random() < 0.004 + 0.12 * bad or abs(at - (now - 52 * 60)) < 60):
+        events.append({"at": at, "relay": relay, "kind": "no_answer"})
+        return
+    ms = 2 * idle + rng.uniform(1.5, 4.0) + bad * rng.uniform(15, 45)
+    if not calm and rng.random() < 0.06:
+        ms += rng.uniform(8, 45)
+    events.append({"at": at, "relay": relay, "kind": "light", "ms": round(ms, 3)})
+
+
+# The scan: a full test of the 10 relays with the fastest ping.
+for i, relay in enumerate(list(RELAYS)[:10]):
+    full(relay, SCAN - 60 + i * 5)
+events.append({"at": SCAN, "relay": OLD, "kind": "change", "from": FIRST, "by": "scan"})
+
+# The watch job: one small test each 120 s, the current relay and one other relay in turn.
+others = list(RELAYS)
+ticks = list(range(now - 40, START, -120))[::-1]
+for n, at in enumerate(ticks):
+    at += rng.randint(-3, 3)
+    here = current(at)
+    if (len(ticks) - 1 - n) % 2 == 0:
+        small(here, at, calm=now - at < 12 * 60)
+    else:
+        # Near relays get more tests than far relays.
+        pick = rng.choices(others, weights=[1 / (2 + RELAYS[r][1]) for r in others])[0]
+        small(pick if pick != here else "my-kul-wg-002", at)
+
+# Full tests: the current relay with one other relay that had a good small test.
+REFUSED = [(21.0, "sg-sin-wg-003"), (17.5, "my-kul-wg-001"), (14.2, "sg-sin-wg-001"), (12.1, "my-kul-wg-002"),
+           (7.6, "sg-sin-wg-003"), (5.9, "sg-sin-wg-002"), (4.4, "my-kul-wg-001"), (3.0, "id-jpu-wg-001"),
+           (1.7, "sg-sin-wg-002"), (0.6, "sg-sin-wg-003")]
+for hours, relay in REFUSED:
+    at = now - int(hours * HOUR)
+    mine = full(current(at), at)
+    theirs = full(relay, at + 8)
+    events.append({"at": at + 16, "relay": relay, "kind": "refused", "score": round(theirs, 3),
+                   "current": current(at), "current_score": round(mine, 3)})
+# The relay change: sg-sin-wg-002 is slow, sg-sin-wg-001 is below 0.8 of its score.
+full(OLD, CHANGE - 16)
+full(NEW, CHANGE - 8)
+events.append({"at": CHANGE, "relay": NEW, "kind": "change", "from": OLD, "by": "watch"})
+# A full test of the current relay, about one each 50 minutes.
+for at in range(SCAN + 25 * 60, now - 20 * 60, 50 * 60):
+    full(current(at), at + rng.randint(-240, 240))
+# One failed full test, and a second test of the far relays.
+full(NEW, now - int(2.3 * HOUR), failed=True)
+for hours, relay in [(19.0, "th-bkk-wg-001"), (15.5, "hk-hkg-wg-201"), (11.0, "au-per-wg-301"), (8.5, "jp-tyo-wg-001"),
+                     (6.5, "jp-tyo-wg-201"), (2.0, "hk-hkg-wg-301"), (9.9, OLD), (9.7, OLD)]:
+    full(relay, now - int(hours * HOUR))
+
+samples.sort(key=lambda row: row["at"])
+events.sort(key=lambda row: row["at"])
+print(json.dumps({"connected": NEW, "selected": NEW, "cities": {r: RELAYS[r][0] for r in RELAYS},
+                  "samples": samples, "events": events}))
