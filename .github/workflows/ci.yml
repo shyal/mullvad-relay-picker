@@ -88,3 +88,28 @@ jobs:
         # --redact: a value that is found is not printed in this public log.
         run: |
           "$RUNNER_TEMP/gitleaks" git --no-banner --redact --config .gitleaks.toml .
+
+  packages:
+    name: Known faults in packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install cargo-audit
+        env:
+          CARGO_AUDIT_VERSION: 0.22.2
+          # The release has no checksum file. This is the SHA-256 of the file
+          # as it was on 2026-12-01.
+          CARGO_AUDIT_SHA256: ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-gnu-v${CARGO_AUDIT_VERSION}"
+          curl -sSfL -o "$RUNNER_TEMP/cargo-audit.tgz" \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
+          echo "${CARGO_AUDIT_SHA256}  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "${name}/cargo-audit"
+          echo "CARGO_AUDIT=$RUNNER_TEMP/${name}/cargo-audit" >> "$GITHUB_ENV"
+      - name: Check the packages in Cargo.lock
+        # A new advisory can make this job fail with no change to the code.
+        # The one permitted advisory and its reason are in .cargo/audit.toml.
+        run: |
+          "$CARGO_AUDIT" audit --version
+          "$CARGO_AUDIT" audit
