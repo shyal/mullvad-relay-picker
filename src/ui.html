@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay History</title>
+<style>
+/* Layout: one filter row, then the summary, then the charts, then the tables. */
+:root {
+  --page: #f9f9f9; --surface: #ffffff; --ink: #191919; --ink-2: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+  --series-1: #257de0; --series-2: #f47230;
+  --good: #0aac23; --warning: #fbb315;
+  --wash: rgba(37,125,224,0.10);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624;
+    --wash: rgba(51,140,237,0.14); color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+  --series-1: #338ced; --series-2: #e76624;
+  --wash: rgba(51,140,237,0.14); color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font-size: 14px; line-height: 1.45; }
+main { max-width: 1080px; margin: 0 auto; padding-block: 20px 48px; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); display: flex; flex-direction: column; gap: 16px; }
+h1 { font-size: 20px; margin: 0; font-weight: 650; }
+h2 { font-size: 14px; margin: 0; font-weight: 650; }
+.sub { color: var(--ink-2); font-size: 12px; margin: 0; }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: baseline; justify-content: space-between; }
+.filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.filters label, .filters .name { color: var(--ink-2); font-size: 12px; }
+select, button.seg { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 5px 9px; }
+.segs { display: inline-flex; gap: 4px; }
+button.seg { cursor: pointer; }
+button.seg[aria-pressed="true"] { border-color: var(--series-1); box-shadow: inset 0 0 0 1px var(--series-1); font-weight: 600; }
+select:focus-visible, button:focus-visible, svg:focus-visible, tr:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+.tile, .card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; min-width: 0; }
+.tile .label { color: var(--ink-2); font-size: 12px; }
+.tile .value { font-size: 24px; font-weight: 650; margin-top: 2px; overflow-wrap: anywhere; }
+.tile .note { color: var(--ink-2); font-size: 12px; margin-top: 2px; }
+.card { display: flex; flex-direction: column; gap: 10px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink-2); font-size: 12px; }
+.key { display: inline-block; width: 14px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 6px; border-radius: 1px; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart text.end { fill: var(--ink); font-weight: 600; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 2px 10px rgba(0,0,0,0.12); white-space: nowrap; z-index: 2; }
+.tip .when { color: var(--ink-2); margin-bottom: 2px; }
+.tip .row { display: flex; gap: 6px; align-items: center; }
+.tip .row b { font-weight: 650; }
+.tip .row .n { color: var(--ink-2); }
+.empty { color: var(--ink-2); font-size: 12px; padding: 18px 0; margin: 0; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--ink-2); font-weight: 500; font-size: 12px; }
+th.l, td.l { text-align: left; }
+tbody tr { cursor: pointer; }
+tbody tr:hover { background: var(--wash); }
+tbody tr[aria-selected="true"] td:first-child { font-weight: 650; }
+.bar { display: inline-block; height: 8px; border-radius: 0 4px 4px 0; background: var(--series-1); vertical-align: middle; margin-right: 8px; }
+.pill { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 400; color: var(--ink); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; margin-left: 6px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+ul.events { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+ul.events li { display: grid; grid-template-columns: 9.5em 7.5em 1fr; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--grid); align-items: baseline; }
+ul.events li.empty { display: block; border: 0; }
+ul.events .when { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+ul.events .kind { display: inline-flex; align-items: center; gap: 6px; }
+@media (max-width: 560px) { ul.events li { grid-template-columns: 1fr; gap: 0; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Relay History</h1>
+      <p class="sub" id="updated">Loading</p>
+    </div>
+    <div class="filters">
+      <span class="name" id="range-name">Time</span>
+      <span class="segs" id="range" role="group" aria-labelledby="range-name"></span>
+      <label for="relay">Relay</label>
+      <select id="relay"></select>
+    </div>
+  </header>
+
+  <section class="tiles" id="tiles" aria-label="Summary"></section>
+
+  <section class="card">
+    <div>
+      <h2>Score of the full tests</h2>
+      <p class="sub">DNS lookup plus round trip under load, in ms. Lower is better. A gap in a line is a failed test.</p>
+    </div>
+    <div class="legend" id="legend-score"></div>
+    <div class="chart" id="chart-score"></div>
+  </section>
+
+  <section class="card">
+    <div>
+      <h2>Small tests of the watch job</h2>
+      <p class="sub">DNS lookup plus idle round trip, in ms, one test each 2 minutes. A gap in a line is a test with no handshake.</p>
+    </div>
+    <div class="legend" id="legend-light"></div>
+    <div class="chart" id="chart-light"></div>
+  </section>
+
+  <section class="card">
+    <div>
+      <h2>Download speed in the full tests</h2>
+      <p class="sub">Mbps through the relay. Higher is better.</p>
+    </div>
+    <div class="legend" id="legend-down"></div>
+    <div class="chart" id="chart-down"></div>
+  </section>
+
+  <section class="card">
+    <div>
+      <h2>All relays</h2>
+      <p class="sub">Median of the full tests in the time range that gave a result, best score first. Select a row to show that relay in the charts.</p>
+    </div>
+    <div class="scroll"><table id="relays"></table></div>
+  </section>
+
+  <section class="card">
+    <div>
+      <h2>Relay changes and refused relays</h2>
+      <p class="sub">Newest first.</p>
+    </div>
+    <ul class="events" id="events"></ul>
+  </section>
+</main>
+
+<script>
+"use strict";
+const RANGES = [["1 h", 3600], ["6 h", 21600], ["24 h", 86400], ["7 d", 604800], ["All", 0]];
+const state = { data: null, range: 0, relay: null };
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const svg = (tag, attrs) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
+const score = s => s.dns_ms + s.loaded_ms;
+/* A full test that holds a timeout value (DNS 4 s, round trip 2 s) or that
+   downloaded nothing has no result. It is a failed test, not a measurement. */
+const failed = s => s.dns_ms >= 3999 || s.loaded_ms >= 1999 || !(s.down_mbps > 0);
+const median = v => { const a = [...v].sort((x, y) => x - y); return a.length ? a[Math.ceil(a.length / 2) - 1] : NaN; };
+const fmt = (n, d = 0) => Number.isFinite(n) ? n.toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d }) : "-";
+const two = n => String(n).padStart(2, "0");
+const clock = t => { const d = new Date(t * 1000); return two(d.getHours()) + ":" + two(d.getMinutes()); };
+const stamp = t => new Date(t * 1000).toLocaleDateString("en", { month: "short", day: "numeric" }) + " " + clock(t);
+const ago = t => { const s = Date.now() / 1000 - t; return s < 90 ? "now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"; };
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+function inRange(rows) {
+  if (!state.range) return rows;
+  const from = Date.now() / 1000 - state.range;
+  return rows.filter(r => r.at >= from);
+}
+
+/* Axis values: steps of 1, 2 or 5 times a power of ten, from zero. */
+function ticks(max, count = 4) {
+  if (!(max > 0)) return [0, 1];
+  const raw = max / count, pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 5, 10].map(m => m * pow).find(s => s >= raw);
+  const out = []; for (let v = 0; v < max + step * 0.999; v += step) out.push(v);
+  return out;
+}
+
+/* A line chart. `series` = [{name, color, points: [{t, v}]}]; v null = a gap. */
+function lineChart(host, legendHost, series, unit, range) {
+  host.replaceChildren(); legendHost.replaceChildren();
+  series = series.filter(s => s.points.length);
+  const all = series.flatMap(s => s.points);
+  const values = all.filter(p => p.v != null);
+  if (!values.length) { host.append(el("p", "empty", "No tests in this time range.")); return; }
+  /* One series needs no legend: the title of the card names it. */
+  if (series.length > 1) for (const s of series) {
+    const item = el("span"); const key = el("span", "key"); key.style.borderTopColor = s.color;
+    item.append(key, document.createTextNode(s.name)); legendHost.append(item);
+  }
+  const W = 1000, H = 250, L = 46, R = 240, T = 12, B = 26;
+  let t0 = Math.min(...all.map(p => p.t)), t1 = Math.max(...all.map(p => p.t));
+  if (range) { t1 = Math.max(t1, Date.now() / 1000); t0 = Math.min(t0, t1 - range); }
+  if (t1 - t0 < 60) { t0 -= 300; t1 += 300; }
+  const yt = ticks(Math.max(...values.map(p => p.v)));
+  const ymax = yt[yt.length - 1];
+  const x = t => L + (t - t0) / (t1 - t0) * (W - L - R);
+  const y = v => T + (1 - v / ymax) * (H - T - B);
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0",
+    "aria-label": series.map(s => s.name).join(" and ") + ": " + unit + " over time. The table of all relays has the values." });
+  for (const v of yt) {
+    root.append(svg("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: css(v ? "--grid" : "--axis"), "stroke-width": 1 }));
+    const label = svg("text", { x: L - 8, y: y(v) + 4, "text-anchor": "end" }); label.textContent = fmt(v); root.append(label);
+  }
+  const span = t1 - t0, n = 5;
+  let before = null;
+  for (let i = 0; i <= n; i++) {
+    const t = t0 + span * i / n, name = span > 129600 ? stamp(t) : clock(t);
+    if (name === before) continue;
+    before = name;
+    const label = svg("text", { x: x(t), y: H - 6, "text-anchor": i === 0 ? "start" : i === n ? "end" : "middle" });
+    label.textContent = name; root.append(label);
+  }
+  const ends = [];
+  for (const s of series) {
+    let d = "", pen = false;
+    for (const p of s.points) { if (p.v == null) { pen = false; continue; } d += (pen ? "L" : "M") + x(p.t).toFixed(1) + " " + y(p.v).toFixed(1); pen = true; }
+    root.append(svg("path", { d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+    const drawn = s.points.filter(p => p.v != null);
+    /* With few tests, each test gets a dot, because a line of one point has no length. */
+    if (drawn.length <= 40) for (const p of drawn) root.append(svg("circle", { cx: x(p.t), cy: y(p.v), r: 3, fill: s.color, stroke: css("--surface"), "stroke-width": 1.5 }));
+    const last = drawn[drawn.length - 1];
+    if (last) { root.append(svg("circle", { cx: x(last.t), cy: y(last.v), r: 4.5, fill: s.color, stroke: css("--surface"), "stroke-width": 2 })); ends.push({ s, last, py: y(last.v) }); }
+  }
+  /* End labels: the last value and the name. Labels at the same height are moved apart. */
+  ends.sort((a, b) => a.py - b.py);
+  for (let i = 1; i < ends.length; i++) if (ends[i].py - ends[i - 1].py < 14) ends[i].py = ends[i - 1].py + 14;
+  for (const e of ends) {
+    root.append(svg("line", { x1: x(e.last.t) + 6, y1: y(e.last.v), x2: W - R + 8, y2: e.py, stroke: css("--axis"), "stroke-width": 1 }));
+    const label = svg("text", { x: W - R + 12, y: e.py + 4, class: "end" });
+    label.textContent = fmt(e.last.v) + " " + unit + "  " + e.s.name; root.append(label);
+  }
+  const hair = svg("line", { y1: T, y2: H - B, stroke: css("--axis"), "stroke-width": 1, visibility: "hidden" });
+  root.append(hair);
+  const tip = el("div", "tip"); tip.hidden = true;
+  host.append(root, tip);
+  const times = [...new Set(all.map(p => p.t))].sort((a, b) => a - b);
+  function show(t) {
+    hair.setAttribute("x1", x(t)); hair.setAttribute("x2", x(t)); hair.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", "when", stamp(t)));
+    for (const s of series) {
+      /* The test of this series nearest to the crosshair, if it is within 10 minutes. */
+      const near = s.points.reduce((b, p) => Math.abs(p.t - t) < Math.abs(b.t - t) ? p : b, s.points[0]);
+      if (Math.abs(near.t - t) > 600) continue;
+      const row = el("div", "row"); const key = el("span", "key"); key.style.borderTopColor = s.color;
+      row.append(key, el("b", null, near.v == null ? "no handshake" : fmt(near.v, near.v < 10 ? 1 : 0) + " " + unit), el("span", "n", s.name));
+      tip.append(row);
+    }
+    tip.hidden = false;
+    const box = root.getBoundingClientRect(), px = x(t) / W * box.width;
+    tip.style.top = "8px";
+    tip.style.left = Math.max(0, Math.min(box.width - tip.offsetWidth, px + (px > box.width * 0.6 ? -tip.offsetWidth - 10 : 10))) + "px";
+  }
+  const hide = () => { tip.hidden = true; hair.setAttribute("visibility", "hidden"); };
+  const nearest = t => times.reduce((b, v) => Math.abs(v - t) < Math.abs(b - t) ? v : b, times[0]);
+  let at = times.length - 1;
+  root.addEventListener("pointermove", ev => {
+    const box = root.getBoundingClientRect();
+    const t = t0 + ((ev.clientX - box.left) / box.width * W - L) / (W - L - R) * (t1 - t0);
+    const snap = nearest(t); at = times.indexOf(snap); show(snap);
+  });
+  root.addEventListener("pointerleave", hide);
+  root.addEventListener("focus", () => show(times[at]));
+  root.addEventListener("blur", hide);
+  root.addEventListener("keydown", ev => {
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight") return;
+    at = Math.max(0, Math.min(times.length - 1, at + (ev.key === "ArrowLeft" ? -1 : 1))); show(times[at]); ev.preventDefault();
+  });
+}
+
+function tile(label, value, note) {
+  const t = el("div", "tile"); t.append(el("div", "label", label), el("div", "value", value), el("div", "note", note)); return t;
+}
+
+function render() {
+  const d = state.data; if (!d) return;
+  const current = d.connected || d.selected;
+  const tests = inRange(d.samples).filter(s => Number.isFinite(s.dns_ms) && Number.isFinite(s.loaded_ms));
+  const samples = tests.filter(s => !failed(s));
+  const events = inRange(d.events);
+  const relays = [...new Set(d.samples.concat(d.events).map(r => r.relay))].filter(r => r !== "direct").sort();
+  if (!state.relay || !relays.includes(state.relay)) state.relay = relays.includes(current) ? current : relays[0] || null;
+  const city = r => (d.cities[r] && d.cities[r] !== "-") ? d.cities[r] : "";
+
+  /* The filter row. It scopes all that is below it. */
+  const picker = $("relay"); picker.replaceChildren();
+  for (const r of relays) { const o = el("option", null, r + (city(r) ? " - " + city(r) : "") + (r === current ? " (current)" : "")); o.value = r; o.selected = r === state.relay; picker.append(o); }
+  const segs = $("range"); segs.replaceChildren();
+  for (const [name, secs] of RANGES) { const b = el("button", "seg", name); b.type = "button"; b.setAttribute("aria-pressed", String(state.range === secs)); b.onclick = () => { state.range = secs; render(); }; segs.append(b); }
+
+  /* A series keeps its color: blue is the selected relay, orange is the current relay. */
+  const other = current && current !== state.relay ? current : null;
+  const mk = (rows, value) => [{ name: state.relay, color: css("--series-1"), points: rows.filter(r => r.relay === state.relay).map(value) }]
+    .concat(other ? [{ name: other + " (current)", color: css("--series-2"), points: rows.filter(r => r.relay === other).map(value) }] : []);
+  lineChart($("chart-score"), $("legend-score"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : score(s) })), "ms", state.range);
+  lineChart($("chart-down"), $("legend-down"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : s.down_mbps })), "Mbps", state.range);
+  const small = events.filter(e => e.kind === "light" || e.kind === "no_answer");
+  lineChart($("chart-light"), $("legend-light"), mk(small, e => ({ t: e.at, v: e.kind === "light" ? e.ms : null })), "ms", state.range);
+
+  /* The summary. */
+  const tiles = $("tiles"); tiles.replaceChildren();
+  const mine = samples.filter(s => s.relay === current);
+  const last = mine[mine.length - 1];
+  const changes = d.events.filter(e => e.kind === "change");
+  const lastChange = changes[changes.length - 1];
+  tiles.append(
+    tile("Current relay", current || "none", d.connected ? (city(current) || "Mullvad is connected") : "Mullvad is not connected"),
+    tile("Its last full test", last ? fmt(score(last)) + " ms" : "-", last ? stamp(last.at) + ", " + fmt(last.down_mbps) + " Mbps" : "No full test in this time range"),
+    tile("Relays tested", String(new Set(tests.concat(small).map(r => r.relay).filter(r => r !== "direct")).size), tests.filter(s => s.relay !== "direct").length + " full tests and " + small.length + " small tests in this time range"),
+    tile("Last relay change", lastChange ? ago(lastChange.at) : "none", lastChange ? (lastChange.from || "?") + " to " + lastChange.relay + ", by " + lastChange.by : "No change is in the history"),
+  );
+
+  /* The table of all relays. It is also the table view of the charts. */
+  const rows = relays.map(r => {
+    const all = tests.filter(x => x.relay === r), s = all.filter(x => !failed(x)), l = small.filter(e => e.relay === r);
+    return { r, n: s.length, bad: all.length - s.length, score: median(s.map(score)), idle: median(s.map(x => x.idle_ms)),
+      down: median(s.map(x => x.down_mbps)), small: median(l.filter(e => e.kind === "light").map(e => e.ms)), lost: l.filter(e => e.kind === "no_answer").length,
+      seen: Math.max(0, ...all.map(x => x.at), ...l.map(x => x.at)) };
+  }).filter(x => x.seen).sort((a, b) => (Number.isFinite(a.score) ? a.score : 1e12) - (Number.isFinite(b.score) ? b.score : 1e12));
+  const top = Math.max(...rows.map(x => x.score).filter(Number.isFinite), 1);
+  const table = $("relays"); table.replaceChildren();
+  const head = el("tr");
+  for (const [h, cls] of [["Relay", "l"], ["City", "l"], ["Score ms", "l"], ["Idle ms", ""], ["Mbps", ""], ["Full tests", ""], ["Failed", ""], ["Small test ms", ""], ["No handshake", ""], ["Last test", ""]]) { const th = el("th", cls, h); th.scope = "col"; head.append(th); }
+  const thead = el("thead"); thead.append(head); const body = el("tbody");
+  for (const x of rows) {
+    const tr = el("tr"); tr.tabIndex = 0; tr.setAttribute("aria-selected", String(x.r === state.relay));
+    const name = el("td", "l", x.r);
+    if (x.r === current) { const p = el("span", "pill"); const dot = el("span", "dot"); dot.style.background = css("--series-2"); p.append(dot, document.createTextNode("current")); name.append(p); }
+    const sc = el("td", "l"); if (Number.isFinite(x.score)) { const bar = el("span", "bar"); bar.style.width = Math.max(2, x.score / top * 120) + "px"; sc.append(bar); } sc.append(document.createTextNode(fmt(x.score)));
+    tr.append(name, el("td", "l", city(x.r)), sc, el("td", "", fmt(x.idle)), el("td", "", fmt(x.down)), el("td", "", String(x.n)), el("td", "", String(x.bad)), el("td", "", fmt(x.small)), el("td", "", String(x.lost)), el("td", "", ago(x.seen)));
+    const pick = () => { state.relay = x.r; render(); };
+    tr.onclick = pick; tr.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { pick(); ev.preventDefault(); } };
+    body.append(tr);
+  }
+  if (!rows.length) { const tr = el("tr"), td = el("td", "l empty", "No tests in this time range."); td.colSpan = 10; tr.append(td); body.append(tr); }
+  table.append(thead, body);
+
+  /* Changes and refused relays. A status color always has a mark and a word. */
+  const list = $("events"); list.replaceChildren();
+  const notable = events.filter(e => e.kind === "change" || e.kind === "refused").reverse().slice(0, 60);
+  if (!notable.length) list.append(el("li", "empty", "No relay change and no refused relay in this time range."));
+  for (const e of notable) {
+    const li = el("li"); const kind = el("span", "kind"); const dot = el("span", "dot");
+    dot.style.background = css(e.kind === "change" ? "--good" : "--warning");
+    kind.append(dot, document.createTextNode(e.kind === "change" ? "Changed" : "Refused"));
+    const text = e.kind === "change" ? (e.from || "?") + " to " + e.relay + ", by " + e.by
+      : e.relay + " scored " + fmt(e.score) + " ms in the full test. The current relay " + e.current + " scored " + fmt(e.current_score) + " ms.";
+    li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
+  }
+  const directTests = d.samples.filter(x => x.relay === "direct").length;
+  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and " + d.events.length + " events. Updated " + clock(Date.now() / 1000) + ".";
+}
+
+async function load() {
+  try {
+    const reply = await fetch("data.json", { cache: "no-store" });
+    state.data = await reply.json(); render();
+  } catch (e) {
+    $("updated").textContent = "Cannot read the history: the vpn ui program does not answer.";
+  }
+}
+$("relay").onchange = ev => { state.relay = ev.target.value; render(); };
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", render);
+load(); setInterval(load, 60000);
+</script>
+</body>
+</html>

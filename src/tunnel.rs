@@ -1,0 +1,420 @@
+//! A WireGuard tunnel to one relay, inside this process.
+//!
+//! The tunnel carries only the traffic of the tests. The connection of the
+//! computer does not change. WireGuard is `boringtun`, TCP and UDP are `smoltcp`.
+
+use crate::key::{self, Key};
+use crate::measure::*;
+use crate::relays::Relay;
+use crate::Res;
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{self, DeviceCapabilities, Medium};
+use smoltcp::socket::{tcp, udp};
+use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, UdpSocket};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const WIREGUARD_PORT: u16 = 51820;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A handshake packet with no answer after this time is sent again.
+const HANDSHAKE_RETRY: Duration = Duration::from_millis(500);
+/// Smaller than the MTU of all usual lines, minus the WireGuard header.
+const MTU: usize = 1280;
+static TUNNEL_INDEX: AtomicU32 = AtomicU32::new(1);
+
+/// The encrypted UDP link to the relay.
+struct Link {
+    udp: UdpSocket,
+    wireguard: Box<Tunn>,
+    buf: Vec<u8>,
+}
+
+impl Link {
+    /// Do the WireGuard handshake. Returns the link and the round trip of the handshake.
+    fn open(key: &Key, relay: &Relay) -> Res<(Link, f64)> {
+        let udp = UdpSocket::bind("0.0.0.0:0")?;
+        udp.connect((relay.ipv4_addr_in, WIREGUARD_PORT))?;
+        udp.set_read_timeout(Some(Duration::from_millis(1)))?;
+        let wireguard = Tunn::new(
+            StaticSecret::from(key::decode(&key.private_key)?),
+            PublicKey::from(key::decode(&relay.public_key)?),
+            None,
+            None,
+            TUNNEL_INDEX.fetch_add(1, Ordering::Relaxed),
+            None,
+        )?;
+        let mut link = Link { udp, wireguard: Box::new(wireguard), buf: vec![0; 2048] };
+
+        let start = Instant::now();
+        let mut sent = start;
+        let mut datagram = [0u8; 2048];
+        link.initiate(false);
+        while link.wireguard.time_since_last_handshake().is_none() {
+            if start.elapsed() > HANDSHAKE_TIMEOUT {
+                return Err("no handshake".into());
+            }
+            if sent.elapsed() > HANDSHAKE_RETRY {
+                link.initiate(true);
+                sent = Instant::now();
+            }
+            if let Ok(n) = link.udp.recv(&mut datagram) {
+                link.decrypt(&datagram[..n], &mut |_| {});
+            }
+        }
+        Ok((link, ms(sent.elapsed())))
+    }
+
+    fn initiate(&mut self, again: bool) {
+        if let TunnResult::WriteToNetwork(p) = self.wireguard.format_handshake_initiation(&mut self.buf, again) {
+            let _ = self.udp.send(p);
+        }
+    }
+
+    /// Decrypt one datagram from the relay. An IP packet in it goes to `sink`.
+    fn decrypt(&mut self, datagram: &[u8], sink: &mut impl FnMut(&[u8])) {
+        let mut source = datagram;
+        loop {
+            match self.wireguard.decapsulate(None, source, &mut self.buf) {
+                // A handshake or keepalive reply. Then ask for queued packets.
+                TunnResult::WriteToNetwork(p) => {
+                    let _ = self.udp.send(p);
+                    source = &[];
+                }
+                TunnResult::WriteToTunnelV4(p, _) => return sink(p),
+                _ => return,
+            }
+        }
+    }
+
+    /// Encrypt one IP packet and send it to the relay.
+    fn encrypt(&mut self, packet: &[u8]) {
+        if let TunnResult::WriteToNetwork(p) = self.wireguard.encapsulate(packet, &mut self.buf) {
+            let _ = self.udp.send(p);
+        }
+    }
+
+    fn timers(&mut self) {
+        if let TunnResult::WriteToNetwork(p) = self.wireguard.update_timers(&mut self.buf) {
+            let _ = self.udp.send(p);
+        }
+    }
+}
+
+/// IP packets between `smoltcp` and the link.
+#[derive(Default)]
+struct Queue {
+    from_relay: VecDeque<Vec<u8>>,
+    to_relay: VecDeque<Vec<u8>>,
+}
+
+struct Received(Vec<u8>);
+struct ToSend<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl phy::RxToken for Received {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(mut self, f: F) -> R {
+        f(&mut self.0)
+    }
+}
+
+impl phy::TxToken for ToSend<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut packet = vec![0; len];
+        let result = f(&mut packet);
+        self.0.push_back(packet);
+        result
+    }
+}
+
+impl phy::Device for Queue {
+    type RxToken<'a> = Received;
+    type TxToken<'a> = ToSend<'a>;
+
+    fn receive(&mut self, _: smoltcp::time::Instant) -> Option<(Received, ToSend<'_>)> {
+        let packet = self.from_relay.pop_front()?;
+        Some((Received(packet), ToSend(&mut self.to_relay)))
+    }
+
+    fn transmit(&mut self, _: smoltcp::time::Instant) -> Option<ToSend<'_>> {
+        Some(ToSend(&mut self.to_relay))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = MTU;
+        caps
+    }
+}
+
+fn ip(a: Ipv4Addr) -> IpAddress {
+    IpAddress::Ipv4(Ipv4Address::from_bytes(&a.octets()))
+}
+
+pub fn tls_config() -> Arc<ClientConfig> {
+    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+}
+
+/// One HTTPS download through the tunnel.
+struct Download {
+    socket: SocketHandle,
+    tls: ClientConnection,
+    requested: bool,
+    /// The start of the reply: "HTTP/1.1 200".
+    head: Vec<u8>,
+}
+
+pub struct Tunnel {
+    link: Link,
+    queue: Queue,
+    interface: Interface,
+    sockets: SocketSet<'static>,
+    opened: Instant,
+    timers_at: Instant,
+    local_port: u16,
+    dns: Ipv4Addr,
+    pub handshake_ms: f64,
+}
+
+impl Tunnel {
+    pub fn open(key: &Key, relay: &Relay, dns: Ipv4Addr) -> Res<Tunnel> {
+        let (link, handshake_ms) = Link::open(key, relay)?;
+        let mut queue = Queue::default();
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = rand_core::RngCore::next_u64(&mut rand_core::OsRng);
+        let mut interface = Interface::new(config, &mut queue, smoltcp::time::Instant::ZERO);
+        interface.update_ip_addrs(|addresses| {
+            let _ = addresses.push(IpCidr::new(ip(key.address), 32));
+        });
+        let gateway = Ipv4Address::from_bytes(&key.address.octets());
+        interface.routes_mut().add_default_ipv4_route(gateway).map_err(|_| "no route")?;
+        let now = Instant::now();
+        Ok(Tunnel {
+            link,
+            queue,
+            interface,
+            sockets: SocketSet::new(vec![]),
+            opened: now,
+            timers_at: now,
+            local_port: 49152,
+            dns,
+            handshake_ms,
+        })
+    }
+
+    /// Move packets between the relay and the sockets. Waits 1 ms at most for a packet.
+    fn pump(&mut self) {
+        let mut datagram = [0u8; 2048];
+        for _ in 0..64 {
+            let Ok(n) = self.link.udp.recv(&mut datagram) else { break };
+            let queue = &mut self.queue;
+            self.link.decrypt(&datagram[..n], &mut |packet| queue.from_relay.push_back(packet.to_vec()));
+        }
+        let now = smoltcp::time::Instant::from_micros(self.opened.elapsed().as_micros() as i64);
+        self.interface.poll(now, &mut self.queue, &mut self.sockets);
+        while let Some(packet) = self.queue.to_relay.pop_front() {
+            self.link.encrypt(&packet);
+        }
+        if self.timers_at.elapsed() > Duration::from_millis(100) {
+            self.link.timers();
+            self.timers_at = Instant::now();
+        }
+    }
+
+    fn next_port(&mut self) -> u16 {
+        self.local_port = if self.local_port >= 65000 { 49152 } else { self.local_port + 1 };
+        self.local_port
+    }
+
+    /// Start a TCP connect. The connect completes during later `pump` calls.
+    fn tcp_open(&mut self, address: Ipv4Addr, receive_buffer: usize, send_buffer: usize) -> SocketHandle {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; receive_buffer]),
+            tcp::SocketBuffer::new(vec![0; send_buffer]),
+        );
+        let port = self.next_port();
+        let _ = socket.connect(self.interface.context(), (ip(address), 443), port);
+        self.sockets.add(socket)
+    }
+
+    fn tcp_state(&self, socket: SocketHandle) -> tcp::State {
+        self.sockets.get::<tcp::Socket>(socket).state()
+    }
+
+    fn tcp_close(&mut self, socket: SocketHandle) {
+        self.sockets.get_mut::<tcp::Socket>(socket).abort();
+        self.pump();
+        self.sockets.remove(socket);
+    }
+
+    /// Time of one TCP connect through the tunnel. A failure counts as the timeout.
+    fn round_trip_ms(&mut self, target: Ipv4Addr) -> f64 {
+        let socket = self.tcp_open(target, 1024, 1024);
+        let start = Instant::now();
+        let time = loop {
+            self.pump();
+            match self.tcp_state(socket) {
+                tcp::State::Established => break ms(start.elapsed()),
+                tcp::State::Closed => break ms(PROBE_TIMEOUT),
+                _ if start.elapsed() > PROBE_TIMEOUT => break ms(PROBE_TIMEOUT),
+                _ => {}
+            }
+        };
+        self.tcp_close(socket);
+        time
+    }
+
+    /// One DNS lookup at the resolver of the relay: (time, address).
+    fn lookup(&mut self, name: &str) -> (f64, Option<Ipv4Addr>) {
+        let buffer = || udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; 2048]);
+        let mut socket = udp::Socket::new(buffer(), buffer());
+        let port = self.next_port();
+        let _ = socket.bind(port);
+        let _ = socket.send_slice(&dns_query(name, port), IpEndpoint::new(ip(self.dns), 53));
+        let socket = self.sockets.add(socket);
+        let start = Instant::now();
+        let mut reply = [0u8; 2048];
+        let result = loop {
+            self.pump();
+            match self.sockets.get_mut::<udp::Socket>(socket).recv_slice(&mut reply) {
+                Ok((n, _)) if n >= 2 && reply[..2] == port.to_be_bytes() => {
+                    break (ms(start.elapsed()), dns_answer(&reply[..n]));
+                }
+                _ if start.elapsed() > DNS_TIMEOUT => break (ms(DNS_TIMEOUT), None),
+                _ => {}
+            }
+        };
+        self.sockets.remove(socket);
+        result
+    }
+
+    fn dns_ms(&mut self) -> f64 {
+        let times: Vec<f64> = DNS_NAMES.iter().map(|name| self.lookup(name).0).collect();
+        quantile(&times, 0.5)
+    }
+
+    fn idle(&mut self) -> Idle {
+        let probes: Vec<_> = (0..IDLE_PROBES).map(|i| (i % 3, self.round_trip_ms(PROBE_TARGETS[i % 3]))).collect();
+        Idle::new(&probes)
+    }
+
+    /// A small measurement that uses almost no data: DNS plus idle round trip.
+    pub fn light(&mut self) -> f64 {
+        self.dns_ms() + self.idle().ms
+    }
+
+    /// The full measurement. It downloads data for some seconds.
+    pub fn sample(&mut self, relay: &str, tls: &Arc<ClientConfig>) -> Sample {
+        let dns = self.dns_ms();
+        let idle = self.idle();
+        let loaded = match LOAD_FILES.iter().find_map(|(host, path)| self.loaded(tls, host, path)) {
+            Some((probes, mbps)) => (idle.loaded_ms(&probes), mbps),
+            // No download server answered: the line was not busy, and the speed is unknown.
+            None => (idle.ms, 0.0),
+        };
+        Sample::new(relay, self.handshake_ms, dns, idle.ms, loaded)
+    }
+
+    /// The probes while `LOAD_STREAMS` downloads run, and the download speed in Mbps.
+    /// `None` if the server refuses.
+    fn loaded(&mut self, tls: &Arc<ClientConfig>, host: &str, path: &str) -> Option<(Vec<(usize, f64)>, f64)> {
+        let address = self.lookup(host).1?;
+        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8\r\nAccept: */*\r\n\r\n");
+        let mut downloads = Vec::new();
+        for _ in 0..LOAD_STREAMS {
+            downloads.push(Download {
+                socket: self.tcp_open(address, 512 * 1024, 64 * 1024),
+                tls: ClientConnection::new(tls.clone(), ServerName::try_from(host.to_owned()).ok()?).ok()?,
+                requested: false,
+                head: Vec::new(),
+            });
+        }
+
+        let start = Instant::now();
+        let mut bytes = 0u64;
+        let mut warm: Option<(Instant, u64)> = None;
+        let mut probe: Option<(SocketHandle, Instant, usize)> = None;
+        let mut probe_at = start;
+        let mut times = Vec::new();
+        let mut refused = false;
+        let mut plain = vec![0u8; 64 * 1024];
+
+        while start.elapsed() < LOAD_WARMUP + LOAD_TIME && !refused {
+            self.pump();
+            for d in &mut downloads {
+                let socket = self.sockets.get_mut::<tcp::Socket>(d.socket);
+                while socket.can_recv() {
+                    let tls = &mut d.tls;
+                    let taken = socket.recv(|data| {
+                        let n = tls.read_tls(&mut &*data).unwrap_or(0);
+                        (n, n)
+                    });
+                    refused |= d.tls.process_new_packets().is_err();
+                    while let Ok(n @ 1..) = d.tls.reader().read(&mut plain) {
+                        bytes += n as u64;
+                        let missing = 12usize.saturating_sub(d.head.len());
+                        d.head.extend(&plain[..n.min(missing)]);
+                    }
+                    if refused || taken.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                if !d.requested && !d.tls.is_handshaking() {
+                    let _ = d.tls.writer().write_all(request.as_bytes());
+                    d.requested = true;
+                }
+                while d.tls.wants_write() && socket.can_send() {
+                    let mut record = Vec::new();
+                    if d.tls.write_tls(&mut record).is_err() || socket.send_slice(&record).is_err() {
+                        break;
+                    }
+                }
+                refused |= d.head.len() == 12 && &d.head[9..] != b"200";
+            }
+
+            if warm.is_none() && start.elapsed() >= LOAD_WARMUP {
+                warm = Some((Instant::now(), bytes));
+            }
+            match probe {
+                Some((socket, sent, target)) => {
+                    let state = self.tcp_state(socket);
+                    let done = state == tcp::State::Established;
+                    if done || state == tcp::State::Closed || sent.elapsed() > PROBE_TIMEOUT {
+                        times.push((target, if done { ms(sent.elapsed()) } else { ms(PROBE_TIMEOUT) }));
+                        self.tcp_close(socket);
+                        probe = None;
+                    }
+                }
+                None if warm.is_some() && probe_at.elapsed() >= PROBE_GAP => {
+                    let target = times.len() % 3;
+                    probe_at = Instant::now();
+                    probe = Some((self.tcp_open(PROBE_TARGETS[target], 1024, 1024), probe_at, target));
+                }
+                None => {}
+            }
+        }
+
+        for socket in downloads.iter().map(|d| d.socket).chain(probe.map(|p| p.0)) {
+            self.tcp_close(socket);
+        }
+        let (warm_at, warm_bytes) = warm?;
+        if refused || times.is_empty() {
+            return None;
+        }
+        let mbps = (bytes - warm_bytes) as f64 * 8.0 / 1e6 / warm_at.elapsed().as_secs_f64();
+        Some((times, mbps))
+    }
+}

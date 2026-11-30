@@ -1,0 +1,4 @@
+/target
+tests/macos.log
+tests/.macos.*
+/widget/build

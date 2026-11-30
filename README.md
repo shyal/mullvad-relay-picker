@@ -1,0 +1,127 @@
+# vpn
+
+Finds the fastest Mullvad relay and selects it in the Mullvad app.
+
+The tests run in WireGuard tunnels inside this program (`boringtun` + `smoltcp`).
+Your connection does not change during a test. The only change is the relay
+setting of Mullvad, when a better relay is found.
+
+## Use
+
+```
+cargo build --release
+target/release/vpn setup     # one time
+target/release/vpn scan      # test the 10 relays with the fastest ping, select the best
+target/release/vpn watch     # continue to test relays and change to a better one
+target/release/vpn list      # the newest full test of each relay
+target/release/vpn test      # test the current relay, or the direct line if Mullvad is off
+```
+
+`scan` and `watch` have `--dry-run`: they test and report, and Mullvad is not changed.
+
+## What setup does
+
+- It adds one device (a WireGuard key) to your Mullvad account. The Mullvad
+  app does not share its own key. The key is in `~/.config/vpn/key.json`.
+  An account has five device slots. `setup --new-key` replaces the device.
+- It adds this program to the Mullvad split tunnel list. With Mullvad
+  connected, the test tunnels must go around the tunnel of the current relay.
+
+## How a relay is tested
+
+1. **Ping**: a TCP connect to each relay gives the round trip. No key is used.
+   If less than half of the relays answer, the ping runs again.
+2. **Full test**, in a tunnel to the relay:
+   - `handshake`: round trip of the WireGuard handshake
+   - `dns`: median lookup time at the resolver of the relay
+   - `idle`: median round trip to 1.1.1.1, 8.8.8.8 and 9.9.9.9
+   - `loaded`: idle plus the 90th percentile increase while 4 downloads run
+   - `down`: download speed
+3. **Score** = `dns` + `loaded`, in ms. Lower is better. A relay with less than
+   half of the median download speed is not selected.
+
+The small test of `watch` is `dns` + `idle`. It uses almost no data.
+
+## How watch selects relays
+
+Each interval (120 s) has one small test, thus one handshake. The tests
+alternate between the current relay and one other relay. The other relay is
+selected at random: a relay with no test yet (fast ping preferred), or a relay
+with a test (low result preferred). The set of tested relays grows slowly.
+
+A relay that is better than the current relay in the small test gets the full
+test, together with the current relay. Mullvad changes to it only if its score
+is below 0.8 of the current score, because each change breaks open connections.
+
+## Handshake limit
+
+Mullvad stops answering a key that sends handshakes to hundreds of relays in
+some minutes. The device stays on the account, but no relay answers it. For
+that reason step 1 uses no key, a scan makes 10 tunnels, and `watch` makes one
+tunnel for each interval. If no relay answers the handshake, run `setup --new-key`.
+
+A new key needs about 2 minutes to reach all relays. Before that, some relays
+give no handshake.
+
+## Tests
+
+```
+cargo test                  # unit tests
+tests/macos.sh PART [LIMIT]     # the program against the Mullvad app of this Mac, VPN on
+tests/container.sh          # the program against a real Mullvad, in a Linux container
+```
+
+`tests/macos.sh` has short parts, each with a time limit (default 60 s):
+
+| PART | What it does | Time |
+|---|---|---|
+| `test` | `vpn test` measures the current relay around the tunnel | 17 s |
+| `scan` | from a slow relay, `vpn scan` changes Mullvad to a faster relay | 35 s |
+| `watch` | from a slow relay, `vpn watch` changes Mullvad to a faster relay | 38 s |
+| `outage` | a real outage: Wi-Fi off. The restore step sets it to on | 30 s |
+| `hang` | a real hang: the daemon is stopped. The restore step restarts it | 38 s |
+| `hung` | the restore step with a daemon that ignores commands (simulated) | 28 s |
+| `drill` | the restore step with 8 failed checks (simulated), Wi-Fi off and on | 53 s |
+
+The test does not assume that Mullvad works:
+
+- A watchdog process, separate from the test, stops the test at the limit, or
+  earlier if the test process dies.
+- At the end, in each case, Mullvad goes back to its first state: connected
+  or not, and its relay. Then the internet is checked: a request to an IP
+  address and a DNS lookup. The check repeats until it passes.
+- Each failed check disconnects Mullvad. If lockdown mode is on, it is set to
+  off. Each eighth failed check, Wi-Fi goes off and on.
+- The test never sets lockdown mode to on.
+- A daemon that gives no answer in 5 s is restarted. That is a root
+  operation. `tests/allow-daemon-restart.sh` (one time, in a terminal, with
+  your password) installs a sudo rule for three commands and no other:
+  restart, stop and continue of the Mullvad daemon. Stop and continue are
+  for the `hang` part only.
+- Limit: without that rule, the script cannot repair a daemon that hangs.
+  It shows a notification with the command `~/bin/fix-vpn` and continues to
+  check. No command of a normal user can restart the daemon.
+- Limit: the restore step has no bound on its repeats. The test before it
+  always ends at its time limit.
+- The log is `tests/macos.log`.
+
+`tests/container.sh` installs Mullvad in a container, logs it in, and runs
+`scan`, `test` and `watch` there with the VPN of the container off and on. It
+checks that Mullvad changes to the faster relay and that the traffic of the
+container leaves through that relay. The Mullvad app and the network of the
+host are not changed.
+
+It needs Docker and one free device slot on the Mullvad account. An account
+has five slots, so remove the device of this program first if the account is
+full, and run `setup --new-key` after the test.
+
+The program runs on macOS and on Linux. The split tunnel of Mullvad is
+different on the two: macOS excludes a program by its path (`setup` adds it),
+Linux excludes a process (the program adds itself at each start). The
+container tests the Linux form.
+
+## Files
+
+- `~/.config/vpn/key.json`: the key of this program
+- `~/.local/share/vpn/samples.jsonl`: all full tests
+- The relay list is the one that the Mullvad app stores on disk.

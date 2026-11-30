@@ -1,0 +1,299 @@
+#!/bin/sh
+# Tests the program on macOS against the real Mullvad app, with the VPN on.
+#
+#   tests/macos.sh PART [LIMIT]
+#     PART  = test:  the program tests the current relay around the tunnel
+#             scan:  from a slow relay, `vpn scan` changes Mullvad to a faster relay
+#             watch: from a slow relay, `vpn watch` changes Mullvad to a faster relay
+#             outage: a real outage: Wi-Fi off. The restore step must get the
+#                    internet back
+#             hang:  a real hang: the Mullvad daemon is stopped (SIGSTOP). There
+#                    is no internet and the daemon answers no command. The
+#                    restore step must restart the daemon. Needs the sudo rule
+#             drill: the restore step gets 8 failed checks that are not real,
+#                    so each of its actions runs, the Wi-Fi off and on included
+#             hung:  the restore step gets 4 failed checks that are not real, and
+#                    its mullvad commands do nothing, as with a daemon that hangs
+#     LIMIT = seconds, default 60
+#
+# The test does not assume that Mullvad works:
+# - Each command has its own time limit.
+# - A watchdog process, separate from the test, stops the test after LIMIT
+#   seconds, or earlier if the test process dies.
+# - At the end, in each case, Mullvad goes back to its first state (connected
+#   or not, and its relay). Then the internet is checked, and the check
+#   repeats until it passes.
+# The test never sets lockdown mode to on. The log is tests/macos.log.
+set -u
+cd "$(dirname "$0")/.."
+VPN=$PWD/target/release/vpn
+LOG=$PWD/tests/macos.log
+DONE=$PWD/tests/.macos.done
+SLOW=sg-sin-wg-101
+
+say() { echo "$(date +%H:%M:%S) $*" | tee -a "$LOG"; }
+# Run a command for $1 seconds at most.
+limit() { perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]\n"' "$@"; }
+# True if a request to an IP address gets an answer.
+reachable() { curl -s --max-time 5 https://1.1.1.1/cdn-cgi/trace 2> /dev/null | grep -q '^ip='; }
+# True if a DNS lookup through the system resolver gets an answer.
+dns_works() { limit 8 dig +short +time=3 +tries=2 example.com 2> /dev/null | grep -q '[0-9]'; }
+# True if the internet works: a request to an IP address and a DNS lookup.
+online() { reachable && dns_works; }
+state() { limit 10 mullvad status 2> /dev/null | head -1 | awk '{print $1}'; }
+connected_relay() { limit 10 mullvad status 2> /dev/null | grep -oE '[a-z]{2}-[a-z]{3}-wg-[0-9]+' | head -1; }
+selected_relay() { limit 10 mullvad relay get 2> /dev/null | grep -oE '[a-z]{2}-[a-z]{3}-wg-[0-9]+' | head -1; }
+lockdown() { limit 10 mullvad lockdown-mode get 2> /dev/null | awk '{print $NF}'; }
+# The relay that the traffic of this computer leaves through, or nothing.
+# The address of the check server is found at the start, because the DNS of
+# Mullvad can be dead while its tunnel works.
+exit_relay() {
+  curl -s --max-time 8 --resolve "am.i.mullvad.net:443:$CHECK_IP" https://am.i.mullvad.net/json 2> /dev/null |
+    grep -oE '"mullvad_exit_ip_hostname":"[^"]*"' | cut -d'"' -f4
+}
+# Wait $1 seconds at most until traffic leaves through relay $2.
+wait_exit() {
+  end=$(($(date +%s) + $1))
+  while [ "$(date +%s)" -lt "$end" ]; do
+    [ "$(exit_relay)" = "$2" ] && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# A mullvad command that changes the state. False if the daemon does not do
+# it: the command fails, or it gets no answer in 5 s. (The hung part makes
+# the commands do nothing while the forced failed checks last.)
+obey() {
+  if [ "${FAKE_HUNG:-0}" = 1 ] && [ "${FAKE_OFFLINE:-0}" -gt 0 ]; then
+    say "  (hung part: the daemon ignores: mullvad $*)"; return 1
+  fi
+  limit 5 mullvad "$@" > /dev/null 2>&1
+  rc=$?
+  # No answer in 5 s (the time limit stopped the command): the daemon hangs.
+  # Restart it one time, then give the command again.
+  if [ $rc -eq 142 ] && [ "${RESTARTED:-0}" = 0 ]; then
+    RESTARTED=1
+    say "restore: no answer from the daemon to: mullvad $*"
+    restart_daemon && limit 5 mullvad "$@" > /dev/null 2>&1
+    rc=$?
+  fi
+  return $rc
+}
+# `online`, but the drill and hung parts make the first checks fail.
+online_check() {
+  if [ "${FAKE_OFFLINE:-0}" -gt 0 ]; then FAKE_OFFLINE=$((FAKE_OFFLINE - 1)); return 1; fi
+  online
+}
+# Restart the Mullvad daemon. This is a root operation: it needs the sudo rule
+# from tests/allow-daemon-restart.sh. Without the rule, this script cannot
+# restart the daemon, so it tells the person at the computer.
+restart_daemon() {
+  say "restore: the Mullvad daemon does not obey. Restart it"
+  if sudo -n /bin/launchctl kickstart -k system/net.mullvad.daemon 2> /dev/null; then
+    say "restore: daemon restarted (sudo rule)"; sleep 8; return 0
+  fi
+  sudo -n /usr/bin/pkill -CONT -x mullvad-daemon 2> /dev/null
+  say "restore: CANNOT RESTART THE DAEMON: no sudo rule. Run: ~/bin/fix-vpn"
+  osascript -e 'display notification "No internet, and the Mullvad daemon does not obey. Run: ~/bin/fix-vpn" with title "VPN test"' 2> /dev/null
+  return 1
+}
+
+# Mullvad back to its first state ($1 connected yes/no, $2 relay), then the
+# internet must work. This does not give up: it repeats until a request and a
+# DNS lookup get an answer.
+# - Each failed check: disconnect Mullvad.
+# - From check 2: lockdown mode off, if it is on (it blocks all traffic when
+#   the VPN is off). This script never sets it to on.
+# - If the daemon ignores two commands: restart the daemon, and again later.
+# - Each 8th check: Wi-Fi off and on.
+restore() {
+  say "restore: first state was connected=$1 relay=${2:-none}"
+  pkill -f "$VPN" 2> /dev/null
+  [ "$1" = no ] && obey disconnect
+  [ -n "$2" ] && obey relay set location "$2"
+  [ "$1" = yes ] && obey connect
+  sleep 3
+  checks=0
+  ignored=0
+  again=0
+  while :; do
+    until online_check; do
+      checks=$((checks + 1))
+      say "restore: no internet (check $checks). Disconnect Mullvad"
+      obey disconnect || ignored=$((ignored + 1))
+      wifi=$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/{getline; print $2; exit}')
+      if [ -n "$wifi" ] && networksetup -getairportpower "$wifi" | grep -q 'Off$'; then
+        say "restore: Wi-Fi ($wifi) is off. Set it to on"
+        networksetup -setairportpower "$wifi" on; sleep 10
+      fi
+      if [ $checks -ge 2 ] && [ "$(lockdown)" = on ]; then
+        say "restore: lockdown mode is on, it blocks all traffic. Set it to off"
+        obey lockdown-mode set off || ignored=$((ignored + 1))
+      fi
+      if [ $ignored -ge 2 ]; then
+        if restart_daemon; then ignored=0; else ignored=-8; fi
+      fi
+      if [ $((checks % 8)) -eq 0 ]; then
+        wifi=$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/{getline; print $2; exit}')
+        if [ -n "$wifi" ]; then
+          say "restore: Wi-Fi ($wifi) off and on"
+          networksetup -setairportpower "$wifi" off; sleep 3; networksetup -setairportpower "$wifi" on; sleep 12
+        fi
+      fi
+      if [ $checks -lt 30 ]; then sleep 3; else sleep 20; fi
+    done
+    # The internet works. Now the first state: a daemon that restarted can
+    # connect by itself, and a failed check disconnected a VPN that was on.
+    now=$(state)
+    again=$((again + 1))
+    [ $again -gt 3 ] && break
+    if [ "$1" = no ] && [ "$now" != Disconnected ]; then
+      say "restore: Mullvad is $now, the first state was disconnected. Disconnect"
+      obey disconnect; sleep 3; continue
+    fi
+    if [ "$1" = yes ] && [ "$now" != Connected ] && [ $again -eq 1 ]; then
+      say "restore: the first state was connected. Connect Mullvad one time"
+      obey connect; sleep 6
+      if online; then continue; fi
+      say "restore: no internet with Mullvad on. Disconnect"
+      obey disconnect; sleep 3; continue
+    fi
+    break
+  done
+  [ "$1" = yes ] && [ "$(state)" != Connected ] && say "restore: Mullvad had no internet, so it stays disconnected"
+  say "restore: the internet works after $checks failed checks. Mullvad: $(state), relay setting: $(selected_relay), lockdown mode: $(lockdown)"
+}
+
+# --- The watchdog: tests/macos.sh --watchdog LIMIT TEST_PID WAS_CONNECTED FIRST_RELAY
+if [ "${1:-}" = --watchdog ]; then
+  trap '' HUP INT TERM
+  start=$(date +%s)
+  while :; do
+    sleep 1
+    [ -e "$DONE" ] && exit 0
+    if ! kill -0 "$3" 2> /dev/null; then
+      sleep 5
+      [ -e "$DONE" ] && exit 0
+      say "watchdog: the test process stopped before its end"
+      break
+    fi
+    if [ $(($(date +%s) - start)) -ge "$2" ]; then
+      say "watchdog: time limit of $2 s. Stop the test"
+      kill -KILL "$3" 2> /dev/null
+      break
+    fi
+  done
+  restore "$4" "${5:-}"
+  exit 1
+fi
+
+# --- The test
+PART=${1:-}
+LIMIT=${2:-60}
+case "$PART" in test | scan | watch | outage | hang | drill | hung) ;; *) echo "usage: $0 test|scan|watch|outage|hang|drill|hung [LIMIT]"; exit 2 ;; esac
+: > "$LOG"; rm -f "$DONE"
+[ -x "$VPN" ] || { say "no program: run cargo build --release"; exit 1; }
+if [ "$(state)" = Connected ]; then WAS_CONNECTED=yes; else WAS_CONNECTED=no; fi
+FIRST_RELAY=$(selected_relay)
+say "start: part $PART, limit $LIMIT s. Mullvad: connected=$WAS_CONNECTED, relay setting=${FIRST_RELAY:-none}, lockdown mode: $(lockdown)"
+nohup sh "$0" --watchdog "$LIMIT" $$ "$WAS_CONNECTED" "$FIRST_RELAY" > /dev/null 2>&1 &
+FAILED=0
+finish() {
+  trap - EXIT
+  restore "$WAS_CONNECTED" "$FIRST_RELAY" || FAILED=1
+  touch "$DONE"
+  if [ $FAILED -eq 0 ]; then say "RESULT: PASS"; else say "RESULT: FAIL"; fi
+  exit $FAILED
+}
+trap finish EXIT
+trap 'say "the test got a stop signal"; FAILED=1; exit 1' INT TERM HUP
+pass() { say "PASS $1"; }
+fail() { say "FAIL $1"; FAILED=1; }
+
+CHECK_IP=$(dig +short +time=3 +tries=2 am.i.mullvad.net | grep -E '^[0-9.]+$' | head -1)
+i=0
+while [ -z "$CHECK_IP" ] && [ $i -lt 3 ]; do
+  sleep 2; i=$((i + 1))
+  CHECK_IP=$(dig +short +time=3 +tries=1 am.i.mullvad.net | grep -E '^[0-9.]+$' | head -1)
+done
+if [ -z "$CHECK_IP" ] || ! reachable; then
+  # With Mullvad on, its DNS can be dead. Try one time with Mullvad off.
+  if [ $WAS_CONNECTED = yes ]; then
+    say "no internet with Mullvad on. Disconnect it to find the check server"
+    limit 15 mullvad disconnect > /dev/null 2>&1; sleep 3
+    CHECK_IP=$(dig +short +time=3 +tries=2 am.i.mullvad.net | grep -E '^[0-9.]+$' | head -1)
+  fi
+  if [ -z "$CHECK_IP" ] || ! reachable; then
+    fail "no internet before the test: stop"
+    exit 1
+  fi
+fi
+
+
+if [ "$PART" = outage ]; then
+  say "== outage: Wi-Fi off. There is no network"
+  wifi=$(networksetup -listallhardwareports | awk '/Wi-Fi|AirPort/{getline; print $2; exit}')
+  networksetup -setairportpower "$wifi" off; sleep 3
+  if online; then fail "the internet still works"; else pass "there is no internet now"; fi
+  exit $FAILED
+fi
+if [ "$PART" = hang ]; then
+  say "== hang: the Mullvad daemon is stopped. It answers no command"
+  [ "$(state)" = Connected ] || { fail "Mullvad must be connected for this part"; exit 1; }
+  if ! sudo -n /usr/bin/pkill -STOP -x mullvad-daemon 2> /dev/null; then
+    fail "no sudo rule to stop the daemon: run tests/allow-daemon-restart.sh"; exit 1
+  fi
+  sleep 3
+  if online; then fail "the internet still works"; else pass "there is no internet now"; fi
+  if limit 5 mullvad status > /dev/null 2>&1; then fail "the daemon still answers"; else pass "the daemon gives no answer"; fi
+  exit $FAILED
+fi
+if [ "$PART" = drill ]; then
+  say "== drill: the restore step gets 8 failed checks"
+  FAKE_OFFLINE=8
+  exit 0
+fi
+if [ "$PART" = hung ]; then
+  say "== hung: the restore step gets 4 failed checks, and the daemon ignores its commands"
+  FAKE_OFFLINE=4; FAKE_HUNG=1
+  exit 0
+fi
+
+say "== Mullvad connects"
+[ "$(state)" = Connected ] || limit 20 mullvad connect --wait > /dev/null 2>&1
+if [ "$(state)" = Connected ]; then pass "connected to $(connected_relay)"; else fail "Mullvad does not connect (state: $(state))"; exit 1; fi
+if dns_works; then say "note: the DNS of Mullvad works"
+else say "note: THE DNS OF MULLVAD GIVES NO ANSWER. Pages do not load with Mullvad on. Fix: ~/bin/fix-vpn"; fi
+
+if [ "$PART" = test ]; then
+  relay=$(connected_relay)
+  if wait_exit 10 "$relay"; then pass "traffic leaves through $relay"; else fail "no web request leaves through $relay in 10 s"; fi
+  say "== vpn test: the current relay, around the tunnel"
+  out=$(limit 25 "$VPN" test 2>&1); echo "$out" | tee -a "$LOG"
+  if echo "$out" | grep -q "^$relay "; then pass "the program tested $relay with the VPN on"; else fail "no result for $relay"; fi
+  exit $FAILED
+fi
+
+# The scan and watch parts start from a slow relay.
+limit 15 mullvad relay set location $SLOW > /dev/null 2>&1
+i=0; until [ "$(connected_relay)" = $SLOW ] && [ "$(state)" = Connected ] || [ $i -ge 12 ]; do sleep 1; i=$((i + 1)); done
+
+if [ "$PART" = scan ]; then
+  say "== vpn scan: from $SLOW, Mullvad changes to a faster relay"
+  out=$(limit 40 "$VPN" scan --relays 1 2>&1); echo "$out" | tee -a "$LOG"
+else
+  say "== vpn watch: from $SLOW, Mullvad changes to a faster relay"
+  "$VPN" watch --interval 4 > tests/.macos.watch 2>&1 &
+  watch_pid=$!
+  end=$(($(date +%s) + 40))
+  until grep -q "uses it now" tests/.macos.watch || [ "$(date +%s)" -ge "$end" ]; do sleep 1; done
+  kill $watch_pid 2> /dev/null
+  tee -a "$LOG" < tests/.macos.watch; rm -f tests/.macos.watch
+fi
+new=$(selected_relay)
+if [ -n "$new" ] && [ "$new" != $SLOW ]; then
+  if wait_exit 15 "$new"; then pass "Mullvad changed to $new, and traffic leaves through it"
+  else fail "Mullvad is set to $new, but no traffic leaves through it (state: $(state))"; fi
+else fail "the relay did not change (relay setting: ${new:-none})"; fi
+exit $FAILED
