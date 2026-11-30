@@ -354,7 +354,7 @@ async function load() {
     const reply = await fetch("data.json", { cache: "no-store" });
     state.data = await reply.json(); render();
   } catch (e) {
-    $("updated").textContent = "Cannot read the history: the vpn ui program does not answer.";
+    $("updated").textContent = "Cannot read the history: the mullvad-relay-picker ui program does not answer.";
   }
 }
 $("relay").onchange = ev => { state.relay = ev.target.value; render(); };

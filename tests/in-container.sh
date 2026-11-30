@@ -10,7 +10,7 @@
 # The daemon recovers from the two by itself. `exits_through` waits for that.
 set -eu
 SLOW=sg-sin-wg-101
-VPN=/target/release/vpn
+VPN=/target/release/mullvad-relay-picker
 fail() { echo "FAIL: $1"; exit 1; }
 selected() { mullvad relay get | grep -oE '[a-z]{2}-[a-z]{3}-wg-[0-9]+' | head -1; }
 # True when the traffic of the container leaves through relay $1.

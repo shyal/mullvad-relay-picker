@@ -38,7 +38,7 @@ fn path() -> Res<PathBuf> {
 }
 
 pub fn load() -> Res<Key> {
-    let text = std::fs::read_to_string(path()?).map_err(|_| "no key; run: vpn setup")?;
+    let text = std::fs::read_to_string(path()?).map_err(|_| "no key; run: mullvad-relay-picker setup")?;
     Ok(serde_json::from_str(&text)?)
 }
 

@@ -1,4 +1,4 @@
-//! `vpn ui`: the history as a web page, for this computer only.
+//! `mullvad-relay-picker ui`: the history as a web page, for this computer only.
 //!
 //! The server listens on 127.0.0.1, so no other computer can read the history.
 //! It has two addresses: `/` is the page, `/data.json` is the data of the page.

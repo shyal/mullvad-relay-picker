@@ -7,7 +7,7 @@ browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it cou
 be disruptive. So I decided to write a little app that regularly pings and
 benchmarks nearby relays for transfer speeds, and picks the fastest one.
 
-The program is `vpn`.
+The program is `mullvad-relay-picker`.
 
 The tests run in WireGuard tunnels inside this program (`boringtun` + `smoltcp`).
 Your connection does not change during a test. The only change is the relay
@@ -17,11 +17,11 @@ setting of Mullvad, when a better relay is found.
 
 ```
 cargo build --release
-target/release/vpn setup     # one time
-target/release/vpn scan      # test the 10 relays with the fastest ping, select the best
-target/release/vpn watch     # continue to test relays and change to a better one
-target/release/vpn list      # the newest full test of each relay
-target/release/vpn test      # test the current relay, or the direct line if Mullvad is off
+target/release/mullvad-relay-picker setup     # one time
+target/release/mullvad-relay-picker scan      # test the 10 relays with the fastest ping, select the best
+target/release/mullvad-relay-picker watch     # continue to test relays and change to a better one
+target/release/mullvad-relay-picker list      # the newest full test of each relay
+target/release/mullvad-relay-picker test      # test the current relay, or the direct line if Mullvad is off
 ```
 
 `scan` and `watch` have `--dry-run`: they test and report, and Mullvad is not changed.
@@ -82,9 +82,9 @@ tests/container.sh          # the program against a real Mullvad, in a Linux con
 
 | PART | What it does | Time |
 |---|---|---|
-| `test` | `vpn test` measures the current relay around the tunnel | 17 s |
-| `scan` | from a slow relay, `vpn scan` changes Mullvad to a faster relay | 35 s |
-| `watch` | from a slow relay, `vpn watch` changes Mullvad to a faster relay | 38 s |
+| `test` | `mullvad-relay-picker test` measures the current relay around the tunnel | 17 s |
+| `scan` | from a slow relay, `mullvad-relay-picker scan` changes Mullvad to a faster relay | 35 s |
+| `watch` | from a slow relay, `mullvad-relay-picker watch` changes Mullvad to a faster relay | 38 s |
 | `outage` | a real outage: Wi-Fi off. The restore step sets it to on | 30 s |
 | `hang` | a real hang: the daemon is stopped. The restore step restarts it | 38 s |
 | `hung` | the restore step with a daemon that ignores commands (simulated) | 28 s |

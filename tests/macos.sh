@@ -3,8 +3,8 @@
 #
 #   tests/macos.sh PART [LIMIT]
 #     PART  = test:  the program tests the current relay around the tunnel
-#             scan:  from a slow relay, `vpn scan` changes Mullvad to a faster relay
-#             watch: from a slow relay, `vpn watch` changes Mullvad to a faster relay
+#             scan:  from a slow relay, `mullvad-relay-picker scan` changes Mullvad to a faster relay
+#             watch: from a slow relay, `mullvad-relay-picker watch` changes Mullvad to a faster relay
 #             outage: a real outage: Wi-Fi off. The restore step must get the
 #                    internet back
 #             hang:  a real hang: the Mullvad daemon is stopped (SIGSTOP). There
@@ -26,7 +26,7 @@
 # The test never sets lockdown mode to on. The log is tests/macos.log.
 set -u
 cd "$(dirname "$0")/.."
-VPN=$PWD/target/release/vpn
+VPN=$PWD/target/release/mullvad-relay-picker
 LOG=$PWD/tests/macos.log
 DONE=$PWD/tests/.macos.done
 SLOW=sg-sin-wg-101
@@ -269,7 +269,7 @@ else say "note: THE DNS OF MULLVAD GIVES NO ANSWER. Pages do not load with Mullv
 if [ "$PART" = test ]; then
   relay=$(connected_relay)
   if wait_exit 10 "$relay"; then pass "traffic leaves through $relay"; else fail "no web request leaves through $relay in 10 s"; fi
-  say "== vpn test: the current relay, around the tunnel"
+  say "== mullvad-relay-picker test: the current relay, around the tunnel"
   out=$(limit 25 "$VPN" test 2>&1); echo "$out" | tee -a "$LOG"
   if echo "$out" | grep -q "^$relay "; then pass "the program tested $relay with the VPN on"; else fail "no result for $relay"; fi
   exit $FAILED
@@ -280,10 +280,10 @@ limit 15 mullvad relay set location $SLOW > /dev/null 2>&1
 i=0; until [ "$(connected_relay)" = $SLOW ] && [ "$(state)" = Connected ] || [ $i -ge 12 ]; do sleep 1; i=$((i + 1)); done
 
 if [ "$PART" = scan ]; then
-  say "== vpn scan: from $SLOW, Mullvad changes to a faster relay"
+  say "== mullvad-relay-picker scan: from $SLOW, Mullvad changes to a faster relay"
   out=$(limit 40 "$VPN" scan --relays 1 2>&1); echo "$out" | tee -a "$LOG"
 else
-  say "== vpn watch: from $SLOW, Mullvad changes to a faster relay"
+  say "== mullvad-relay-picker watch: from $SLOW, Mullvad changes to a faster relay"
   "$VPN" watch --interval 4 > tests/.macos.watch 2>&1 &
   watch_pid=$!
   end=$(($(date +%s) + 40))

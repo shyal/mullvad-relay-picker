@@ -742,6 +742,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mullvad-relay-picker"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "boringtun",
+ "chrono",
+ "clap",
+ "rand_core",
+ "rustls",
+ "serde",
+ "serde_json",
+ "smoltcp",
+ "ureq",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "nix"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1255,23 +1272,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vpn"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "boringtun",
- "chrono",
- "clap",
- "rand_core",
- "rustls",
- "serde",
- "serde_json",
- "smoltcp",
- "ureq",
- "webpki-roots 0.26.11",
-]
 
 [[package]]
 name = "wasi"

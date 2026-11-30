@@ -1,11 +1,11 @@
-// The menu bar item of the vpn program.
+// The menu bar item of the mullvad-relay-picker program.
 //
 // In the bar: the city code of the current relay and its newest small-test
 // time, for example "MNL 13 ms". On a click: the current relay, a chart of its
 // recent small tests, the best relays, the last relay change, and a link to the
 // full history page.
 //
-// The data comes from the `vpn ui` job at http://127.0.0.1:8765/data.json.
+// The data comes from the `mullvad-relay-picker ui` job at http://127.0.0.1:8765/data.json.
 // This program only reads. It does not change Mullvad.
 
 import AppKit
@@ -19,7 +19,7 @@ let chartSeconds = 2.0 * 3600
 /// Rows in the list of best relays.
 let bestRows = 8
 /// A relay below this part of the median download speed is not in the list of
-/// best relays. The vpn program uses the same rule when it selects a relay.
+/// best relays. The mullvad-relay-picker program uses the same rule when it selects a relay.
 let minDownRatio = 0.5
 
 // MARK: - Data
@@ -265,7 +265,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         }
         guard let h = history, problem == nil else {
-            menu.addItem(textRow(styled("No data from the vpn ui job.", weight: .semibold), width: width))
+            menu.addItem(textRow(styled("No data from the mullvad-relay-picker ui job.", weight: .semibold), width: width))
             menu.addItem(textRow(styled(problem ?? "The first read is not complete.", size: 11, dim: true), width: width))
             return
         }

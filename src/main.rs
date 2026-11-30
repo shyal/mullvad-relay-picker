@@ -143,7 +143,7 @@ fn check_path() -> Res<()> {
     if cfg!(target_os = "linux") {
         mullvad::exclude_process(std::process::id())?;
     } else if !mullvad::is_excluded(&exe()?)? {
-        return Err("Mullvad is connected and this program is not in its split tunnel list; run: vpn setup".into());
+        return Err("Mullvad is connected and this program is not in its split tunnel list; run: mullvad-relay-picker setup".into());
     }
     if mullvad::exits_through_mullvad()? {
         return Err("this program is in the Mullvad split tunnel list, but its packets go through the tunnel".into());
