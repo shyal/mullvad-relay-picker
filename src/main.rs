@@ -232,17 +232,7 @@ fn scan(relays: &Relays, args: &ScanArgs) -> Res<String> {
         }
     }
 
-    // The lowest score among the relays with a usable download speed.
-    let speeds: Vec<f64> = samples.iter().map(|s| s.down_mbps).collect();
-    let floor = if speeds.is_empty() {
-        0.0
-    } else {
-        MIN_DOWN_RATIO * quantile(&speeds, 0.5)
-    };
-    let usable = samples.iter().filter(|s| s.down_mbps >= floor);
-    let best = usable
-        .min_by(|a, b| a.score().total_cmp(&b.score()))
-        .ok_or("no relay gave a measurement")?;
+    let best = best(&samples).ok_or("no relay gave a measurement")?;
 
     let place = format!("{} ({})", best.relay, relays.city(&best.relay));
     if args.dry_run {
@@ -262,6 +252,20 @@ fn scan(relays: &Relays, args: &ScanArgs) -> Res<String> {
         println!("\nFastest: {place}. Mullvad uses it now.");
     }
     Ok(best.relay.clone())
+}
+
+/// The lowest score among the relays with a usable download speed.
+/// See `MIN_DOWN_RATIO`.
+fn best(samples: &[Sample]) -> Option<&Sample> {
+    if samples.is_empty() {
+        return None;
+    }
+    let speeds: Vec<f64> = samples.iter().map(|s| s.down_mbps).collect();
+    let floor = MIN_DOWN_RATIO * quantile(&speeds, 0.5);
+    samples
+        .iter()
+        .filter(|s| s.down_mbps >= floor)
+        .min_by(|a, b| a.score().total_cmp(&b.score()))
 }
 
 /// A random number in [0, 1).
@@ -548,5 +552,69 @@ fn print_table(relays: &Relays, rows: &[&Sample], age: bool) {
     println!("{}", header(age));
     for s in rows {
         println!("{}", row(relays, s, age));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A full test with this score (all of it in the loaded round trip) and this download speed.
+    fn sample(relay: &str, score: f64, mbps: f64) -> Sample {
+        Sample::new(relay, 5.0, 0.0, score, (score, mbps))
+    }
+
+    #[test]
+    fn best_is_none_without_samples() {
+        assert!(best(&[]).is_none());
+    }
+
+    #[test]
+    fn best_is_the_lowest_score() {
+        let samples = [
+            sample("a", 120.0, 90.0),
+            sample("b", 36.0, 85.0),
+            sample("c", 60.0, 95.0),
+        ];
+        assert_eq!(best(&samples).unwrap().relay, "b");
+    }
+
+    #[test]
+    fn best_leaves_out_a_relay_with_a_low_download_speed() {
+        // "slow" has the lowest score, but almost no speed: the median speed is 90 Mbps.
+        let samples = [
+            sample("slow", 10.0, 1.0),
+            sample("a", 60.0, 90.0),
+            sample("b", 40.0, 95.0),
+        ];
+        assert_eq!(best(&samples).unwrap().relay, "b");
+        // A relay at exactly the limit, half of the median, stays in.
+        let samples = [
+            sample("half", 10.0, 45.0),
+            sample("a", 60.0, 90.0),
+            sample("b", 40.0, 95.0),
+        ];
+        assert_eq!(best(&samples).unwrap().relay, "half");
+    }
+
+    #[test]
+    fn best_of_one_relay_is_that_relay() {
+        // A scan of one relay: its own speed is the median, so the limit does not remove it.
+        assert_eq!(best(&[sample("only", 700.0, 0.5)]).unwrap().relay, "only");
+    }
+
+    #[test]
+    fn pick_near_front_gives_an_item_of_the_list() {
+        assert_eq!(pick_near_front::<u8>(&[]), None);
+        assert_eq!(pick_near_front(&[7]), Some(7));
+        let list = [1, 2, 3, 4, 5];
+        let mut first = 0;
+        for _ in 0..400 {
+            let picked = pick_near_front(&list).unwrap();
+            assert!(list.contains(&picked));
+            first += usize::from(picked == 1);
+        }
+        // The first item is the most probable one: about half of the picks, with RANK_DECAY 0.5.
+        assert!(first > 100, "the first item was picked {first} times of 400");
     }
 }

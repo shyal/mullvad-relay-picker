@@ -292,4 +292,23 @@ mod tests {
         assert_eq!(dns_answer(&reply), Some(Ipv4Addr::new(10, 2, 3, 4)));
         assert_eq!(dns_answer(&reply[..20]), None);
     }
+
+    #[test]
+    fn dns_query_bytes() {
+        let expected = [
+            0x12, 0x34, // id
+            0x01, 0x00, // recursion desired
+            0, 1, 0, 0, 0, 0, 0, 0, // one question, no other records
+            1, b'a', 2, b'i', b'o', 0, // the name a.io
+            0, 1, 0, 1, // type A, class IN
+        ];
+        assert_eq!(dns_query("a.io", 0x1234), expected);
+    }
+
+    #[test]
+    fn score_is_dns_plus_loaded_round_trip() {
+        let sample = Sample::new("se-got-wg-001", 5.0, 6.0, 7.0, (30.0, 90.0));
+        assert_eq!(sample.score(), 36.0);
+        assert_eq!(sample.down_mbps, 90.0);
+    }
 }

@@ -123,3 +123,27 @@ pub fn create() -> Res<Key> {
     file.write_all(serde_json::to_string_pretty(&key)?.as_bytes())?;
     Ok(key)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_32_bytes_in_base64() {
+        assert_eq!(decode(&BASE64.encode([7u8; 32])).unwrap(), [7u8; 32]);
+        let short = decode(&BASE64.encode([7u8; 31])).err().unwrap().to_string();
+        assert!(short.contains("32 bytes"), "{short}");
+        assert!(decode("not base64 !").is_err());
+    }
+
+    #[test]
+    fn public_key_of_a_private_key() {
+        // RFC 7748, section 6.1: the private key of Alice and her public key.
+        let key = Key {
+            private_key: "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=".into(),
+            address: Ipv4Addr::new(10, 64, 0, 2),
+            name: String::new(),
+        };
+        assert_eq!(key.public().unwrap(), "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=");
+    }
+}
