@@ -2,7 +2,12 @@
 
 # mullvad-relay-picker
 
-Finds the fastest Mullvad relay and selects it in the Mullvad app. The program is `vpn`.
+My Mullvad VPN was the slowest component in my fibre internet setup. Everyday
+browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it could
+be disruptive. So I decided to write a little app that regularly pings and
+benchmarks nearby relays for transfer speeds, and picks the fastest one.
+
+The program is `vpn`.
 
 The tests run in WireGuard tunnels inside this program (`boringtun` + `smoltcp`).
 Your connection does not change during a test. The only change is the relay
