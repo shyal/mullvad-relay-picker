@@ -13,9 +13,12 @@ on:
 permissions:
   contents: read
 
+# One run at a time for each branch. A push does not cancel a run that is in
+# progress, so each pushed commit gets a result. In a pull request, a newer
+# commit cancels the run of the older one.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rust:
@@ -113,3 +116,34 @@ jobs:
         run: |
           "$CARGO_AUDIT" audit --version
           "$CARGO_AUDIT" audit
+
+  coverage:
+    name: Test coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the Rust toolchain with llvm-tools
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools
+          rustup default stable
+          rustc --version
+      - name: Install cargo-llvm-cov
+        env:
+          CARGO_LLVM_COV_VERSION: 0.9.2
+          # The release has no checksum file. This is the SHA-256 of the file
+          # as it was on 2026-12-01.
+          CARGO_LLVM_COV_SHA256: 1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/cargo-llvm-cov.tar.gz" \
+            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${CARGO_LLVM_COV_SHA256}  $RUNNER_TEMP/cargo-llvm-cov.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/cargo-llvm-cov.tar.gz" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Coverage of the unit tests
+        # The unit tests do not run the tunnel code: it needs a Mullvad account
+        # and real relays. So the total is low. This step prints the numbers.
+        # It has no floor yet: the floor comes from the first measured value.
+        run: |
+          cargo llvm-cov --version
+          cargo llvm-cov --locked --summary-only
