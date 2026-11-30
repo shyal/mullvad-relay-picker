@@ -1,0 +1,10 @@
+# Secrets scan. The default rules of gitleaks stay on.
+[extend]
+useDefault = true
+
+# One exact value is permitted: the private key of "Alice" from RFC 7748,
+# section 6.1. It is a published test value, used in a unit test in src/key.rs.
+# It is not a key of a person or of an account.
+[allowlist]
+description = "RFC 7748 section 6.1 test key"
+regexes = ['''dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=''']
