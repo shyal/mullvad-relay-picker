@@ -1,6 +1,8 @@
-# vpn
+![A world map of dots with relay nodes. Curved test lines go from one node to eight relays, and one amber line goes to the picked relay.](docs/header.png)
 
-Finds the fastest Mullvad relay and selects it in the Mullvad app.
+# mullvad-relay-picker
+
+Finds the fastest Mullvad relay and selects it in the Mullvad app. The program is `vpn`.
 
 The tests run in WireGuard tunnels inside this program (`boringtun` + `smoltcp`).
 Your connection does not change during a test. The only change is the relay
