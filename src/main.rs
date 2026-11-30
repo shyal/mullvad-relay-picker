@@ -282,6 +282,11 @@ fn pick_near_front<T: Copy>(best_first: &[T]) -> Option<T> {
         .copied()
 }
 
+/// The result of a small test of a relay with no handshake: the two timeouts, in ms.
+fn no_answer_ms() -> f64 {
+    measure::ms(measure::DNS_TIMEOUT + measure::PROBE_TIMEOUT)
+}
+
 /// The small test of one relay: DNS plus idle round trip, in ms. `None` if there is no handshake.
 fn light(key: &key::Key, relay: &Relay, relays: &Relays) -> Option<f64> {
     Tunnel::open(key, relay, relays.dns)
@@ -360,17 +365,7 @@ impl<'r> Watch<'r> {
             check_path()?;
             self.connected = Some(now_connected.clone());
         }
-        if self.pinged_at.is_none_or(|at| at.elapsed() > REFRESH) {
-            let all: Vec<&Relay> = relays.relays.iter().collect();
-            let order = by_ping(&all);
-            log(format!("ping: {} relays answered", order.len()));
-            if order.len() * 2 < all.len() {
-                return Err("less than half of the relays answered the ping".into());
-            }
-            self.ping_order = order;
-            self.pinged_at = Some(Instant::now());
-            self.refused.clear();
-        }
+        self.refresh_ping_order()?;
 
         let selected = now_connected.or(mullvad::selected_relay()?);
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
@@ -394,14 +389,43 @@ impl<'r> Watch<'r> {
         };
         self.test_current = !self.test_current;
 
-        // A relay with no handshake counts as the two timeouts.
-        let no_answer = measure::ms(measure::DNS_TIMEOUT + measure::PROBE_TIMEOUT);
-        let measured = light(&self.key, target, relays);
+        let result = self.small_test(target, current);
+        let current_result = self.results.get(&current.hostname).copied().unwrap_or(no_answer_ms());
+        if target.hostname == current.hostname
+            || result >= SWITCH_RATIO * current_result
+            || self.refused.contains_key(&target.hostname)
+        {
+            return Ok(());
+        }
+        self.full_test_and_change(target, current)
+    }
+
+    /// Ping all relays again if the last ping is older than `REFRESH`.
+    fn refresh_ping_order(&mut self) -> Res<()> {
+        if self.pinged_at.is_some_and(|at| at.elapsed() <= REFRESH) {
+            return Ok(());
+        }
+        let all: Vec<&'r Relay> = self.relays.relays.iter().collect();
+        let order = by_ping(&all);
+        log(format!("ping: {} relays answered", order.len()));
+        if order.len() * 2 < all.len() {
+            return Err("less than half of the relays answered the ping".into());
+        }
+        self.ping_order = order;
+        self.pinged_at = Some(Instant::now());
+        self.refused.clear();
+        Ok(())
+    }
+
+    /// The small test of `target`. The result goes to the history, to the
+    /// table of results and to the log. Returns the result in ms.
+    fn small_test(&mut self, target: &Relay, current: &Relay) -> f64 {
+        let measured = light(&self.key, target, self.relays);
         store::event(
             &target.hostname,
             measured.map_or(store::Event::NoAnswer, |ms| store::Event::Light { ms }),
         );
-        let result = measured.unwrap_or(no_answer);
+        let result = measured.unwrap_or(no_answer_ms());
         self.results.insert(target.hostname.clone(), result);
         let role = if target.hostname == current.hostname {
             "current"
@@ -411,18 +435,16 @@ impl<'r> Watch<'r> {
         log(format!(
             "{:<16} {:<14} {result:>5.0} ms  {role}, {} relays tested",
             target.hostname,
-            relays.city(&target.hostname),
+            self.relays.city(&target.hostname),
             self.results.len()
         ));
+        result
+    }
 
-        let current_result = self.results.get(&current.hostname).copied().unwrap_or(no_answer);
-        if target.hostname == current.hostname
-            || result >= SWITCH_RATIO * current_result
-            || self.refused.contains_key(&target.hostname)
-        {
-            return Ok(());
-        }
-        // The full test of the two relays decides.
+    /// The full test of `target` and of the current relay decides. Mullvad
+    /// changes to `target` only if it is better there also.
+    fn full_test_and_change(&mut self, target: &Relay, current: &Relay) -> Res<()> {
+        let relays = self.relays;
         let full = |relay: &Relay| {
             let sample = Tunnel::open(&self.key, relay, relays.dns)
                 .ok()?

@@ -69,9 +69,11 @@ impl Link {
                 link.initiate(true);
                 sent = Instant::now();
             }
-            if let Ok(n) = link.udp.recv(&mut datagram) {
-                link.decrypt(&datagram[..n], &mut |_| {});
-            }
+            let Ok(n) = link.udp.recv(&mut datagram) else {
+                continue;
+            };
+            // A handshake reply has no IP packet in it, so the sink does nothing.
+            link.decrypt(&datagram[..n], &mut |_| {});
         }
         Ok((link, ms(sent.elapsed())))
     }
@@ -365,75 +367,117 @@ impl Tunnel {
         let start = Instant::now();
         let mut bytes = 0u64;
         let mut warm: Option<(Instant, u64)> = None;
-        let mut probe: Option<(SocketHandle, Instant, usize)> = None;
-        let mut probe_at = start;
-        let mut times = Vec::new();
+        let mut probes = Probes {
+            open: None,
+            opened_at: start,
+            times: Vec::new(),
+        };
         let mut refused = false;
         let mut plain = vec![0u8; 64 * 1024];
 
         while start.elapsed() < LOAD_WARMUP + LOAD_TIME && !refused {
             self.pump();
             for d in &mut downloads {
-                let socket = self.sockets.get_mut::<tcp::Socket>(d.socket);
-                while socket.can_recv() {
-                    let tls = &mut d.tls;
-                    let taken = socket.recv(|data| {
-                        let n = tls.read_tls(&mut &*data).unwrap_or(0);
-                        (n, n)
-                    });
-                    refused |= d.tls.process_new_packets().is_err();
-                    while let Ok(n @ 1..) = d.tls.reader().read(&mut plain) {
-                        bytes += n as u64;
-                        let missing = 12usize.saturating_sub(d.head.len());
-                        d.head.extend(&plain[..n.min(missing)]);
-                    }
-                    if refused || taken.unwrap_or(0) == 0 {
-                        break;
-                    }
-                }
-                if !d.requested && !d.tls.is_handshaking() {
-                    let _ = d.tls.writer().write_all(request.as_bytes());
-                    d.requested = true;
-                }
-                while d.tls.wants_write() && socket.can_send() {
-                    let mut record = Vec::new();
-                    if d.tls.write_tls(&mut record).is_err() || socket.send_slice(&record).is_err() {
-                        break;
-                    }
-                }
-                refused |= d.head.len() == 12 && &d.head[9..] != b"200";
+                let (received, bad) = self.move_data(d, request.as_bytes(), &mut plain);
+                bytes += received;
+                refused |= bad;
             }
-
             if warm.is_none() && start.elapsed() >= LOAD_WARMUP {
                 warm = Some((Instant::now(), bytes));
             }
-            match probe {
-                Some((socket, sent, target)) => {
-                    let state = self.tcp_state(socket);
-                    let done = state == tcp::State::Established;
-                    if done || state == tcp::State::Closed || sent.elapsed() > PROBE_TIMEOUT {
-                        times.push((target, if done { ms(sent.elapsed()) } else { ms(PROBE_TIMEOUT) }));
-                        self.tcp_close(socket);
-                        probe = None;
-                    }
-                }
-                None if warm.is_some() && probe_at.elapsed() >= PROBE_GAP => {
-                    let target = times.len() % 3;
-                    probe_at = Instant::now();
-                    probe = Some((self.tcp_open(PROBE_TARGETS[target], 1024, 1024), probe_at, target));
-                }
-                None => {}
-            }
+            self.probe(&mut probes, warm.is_some());
         }
 
-        for socket in downloads.iter().map(|d| d.socket).chain(probe.map(|p| p.0)) {
+        for socket in downloads.iter().map(|d| d.socket).chain(probes.open.map(|p| p.0)) {
             self.tcp_close(socket);
         }
         let (warm_at, warm_bytes) = warm?;
-        if refused || times.is_empty() {
+        if refused || probes.times.is_empty() {
             return None;
         }
         let mbps = (bytes - warm_bytes) as f64 * 8.0 / 1e6 / warm_at.elapsed().as_secs_f64();
-        Some((times, mbps))
+        Some((probes.times, mbps))
     }
+
+    /// One pass for one download: take the data that arrived, send the request
+    /// one time, and send what TLS has to send. Returns the bytes of the file
+    /// that arrived, and true if the server refused (a TLS error, or an HTTP
+    /// status that is not 200).
+    fn move_data(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> (u64, bool) {
+        let socket = self.sockets.get_mut::<tcp::Socket>(d.socket);
+        let mut bytes = 0u64;
+        let mut refused = false;
+        while socket.can_recv() {
+            let tls = &mut d.tls;
+            let taken = socket.recv(|data| {
+                let n = tls.read_tls(&mut &*data).unwrap_or(0);
+                (n, n)
+            });
+            refused |= d.tls.process_new_packets().is_err();
+            while let Ok(n @ 1..) = d.tls.reader().read(plain) {
+                bytes += n as u64;
+                let missing = 12usize.saturating_sub(d.head.len());
+                d.head.extend(&plain[..n.min(missing)]);
+            }
+            if refused || taken.unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        if !d.requested && !d.tls.is_handshaking() {
+            let _ = d.tls.writer().write_all(request);
+            d.requested = true;
+        }
+        while d.tls.wants_write() && socket.can_send() {
+            let mut record = Vec::new();
+            if d.tls.write_tls(&mut record).is_err() || socket.send_slice(&record).is_err() {
+                break;
+            }
+        }
+        refused |= d.head.len() == 12 && &d.head[9..] != b"200";
+        (bytes, refused)
+    }
+
+    /// The result of an open probe, in ms: the time of the connect, or the
+    /// timeout if the probe failed. `None` while the probe has no result yet.
+    fn probe_time(&self, socket: SocketHandle, sent: Instant) -> Option<f64> {
+        let state = self.tcp_state(socket);
+        if state == tcp::State::Established {
+            return Some(ms(sent.elapsed()));
+        }
+        if state == tcp::State::Closed || sent.elapsed() > PROBE_TIMEOUT {
+            return Some(ms(PROBE_TIMEOUT));
+        }
+        None
+    }
+
+    /// One pass for the probes: close the open probe if it has a result, or
+    /// open the next one when the warm-up is done and the gap has passed.
+    fn probe(&mut self, probes: &mut Probes, warm: bool) {
+        match probes.open {
+            Some((socket, sent, target)) => {
+                if let Some(time) = self.probe_time(socket, sent) {
+                    probes.times.push((target, time));
+                    self.tcp_close(socket);
+                    probes.open = None;
+                }
+            }
+            None if warm && probes.opened_at.elapsed() >= PROBE_GAP => {
+                let target = probes.times.len() % 3;
+                probes.opened_at = Instant::now();
+                let socket = self.tcp_open(PROBE_TARGETS[target], 1024, 1024);
+                probes.open = Some((socket, probes.opened_at, target));
+            }
+            None => {}
+        }
+    }
+}
+
+/// The probes of one load test: TCP connects, one at a time.
+struct Probes {
+    /// The probe that has no result yet: its socket, its start and its target.
+    open: Option<(SocketHandle, Instant, usize)>,
+    /// The start of the newest probe.
+    opened_at: Instant,
+    /// The results: (index in `PROBE_TARGETS`, ms).
+    times: Vec<(usize, f64)>,
 }

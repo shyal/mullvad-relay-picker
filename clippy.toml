@@ -1,0 +1,6 @@
+# Limits for the lint rules that Cargo.toml turns on.
+# A function over one of these limits fails the lint.
+cognitive-complexity-threshold = 15
+excessive-nesting-threshold = 4
+too-many-arguments-threshold = 5
+too-many-lines-threshold = 80
