@@ -53,10 +53,10 @@ jobs:
         run: |
           swiftc --version
           sh widget/build.sh
-          test -x widget/build/RelayBar.app/Contents/MacOS/RelayBar
-          test -x widget/build/RelayBar.app/Contents/MacOS/mullvad-relay-picker
-          plutil -lint widget/build/RelayBar.app/Contents/Info.plist
-          codesign --verify --deep --strict widget/build/RelayBar.app
+          test -x widget/build/MullvadRelayPicker.app/Contents/MacOS/MullvadRelayPicker
+          test -x widget/build/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker
+          plutil -lint widget/build/MullvadRelayPicker.app/Contents/Info.plist
+          codesign --verify --deep --strict widget/build/MullvadRelayPicker.app
 
   scripts:
     name: Shell scripts

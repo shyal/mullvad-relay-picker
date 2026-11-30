@@ -1,6 +1,6 @@
 // Draws the app icon and writes it as an iconset directory:
 //   swiftc -o /tmp/icon widget/icon.swift && /tmp/icon <directory>.iconset
-// widget/build.sh does not run this. The result, widget/RelayBar.icns, is in the repo.
+// widget/build.sh does not run this. The result, widget/MullvadRelayPicker.icns, is in the repo.
 // To make it again:  sh widget/build.sh --icon
 
 import AppKit
@@ -30,7 +30,7 @@ func icon(pixels: Int) -> NSBitmapImageRep {
     return rep
 }
 
-let directory = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "RelayBar.iconset"
+let directory = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "MullvadRelayPicker.iconset"
 try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
 for (points, scale) in [(16, 1), (16, 2), (32, 1), (32, 2), (128, 1), (128, 2), (256, 1), (256, 2), (512, 1), (512, 2)] {
     let name = "icon_\(points)x\(points)\(scale == 2 ? "@2x" : "").png"

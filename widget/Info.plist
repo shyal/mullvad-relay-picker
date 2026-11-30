@@ -3,17 +3,17 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key>
-    <string>RelayBar</string>
+    <string>MullvadRelayPicker</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.shyal.RelayBar</string>
+    <string>io.github.shyal.MullvadRelayPicker</string>
     <key>CFBundleName</key>
-    <string>RelayBar</string>
+    <string>MullvadRelayPicker</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleDisplayName</key>
-    <string>RelayBar</string>
+    <string>MullvadRelayPicker</string>
     <key>CFBundleIconFile</key>
-    <string>RelayBar</string>
+    <string>MullvadRelayPicker</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <!-- widget/build.sh puts the version of Cargo.toml in the two version keys. -->

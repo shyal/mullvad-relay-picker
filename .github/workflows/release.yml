@@ -1,6 +1,6 @@
 name: Release
 
-# A pushed tag v<version> builds RelayBar.app for Apple silicon and Intel and
+# A pushed tag v<version> builds MullvadRelayPicker.app for Apple silicon and Intel and
 # puts the zip in a GitHub release of that tag. The version in Cargo.toml must
 # be the version of the tag.
 
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   macos:
-    name: RelayBar.app
+    name: MullvadRelayPicker.app
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,11 +29,11 @@ jobs:
       - name: Build the app
         run: |
           sh widget/build.sh --universal --zip
-          codesign --verify --deep --strict widget/build/RelayBar.app
-          shasum -a 256 widget/build/RelayBar-*-macos.zip
+          codesign --verify --deep --strict widget/build/MullvadRelayPicker.app
+          shasum -a 256 widget/build/MullvadRelayPicker-*-macos.zip
       - name: Make the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" widget/build/RelayBar-*-macos.zip \
+          gh release create "$GITHUB_REF_NAME" widget/build/MullvadRelayPicker-*-macos.zip \
             --title "$GITHUB_REF_NAME" --generate-notes

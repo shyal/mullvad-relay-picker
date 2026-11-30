@@ -25,22 +25,22 @@ setting of Mullvad, when a better relay is found.
 
 ### macOS app (download)
 
-1. Download `RelayBar-<version>-macos.zip` from the
+1. Download `MullvadRelayPicker-<version>-macos.zip` from the
    [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest).
    One app for Apple silicon and Intel, macOS 13 or later.
-2. Unzip it and move `RelayBar.app` to the Applications folder. It must stay
+2. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
    there: Mullvad knows the test program by its path.
 3. The app is not notarized by Apple, so macOS blocks the first start. Run this
    once, then open the app:
    ```
-   xattr -dr com.apple.quarantine /Applications/RelayBar.app
+   xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
 
 The Mullvad VPN app must be installed and logged in. At the first start
-RelayBar asks before it adds one device to your Mullvad account (see
+MullvadRelayPicker asks before it adds one device to your Mullvad account (see
 [What setup does](#what-setup-does)). Then it tests relays in the background,
 as `watch` below, and shows them in the menu bar. Quit stops the tests.
-The menu has "Start at login" and "Show the log" (`~/Library/Logs/RelayBar.log`).
+The menu has "Start at login" and "Show the log" (`~/Library/Logs/MullvadRelayPicker.log`).
 
 ### macOS app (from source)
 
@@ -51,7 +51,7 @@ sh install.sh
 It builds the app, puts it in `/Applications` and opens it. It needs Rust
 (`cargo`) and the Xcode command line tools (`swiftc`). An app built on your own
 computer needs no `xattr` step. `sh widget/build.sh` only builds, into
-`widget/build/RelayBar.app`.
+`widget/build/MullvadRelayPicker.app`.
 
 ### Linux, or the command line only
 
@@ -113,7 +113,7 @@ is below 0.8 of the current score, because each change breaks open connections.
 ```
 target/release/mullvad-relay-picker ui        # the history page at http://127.0.0.1:8765
 target/release/mullvad-relay-picker run       # watch and ui in one process
-sh widget/build.sh                            # macOS: the app, widget/build/RelayBar.app
+sh widget/build.sh                            # macOS: the app, widget/build/MullvadRelayPicker.app
 ```
 
 The page shows the tests of each relay, the relay changes, and the relays that
@@ -211,7 +211,7 @@ container tests the Linux form.
 Set the version in `Cargo.toml`, commit, then push a tag of the same version:
 
 ```
-git tag v0.1.0 && git push origin v0.1.0
+git tag v0.1.1 && git push origin v0.1.1
 ```
 
 The `Release` workflow builds the app for Apple silicon and Intel and puts the

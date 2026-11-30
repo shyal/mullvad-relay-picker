@@ -36,7 +36,7 @@ done
 # The menu bar item: its own snapshot mode draws it with its menu open, in the
 # top right corner of an invented desktop.
 sh widget/build.sh >/dev/null
-widget/build/RelayBar.app/Contents/MacOS/RelayBar --data "http://127.0.0.1:$port/data.json" --snapshot "$site"
+widget/build/MullvadRelayPicker.app/Contents/MacOS/MullvadRelayPicker --data "http://127.0.0.1:$port/data.json" --snapshot "$site"
 mv "$site/widget.png" docs/screenshot-widget.png
 
 # The history page: a browser with no window and a new, empty profile.

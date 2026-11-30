@@ -347,7 +347,7 @@ let pickerPath: String? = {
     return FileManager.default.isExecutableFile(atPath: path) ? path : nil
 }()
 let keyPath = NSHomeDirectory() + "/.config/mullvad-relay-picker/key.json"
-let logPath = NSHomeDirectory() + "/Library/Logs/RelayBar.log"
+let logPath = NSHomeDirectory() + "/Library/Logs/MullvadRelayPicker.log"
 /// An app that Finder starts has a short PATH. The `mullvad` command is in /usr/local/bin.
 let toolPath = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 /// Seconds before a job that stopped, or a setup that failed, starts again.
@@ -402,7 +402,7 @@ final class Job {
             return fail("The mullvad command is not found. Install the Mullvad VPN app and log in to it.")
         }
         if !agreed && !FileManager.default.fileExists(atPath: keyPath) {
-            let text = "RelayBar tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nRelayBar also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN."
+            let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN."
             guard ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"]) else {
                 NSApp.terminate(nil)
                 return
@@ -564,13 +564,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // macOS runs an app that was downloaded and not moved from a random read-only
         // path. Mullvad excludes the test program by its path, so that path is of no use.
         if Bundle.main.bundlePath.contains("/AppTranslocation/") {
-            _ = ask("Move RelayBar to the Applications folder", "Then open it again. RelayBar must stay in one place, because Mullvad knows its test program by its path.", buttons: ["Quit"])
+            _ = ask("Move MullvadRelayPicker to the Applications folder", "Then open it again. MullvadRelayPicker must stay in one place, because Mullvad knows its test program by its path.", buttons: ["Quit"])
             NSApp.terminate(nil)
             return
         }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         // With a saved name, macOS keeps the place that the user gives the item (Cmd-drag).
-        item.autosaveName = "io.github.shyal.RelayBar"
+        item.autosaveName = "io.github.shyal.MullvadRelayPicker"
         item.button?.imagePosition = .imageOnly
         showBar()
         let menu = NSMenu()
