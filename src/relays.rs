@@ -50,7 +50,9 @@ impl Relays {
     }
 
     pub fn city(&self, hostname: &str) -> &str {
-        self.get(hostname).and_then(|r| self.locations.get(&r.location)).map_or("-", |l| l.city.as_str())
+        self.get(hostname)
+            .and_then(|r| self.locations.get(&r.location))
+            .map_or("-", |l| l.city.as_str())
     }
 
     /// The relays that match one of the filters: a hostname, a city code or a
@@ -66,7 +68,11 @@ impl Relays {
         if let Some(f) = filters.iter().find(|f| !self.relays.iter().any(|r| matches(r, f))) {
             return Err(format!("no relay, city or country matches \"{f}\"").into());
         }
-        Ok(self.relays.iter().filter(|r| filters.iter().any(|f| matches(r, f))).collect())
+        Ok(self
+            .relays
+            .iter()
+            .filter(|r| filters.iter().any(|f| matches(r, f)))
+            .collect())
     }
 }
 
@@ -74,5 +80,9 @@ pub fn load() -> Res<Relays> {
     let text = std::fs::read_to_string(CACHE).map_err(|e| format!("cannot read {CACHE}: {e}"))?;
     let file: CacheFile = serde_json::from_str(&text)?;
     let relays = file.wireguard.relays.into_iter().filter(|r| r.active).collect();
-    Ok(Relays { locations: file.locations, relays, dns: file.wireguard.ipv4_gateway })
+    Ok(Relays {
+        locations: file.locations,
+        relays,
+        dns: file.wireguard.ipv4_gateway,
+    })
 }

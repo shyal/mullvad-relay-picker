@@ -33,7 +33,10 @@ pub fn round_trips(addresses: &[Ipv4Addr]) -> HashMap<Ipv4Addr, f64> {
 fn try_all(addresses: &[Ipv4Addr], port: u16, best: &mut HashMap<Ipv4Addr, f64>) {
     for chunk in addresses.chunks(PARALLEL) {
         std::thread::scope(|scope| {
-            let tries: Vec<_> = chunk.iter().map(|a| scope.spawn(move || round_trip(*a, port))).collect();
+            let tries: Vec<_> = chunk
+                .iter()
+                .map(|a| scope.spawn(move || round_trip(*a, port)))
+                .collect();
             for (address, one_try) in chunk.iter().zip(tries) {
                 if let Ok(Some(time)) = one_try.join() {
                     best.entry(*address).and_modify(|b| *b = b.min(time)).or_insert(time);

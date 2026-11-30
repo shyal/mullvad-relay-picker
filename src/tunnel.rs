@@ -51,7 +51,11 @@ impl Link {
             TUNNEL_INDEX.fetch_add(1, Ordering::Relaxed),
             None,
         )?;
-        let mut link = Link { udp, wireguard: Box::new(wireguard), buf: vec![0; 2048] };
+        let mut link = Link {
+            udp,
+            wireguard: Box::new(wireguard),
+            buf: vec![0; 2048],
+        };
 
         let start = Instant::now();
         let mut sent = start;
@@ -159,7 +163,9 @@ fn ip(a: Ipv4Addr) -> IpAddress {
 }
 
 pub fn tls_config() -> Arc<ClientConfig> {
-    let roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let roots = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
     let config = ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .expect("TLS versions")
@@ -200,7 +206,10 @@ impl Tunnel {
             let _ = addresses.push(IpCidr::new(ip(key.address), 32));
         });
         let gateway = Ipv4Address::from_bytes(&key.address.octets());
-        interface.routes_mut().add_default_ipv4_route(gateway).map_err(|_| "no route")?;
+        interface
+            .routes_mut()
+            .add_default_ipv4_route(gateway)
+            .map_err(|_| "no route")?;
         let now = Instant::now();
         Ok(Tunnel {
             link,
@@ -219,9 +228,13 @@ impl Tunnel {
     fn pump(&mut self) {
         let mut datagram = [0u8; 2048];
         for _ in 0..64 {
-            let Ok(n) = self.link.udp.recv(&mut datagram) else { break };
+            let Ok(n) = self.link.udp.recv(&mut datagram) else {
+                break;
+            };
             let queue = &mut self.queue;
-            self.link.decrypt(&datagram[..n], &mut |packet| queue.from_relay.push_back(packet.to_vec()));
+            self.link.decrypt(&datagram[..n], &mut |packet| {
+                queue.from_relay.push_back(packet.to_vec())
+            });
         }
         let now = smoltcp::time::Instant::from_micros(self.opened.elapsed().as_micros() as i64);
         self.interface.poll(now, &mut self.queue, &mut self.sockets);
@@ -235,7 +248,11 @@ impl Tunnel {
     }
 
     fn next_port(&mut self) -> u16 {
-        self.local_port = if self.local_port >= 65000 { 49152 } else { self.local_port + 1 };
+        self.local_port = if self.local_port >= 65000 {
+            49152
+        } else {
+            self.local_port + 1
+        };
         self.local_port
     }
 
@@ -307,7 +324,9 @@ impl Tunnel {
     }
 
     fn idle(&mut self) -> Idle {
-        let probes: Vec<_> = (0..IDLE_PROBES).map(|i| (i % 3, self.round_trip_ms(PROBE_TARGETS[i % 3]))).collect();
+        let probes: Vec<_> = (0..IDLE_PROBES)
+            .map(|i| (i % 3, self.round_trip_ms(PROBE_TARGETS[i % 3])))
+            .collect();
         Idle::new(&probes)
     }
 

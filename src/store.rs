@@ -21,7 +21,10 @@ fn path() -> Res<PathBuf> {
 fn append_line(file: &str, line: String) -> Res<()> {
     let dir = dir()?;
     std::fs::create_dir_all(&dir)?;
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(file))?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(file))?;
     writeln!(file, "{line}")?;
     Ok(())
 }
@@ -39,7 +42,11 @@ pub enum Event {
     /// The relay gave no handshake.
     NoAnswer,
     /// The full test showed that the relay is not better than the current relay.
-    Refused { score: f64, current: String, current_score: f64 },
+    Refused {
+        score: f64,
+        current: String,
+        current_score: f64,
+    },
     /// Mullvad changed to this relay.
     Change { from: Option<String>, by: String },
 }
@@ -56,8 +63,14 @@ pub struct Record {
 /// Add one event to the history. A write error must not stop a test, so it is only shown.
 pub fn event(relay: &str, event: Event) {
     let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let record = Record { at, relay: relay.to_owned(), event };
-    let result = serde_json::to_string(&record).map_err(Into::into).and_then(|l| append_line("events.jsonl", l));
+    let record = Record {
+        at,
+        relay: relay.to_owned(),
+        event,
+    };
+    let result = serde_json::to_string(&record)
+        .map_err(Into::into)
+        .and_then(|l| append_line("events.jsonl", l));
     if let Err(e) = result {
         eprintln!("cannot save the event: {e}");
     }
@@ -79,13 +92,29 @@ mod tests {
 
     #[test]
     fn event_lines_are_flat_json() {
-        let r = Record { at: 5, relay: "a-b-wg-1".into(), event: Event::Light { ms: 12.5 } };
+        let r = Record {
+            at: 5,
+            relay: "a-b-wg-1".into(),
+            event: Event::Light { ms: 12.5 },
+        };
         let line = serde_json::to_string(&r).unwrap();
         assert_eq!(line, r#"{"at":5,"relay":"a-b-wg-1","kind":"light","ms":12.5}"#);
         assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), r);
-        let r = Record { at: 6, relay: "x".into(), event: Event::Change { from: Some("y".into()), by: "watch".into() } };
+        let r = Record {
+            at: 6,
+            relay: "x".into(),
+            event: Event::Change {
+                from: Some("y".into()),
+                by: "watch".into(),
+            },
+        };
         let line = serde_json::to_string(&r).unwrap();
         assert_eq!(line, r#"{"at":6,"relay":"x","kind":"change","from":"y","by":"watch"}"#);
-        assert_eq!(serde_json::from_str::<Record>(r#"{"at":7,"relay":"z","kind":"no_answer"}"#).unwrap().event, Event::NoAnswer);
+        assert_eq!(
+            serde_json::from_str::<Record>(r#"{"at":7,"relay":"z","kind":"no_answer"}"#)
+                .unwrap()
+                .event,
+            Event::NoAnswer
+        );
     }
 }

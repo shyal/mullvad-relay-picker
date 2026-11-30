@@ -93,8 +93,13 @@ fn run(command: Cmd) -> Res<()> {
         Cmd::Setup { new_key } => {
             if new_key || key::load().is_err() {
                 let key = key::create()?;
-                println!("New device \"{}\" on your Mullvad account, tunnel address {}.", key.name, key.address);
-                println!("A new key needs about 2 minutes to reach all relays. Before that, some relays give no handshake.");
+                println!(
+                    "New device \"{}\" on your Mullvad account, tunnel address {}.",
+                    key.name, key.address
+                );
+                println!(
+                    "A new key needs about 2 minutes to reach all relays. Before that, some relays give no handshake."
+                );
             }
             let exe = exe()?;
             if cfg!(target_os = "macos") && !mullvad::is_excluded(&exe)? {
@@ -110,7 +115,9 @@ fn run(command: Cmd) -> Res<()> {
             let sample = match mullvad::connected_relay()? {
                 Some(hostname) => {
                     check_path()?;
-                    let relay = relays.get(&hostname).ok_or("the current relay is not in the relay list")?;
+                    let relay = relays
+                        .get(&hostname)
+                        .ok_or("the current relay is not in the relay list")?;
                     Tunnel::open(&key::load()?, relay, relays.dns)?.sample(&hostname, &tunnel::tls_config())
                 }
                 None => measure::direct(),
@@ -143,7 +150,10 @@ fn check_path() -> Res<()> {
     if cfg!(target_os = "linux") {
         mullvad::exclude_process(std::process::id())?;
     } else if !mullvad::is_excluded(&exe()?)? {
-        return Err("Mullvad is connected and this program is not in its split tunnel list; run: mullvad-relay-picker setup".into());
+        return Err(
+            "Mullvad is connected and this program is not in its split tunnel list; run: mullvad-relay-picker setup"
+                .into(),
+        );
     }
     if mullvad::exits_through_mullvad()? {
         return Err("this program is in the Mullvad split tunnel list, but its packets go through the tunnel".into());
@@ -154,8 +164,10 @@ fn check_path() -> Res<()> {
 /// The relays that answer a ping, fastest first. The ping uses no key.
 fn by_ping<'a>(pool: &[&'a Relay]) -> Vec<&'a Relay> {
     let round_trips = ping::round_trips(&pool.iter().map(|r| r.ipv4_addr_in).collect::<Vec<_>>());
-    let mut reached: Vec<(&Relay, f64)> =
-        pool.iter().filter_map(|r| Some((*r, *round_trips.get(&r.ipv4_addr_in)?))).collect();
+    let mut reached: Vec<(&Relay, f64)> = pool
+        .iter()
+        .filter_map(|r| Some((*r, *round_trips.get(&r.ipv4_addr_in)?)))
+        .collect();
     reached.sort_by(|a, b| a.1.total_cmp(&b.1));
     reached.into_iter().map(|(relay, _)| relay).collect()
 }
@@ -222,9 +234,15 @@ fn scan(relays: &Relays, args: &ScanArgs) -> Res<String> {
 
     // The lowest score among the relays with a usable download speed.
     let speeds: Vec<f64> = samples.iter().map(|s| s.down_mbps).collect();
-    let floor = if speeds.is_empty() { 0.0 } else { MIN_DOWN_RATIO * quantile(&speeds, 0.5) };
+    let floor = if speeds.is_empty() {
+        0.0
+    } else {
+        MIN_DOWN_RATIO * quantile(&speeds, 0.5)
+    };
     let usable = samples.iter().filter(|s| s.down_mbps >= floor);
-    let best = usable.min_by(|a, b| a.score().total_cmp(&b.score())).ok_or("no relay gave a measurement")?;
+    let best = usable
+        .min_by(|a, b| a.score().total_cmp(&b.score()))
+        .ok_or("no relay gave a measurement")?;
 
     let place = format!("{} ({})", best.relay, relays.city(&best.relay));
     if args.dry_run {
@@ -234,7 +252,13 @@ fn scan(relays: &Relays, args: &ScanArgs) -> Res<String> {
     } else {
         let from = mullvad::selected_relay()?;
         mullvad::select(&best.relay)?;
-        store::event(&best.relay, store::Event::Change { from, by: "scan".into() });
+        store::event(
+            &best.relay,
+            store::Event::Change {
+                from,
+                by: "scan".into(),
+            },
+        );
         println!("\nFastest: {place}. Mullvad uses it now.");
     }
     Ok(best.relay.clone())
@@ -247,12 +271,18 @@ fn random() -> f64 {
 
 /// A random item of a list with the best first. See `RANK_DECAY`.
 fn pick_near_front<T: Copy>(best_first: &[T]) -> Option<T> {
-    best_first.iter().find(|_| random() > RANK_DECAY).or(best_first.first()).copied()
+    best_first
+        .iter()
+        .find(|_| random() > RANK_DECAY)
+        .or(best_first.first())
+        .copied()
 }
 
 /// The small test of one relay: DNS plus idle round trip, in ms. `None` if there is no handshake.
 fn light(key: &key::Key, relay: &Relay, relays: &Relays) -> Option<f64> {
-    Tunnel::open(key, relay, relays.dns).ok().map(|mut tunnel| tunnel.light())
+    Tunnel::open(key, relay, relays.dns)
+        .ok()
+        .map(|mut tunnel| tunnel.light())
 }
 
 /// The test loop. Each interval has one small test with one handshake, so the
@@ -268,8 +298,10 @@ fn watch(relays: &Relays, interval: Duration, dry_run: bool) -> Res<()> {
     if dry_run && mullvad::connected_relay()?.or(mullvad::selected_relay()?).is_none() {
         return Err("with --dry-run, select a relay first: mullvad relay set location <relay>".into());
     }
-    let mut results: HashMap<String, f64> =
-        store::latest().into_iter().map(|(host, s)| (host, s.dns_ms + s.idle_ms)).collect();
+    let mut results: HashMap<String, f64> = store::latest()
+        .into_iter()
+        .map(|(host, s)| (host, s.dns_ms + s.idle_ms))
+        .collect();
     results.remove("direct");
     let mut watch = Watch {
         relays,
@@ -340,20 +372,38 @@ impl<'r> Watch<'r> {
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
             // Mullvad is set to a city or a country: start from a scan.
             log("no relay is selected: scan".into());
-            scan(relays, &ScanArgs { locations: vec![], relays: 10, dry_run: self.dry_run })?;
+            scan(
+                relays,
+                &ScanArgs {
+                    locations: vec![],
+                    relays: 10,
+                    dry_run: self.dry_run,
+                },
+            )?;
             return Ok(());
         };
 
-        let target = if self.test_current { current } else { self.other(current).unwrap_or(current) };
+        let target = if self.test_current {
+            current
+        } else {
+            self.other(current).unwrap_or(current)
+        };
         self.test_current = !self.test_current;
 
         // A relay with no handshake counts as the two timeouts.
         let no_answer = measure::ms(measure::DNS_TIMEOUT + measure::PROBE_TIMEOUT);
         let measured = light(&self.key, target, relays);
-        store::event(&target.hostname, measured.map_or(store::Event::NoAnswer, |ms| store::Event::Light { ms }));
+        store::event(
+            &target.hostname,
+            measured.map_or(store::Event::NoAnswer, |ms| store::Event::Light { ms }),
+        );
         let result = measured.unwrap_or(no_answer);
         self.results.insert(target.hostname.clone(), result);
-        let role = if target.hostname == current.hostname { "current" } else { "other" };
+        let role = if target.hostname == current.hostname {
+            "current"
+        } else {
+            "other"
+        };
         log(format!(
             "{:<16} {:<14} {result:>5.0} ms  {role}, {} relays tested",
             target.hostname,
@@ -370,14 +420,23 @@ impl<'r> Watch<'r> {
         }
         // The full test of the two relays decides.
         let full = |relay: &Relay| {
-            let sample = Tunnel::open(&self.key, relay, relays.dns).ok()?.sample(&relay.hostname, &self.tls);
+            let sample = Tunnel::open(&self.key, relay, relays.dns)
+                .ok()?
+                .sample(&relay.hostname, &self.tls);
             let _ = store::append(&sample);
             Some(sample)
         };
         let better = match (full(target), full(current)) {
             (Some(new), Some(old)) => {
-                log(format!("full test: {} score {:.0}, {} score {:.0}", new.relay, new.score(), old.relay, old.score()));
-                let better = new.score() < SWITCH_RATIO * old.score() && new.down_mbps >= MIN_DOWN_RATIO * old.down_mbps;
+                log(format!(
+                    "full test: {} score {:.0}, {} score {:.0}",
+                    new.relay,
+                    new.score(),
+                    old.relay,
+                    old.score()
+                ));
+                let better =
+                    new.score() < SWITCH_RATIO * old.score() && new.down_mbps >= MIN_DOWN_RATIO * old.down_mbps;
                 if !better {
                     let refused = store::Event::Refused {
                         score: new.score(),
@@ -397,10 +456,19 @@ impl<'r> Watch<'r> {
             log(format!("{} is not better: no change", target.hostname));
         } else if self.dry_run {
             self.refused.insert(target.hostname.clone(), Instant::now());
-            log(format!("{} is better. Mullvad is not changed (--dry-run)", target.hostname));
+            log(format!(
+                "{} is better. Mullvad is not changed (--dry-run)",
+                target.hostname
+            ));
         } else {
             mullvad::select(&target.hostname)?;
-            store::event(&target.hostname, store::Event::Change { from: Some(current.hostname.clone()), by: "watch".into() });
+            store::event(
+                &target.hostname,
+                store::Event::Change {
+                    from: Some(current.hostname.clone()),
+                    by: "watch".into(),
+                },
+            );
             self.test_current = true;
             log(format!("{} is better. Mullvad uses it now", target.hostname));
         }
@@ -412,8 +480,12 @@ impl<'r> Watch<'r> {
     /// no test yet (fast ping preferred) or one with a test (low result preferred).
     fn other(&self, current: &Relay) -> Option<&'r Relay> {
         let relays: &'r Relays = self.relays;
-        let untested: Vec<&'r Relay> =
-            self.ping_order.iter().copied().filter(|r| !self.results.contains_key(&r.hostname)).collect();
+        let untested: Vec<&'r Relay> = self
+            .ping_order
+            .iter()
+            .copied()
+            .filter(|r| !self.results.contains_key(&r.hostname))
+            .collect();
         let mut tested: Vec<&'r Relay> = relays
             .relays
             .iter()
@@ -428,7 +500,11 @@ impl<'r> Watch<'r> {
             return Some(relay);
         }
         let explore = tested.is_empty() || random() < EXPLORE;
-        pick_near_front(if explore && !untested.is_empty() { &untested } else { &tested })
+        pick_near_front(if explore && !untested.is_empty() {
+            &untested
+        } else {
+            &tested
+        })
     }
 }
 

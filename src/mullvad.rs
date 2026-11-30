@@ -5,11 +5,16 @@ use std::process::Command;
 
 /// An HTTP client that gives up after some seconds, for a dead network.
 pub fn http() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10)).build()
+    ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
 }
 
 fn run(args: &[&str]) -> Res<String> {
-    let out = Command::new("mullvad").args(args).output().map_err(|e| format!("cannot run mullvad: {e}"))?;
+    let out = Command::new("mullvad")
+        .args(args)
+        .output()
+        .map_err(|e| format!("cannot run mullvad: {e}"))?;
     if !out.status.success() {
         return Err(format!("mullvad {}: {}", args[0], String::from_utf8_lossy(&out.stderr).trim()).into());
     }
@@ -62,7 +67,13 @@ pub fn selected_relay() -> Res<Option<String>> {
 /// program in the split tunnel list.
 pub fn exits_through_mullvad() -> Res<bool> {
     let status: serde_json::Value = serde_json::from_str(&run(&["status", "-j"])?)?;
-    let Some(exit) = status["details"]["location"]["ipv4"].as_str() else { return Ok(false) };
-    let trace = http().get("https://1.1.1.1/cdn-cgi/trace").call().map_err(|e| format!("no internet: {e}"))?.into_string()?;
+    let Some(exit) = status["details"]["location"]["ipv4"].as_str() else {
+        return Ok(false);
+    };
+    let trace = http()
+        .get("https://1.1.1.1/cdn-cgi/trace")
+        .call()
+        .map_err(|e| format!("no internet: {e}"))?
+        .into_string()?;
     Ok(trace.lines().any(|l| l.strip_prefix("ip=") == Some(exit)))
 }

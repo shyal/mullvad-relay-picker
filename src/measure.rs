@@ -13,8 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// A TCP connect to port 443 of one of these takes one round trip.
-pub const PROBE_TARGETS: [Ipv4Addr; 3] =
-    [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(9, 9, 9, 9)];
+pub const PROBE_TARGETS: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(1, 1, 1, 1),
+    Ipv4Addr::new(8, 8, 8, 8),
+    Ipv4Addr::new(9, 9, 9, 9),
+];
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const PROBE_GAP: Duration = Duration::from_millis(150);
 pub const IDLE_PROBES: usize = 12;
@@ -23,8 +26,10 @@ pub const DNS_NAMES: [&str; 5] = ["google.com", "github.com", "wikipedia.org", "
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Large HTTPS files (host, path) that make the line busy. The second is used if the first refuses.
-pub const LOAD_FILES: [(&str, &str); 2] =
-    [("speed.cloudflare.com", "/__down?bytes=100000000"), ("mensura.cdn-apple.com", "/api/v1/gm/large")];
+pub const LOAD_FILES: [(&str, &str); 2] = [
+    ("speed.cloudflare.com", "/__down?bytes=100000000"),
+    ("mensura.cdn-apple.com", "/api/v1/gm/large"),
+];
 pub const LOAD_STREAMS: usize = 4;
 pub const LOAD_WARMUP: Duration = Duration::from_secs(1);
 pub const LOAD_TIME: Duration = Duration::from_secs(5);
@@ -49,7 +54,15 @@ pub struct Sample {
 impl Sample {
     pub fn new(relay: &str, handshake_ms: f64, dns_ms: f64, idle_ms: f64, (loaded_ms, down_mbps): (f64, f64)) -> Self {
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        Sample { relay: relay.to_owned(), at, handshake_ms, dns_ms, idle_ms, loaded_ms, down_mbps }
+        Sample {
+            relay: relay.to_owned(),
+            at,
+            handshake_ms,
+            dns_ms,
+            idle_ms,
+            loaded_ms,
+            down_mbps,
+        }
     }
 
     /// Lower is better.
@@ -74,15 +87,27 @@ pub struct Idle {
 
 impl Idle {
     pub fn new(probes: &[(usize, f64)]) -> Idle {
-        let of = |target| probes.iter().filter(|p| target == 3 || p.0 == target).map(|p| p.1).collect::<Vec<_>>();
-        Idle { ms: quantile(&of(3), 0.5), by_target: [0, 1, 2].map(|t| quantile(&of(t), 0.5)) }
+        let of = |target| {
+            probes
+                .iter()
+                .filter(|p| target == 3 || p.0 == target)
+                .map(|p| p.1)
+                .collect::<Vec<_>>()
+        };
+        Idle {
+            ms: quantile(&of(3), 0.5),
+            by_target: [0, 1, 2].map(|t| quantile(&of(t), 0.5)),
+        }
     }
 
     /// The round trip with the line busy: the idle round trip plus the 90th
     /// percentile of the increase under load. Each probe is compared with the
     /// idle time of its own target, because the targets are at different distances.
     pub fn loaded_ms(&self, probes: &[(usize, f64)]) -> f64 {
-        let increases: Vec<f64> = probes.iter().map(|&(target, time)| (time - self.by_target[target]).max(0.0)).collect();
+        let increases: Vec<f64> = probes
+            .iter()
+            .map(|&(target, time)| (time - self.by_target[target]).max(0.0))
+            .collect();
         self.ms + quantile(&increases, 0.9)
     }
 }
@@ -131,7 +156,9 @@ pub fn dns_answer(reply: &[u8]) -> Option<Ipv4Addr> {
 /// Measure the line without the VPN, with the sockets of the system.
 pub fn direct() -> Sample {
     let dns = direct_dns_ms();
-    let probes: Vec<_> = (0..IDLE_PROBES).map(|i| (i % 3, direct_round_trip_ms(PROBE_TARGETS[i % 3]))).collect();
+    let probes: Vec<_> = (0..IDLE_PROBES)
+        .map(|i| (i % 3, direct_round_trip_ms(PROBE_TARGETS[i % 3])))
+        .collect();
     let idle = Idle::new(&probes);
     let (probes, mbps) = direct_loaded();
     Sample::new("direct", 0.0, dns, idle.ms, (idle.loaded_ms(&probes), mbps))
@@ -203,13 +230,18 @@ fn nameserver() -> Option<Ipv4Addr> {
     };
     list.lines()
         .filter(|l| l.trim_start().starts_with(prefix))
-        .filter_map(|l| l.split([' ', '\t']).last()?.parse().ok())
+        .filter_map(|l| l.split([' ', '\t']).next_back()?.parse().ok())
         .next()
 }
 
 fn direct_dns_ms() -> f64 {
-    let Some(server) = nameserver() else { return ms(DNS_TIMEOUT) };
-    let times: Vec<f64> = (0u16..).zip(DNS_NAMES).map(|(id, name)| direct_lookup_ms(server, name, id)).collect();
+    let Some(server) = nameserver() else {
+        return ms(DNS_TIMEOUT);
+    };
+    let times: Vec<f64> = (0u16..)
+        .zip(DNS_NAMES)
+        .map(|(id, name)| direct_lookup_ms(server, name, id))
+        .collect();
     quantile(&times, 0.5)
 }
 

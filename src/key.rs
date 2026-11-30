@@ -43,12 +43,17 @@ pub fn load() -> Res<Key> {
 }
 
 pub fn decode(key: &str) -> Res<[u8; 32]> {
-    BASE64.decode(key)?.try_into().map_err(|_| "a key must have 32 bytes".into())
+    BASE64
+        .decode(key)?
+        .try_into()
+        .map_err(|_| "a key must have 32 bytes".into())
 }
 
 /// One call to the Mullvad API, as the account of the Mullvad app.
 fn api(token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Res<Value> {
-    let mut request = mullvad::http().request(method, &format!("{API}{path}")).set("Content-Type", "application/json");
+    let mut request = mullvad::http()
+        .request(method, &format!("{API}{path}"))
+        .set("Content-Type", "application/json");
     if let Some(token) = token {
         request = request.set("Authorization", &format!("Bearer {token}"));
     }
@@ -58,15 +63,22 @@ fn api(token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Re
     };
     match reply {
         Ok(r) => Ok(serde_json::from_str(&r.into_string()?).unwrap_or(Value::Null)),
-        Err(ureq::Error::Status(code, r)) => {
-            Err(format!("Mullvad refused {method} {path} ({code}): {}", r.into_string().unwrap_or_default()).into())
-        }
+        Err(ureq::Error::Status(code, r)) => Err(format!(
+            "Mullvad refused {method} {path} ({code}): {}",
+            r.into_string().unwrap_or_default()
+        )
+        .into()),
         Err(e) => Err(e.into()),
     }
 }
 
 fn token() -> Res<String> {
-    let reply = api(None, "POST", "/auth/v1/token", Some(json!({ "account_number": mullvad::account()? })))?;
+    let reply = api(
+        None,
+        "POST",
+        "/auth/v1/token",
+        Some(json!({ "account_number": mullvad::account()? })),
+    )?;
     Ok(reply["access_token"].as_str().ok_or("no access token")?.to_owned())
 }
 
@@ -76,7 +88,11 @@ pub fn create() -> Res<Key> {
     let token = token()?;
     if let Ok(public) = load().and_then(|old| old.public()) {
         let devices = api(Some(&token), "GET", "/accounts/v1/devices", None)?;
-        let old = devices.as_array().into_iter().flatten().find(|d| d["pubkey"] == public.as_str());
+        let old = devices
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|d| d["pubkey"] == public.as_str());
         if let Some(id) = old.and_then(|d| d["id"].as_str()) {
             api(Some(&token), "DELETE", &format!("/accounts/v1/devices/{id}"), None)?;
         }
@@ -87,7 +103,9 @@ pub fn create() -> Res<Key> {
     let body = json!({ "pubkey": public, "hijack_dns": false });
     let device = api(Some(&token), "POST", "/accounts/v1/devices", Some(body))?;
     // "10.64.0.2/32"
-    let address = device["ipv4_address"].as_str().and_then(|a| a.split('/').next()?.parse().ok());
+    let address = device["ipv4_address"]
+        .as_str()
+        .and_then(|a| a.split('/').next()?.parse().ok());
     let key = Key {
         private_key: BASE64.encode(secret.to_bytes()),
         address: address.ok_or_else(|| format!("no address in the reply: {device}"))?,
@@ -96,7 +114,12 @@ pub fn create() -> Res<Key> {
 
     let path = path()?;
     std::fs::create_dir_all(path.parent().ok_or("no parent directory")?)?;
-    let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
     file.write_all(serde_json::to_string_pretty(&key)?.as_bytes())?;
     Ok(key)
 }

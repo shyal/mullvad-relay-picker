@@ -47,7 +47,10 @@ fn answer(mut stream: TcpStream, relays: &Relays) -> std::io::Result<()> {
 
 /// Each line of a history file that is valid JSON. A bad line is skipped.
 fn lines(file: &str) -> Vec<Value> {
-    let text = store::dir().ok().and_then(|d| std::fs::read_to_string(d.join(file)).ok()).unwrap_or_default();
+    let text = store::dir()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join(file)).ok())
+        .unwrap_or_default();
     text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
