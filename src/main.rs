@@ -78,6 +78,24 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// `watch` and `ui` in one process. The menu bar app starts this
+    Run(RunArgs),
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    /// Seconds between tests. Each test is one WireGuard handshake
+    #[arg(long, default_value_t = 120)]
+    interval: u64,
+    /// The port of the history page on 127.0.0.1
+    #[arg(long, default_value_t = 8765)]
+    port: u16,
+    /// Show each decision, but do not change the relay of Mullvad
+    #[arg(long)]
+    dry_run: bool,
+    /// Stop when the process that started this one ends
+    #[arg(long)]
+    with_parent: bool,
 }
 
 fn main() {
@@ -131,10 +149,43 @@ fn run(command: Cmd) -> Res<()> {
             rows.sort_by(|a, b| a.score().total_cmp(&b.score()));
             print_table(&relays, &rows, true);
         }
-        Cmd::Ui { port } => ui::serve(&relays, port)?,
+        Cmd::Ui { port } => ui::serve(ui::listen(port)?, &relays),
         Cmd::Watch { interval, dry_run } => watch(&relays, Duration::from_secs(interval), dry_run)?,
+        Cmd::Run(args) => run_both(&relays, &args)?,
     }
     Ok(())
+}
+
+/// The test loop and the history page in one process.
+fn run_both(relays: &Relays, args: &RunArgs) -> Res<()> {
+    if args.with_parent {
+        stop_with_parent();
+    }
+    // The port is taken first: if a different process has it, this is an error at the start.
+    let listener = ui::listen(args.port)?;
+    std::thread::scope(|scope| {
+        scope.spawn(|| ui::serve(listener, relays));
+        // The loop returns only with an error from its start, for example no key.
+        // The page has no end, so the process stops here.
+        if let Err(e) = watch(relays, Duration::from_secs(args.interval), args.dry_run) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    });
+    Ok(())
+}
+
+/// Stop this process when its parent ends. A child of the menu bar app gets a
+/// new parent if the app ends without a stop of its child, for example in a crash.
+fn stop_with_parent() {
+    use std::os::unix::process::parent_id;
+    let parent = parent_id();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if parent_id() != parent {
+            std::process::exit(0);
+        }
+    });
 }
 
 fn exe() -> Res<String> {

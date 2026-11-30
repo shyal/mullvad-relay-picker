@@ -7,11 +7,17 @@
 // recent small tests, the best relays as bars, the last relay change, and a
 // link to the full history page.
 //
-// The data comes from the `mullvad-relay-picker ui` job at http://127.0.0.1:8765/data.json.
-// `--data <address>` reads the data from a different address.
-// This program only reads. It does not change Mullvad.
+// The app bundle has the mullvad-relay-picker program in it. The app starts
+// `mullvad-relay-picker run` (the test loop and the history page in one process)
+// and stops it on Quit. Before the first start it asks, then runs `setup`.
+// The data comes from that job at http://127.0.0.1:8765/data.json.
+//
+// `--data <address>` reads the data from a different address and starts no job.
+// `--dry-run` starts the job with `--dry-run`: it tests, and Mullvad is not changed.
+// A build with no program in the bundle starts no job: it only reads.
 
 import AppKit
+import ServiceManagement
 
 let dataURL: URL = {
     let args = CommandLine.arguments
@@ -333,6 +339,138 @@ func styled(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular
     return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: dim ? NSColor.secondaryLabelColor : NSColor.labelColor])
 }
 
+// MARK: - The picker job
+
+/// The mullvad-relay-picker program in the app bundle. `nil` in a build that has no program in it.
+let pickerPath: String? = {
+    let path = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/mullvad-relay-picker").path
+    return FileManager.default.isExecutableFile(atPath: path) ? path : nil
+}()
+let keyPath = NSHomeDirectory() + "/.config/mullvad-relay-picker/key.json"
+let logPath = NSHomeDirectory() + "/Library/Logs/RelayBar.log"
+/// An app that Finder starts has a short PATH. The `mullvad` command is in /usr/local/bin.
+let toolPath = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+/// Seconds before a job that stopped, or a setup that failed, starts again.
+let retrySeconds = 60.0
+
+func lastLine(_ text: String) -> String {
+    text.split(separator: "\n").last { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? "It gave no message."
+}
+
+/// A dialog of an app that has no Dock icon and no window. Returns true for the first button.
+func ask(_ title: String, _ text: String, buttons: [String]) -> Bool {
+    let alert = NSAlert()
+    alert.messageText = title
+    alert.informativeText = text
+    buttons.forEach { alert.addButton(withTitle: $0) }
+    NSApp.activate(ignoringOtherApps: true)
+    return alert.runModal() == .alertFirstButtonReturn
+}
+
+/// The `mullvad-relay-picker run` process of this app. All functions run on the main thread.
+final class Job {
+    let picker: String
+    let dryRun: Bool
+    /// Called after each change of `problem`.
+    var onChange: () -> Void = {}
+    /// The reason that the job does not run. `nil` if it runs or is in its start.
+    private(set) var problem: String?
+    private var process: Process?
+    private var starting = false
+    private var stopping = false
+    /// The user said yes to the new device in this run of the app.
+    private var agreed = false
+
+    init(picker: String, dryRun: Bool) {
+        self.picker = picker
+        self.dryRun = dryRun
+    }
+
+    private var environment: [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = toolPath
+        return env
+    }
+
+    /// `setup`, then `run`. With no key yet, the user is asked first. `setup` runs at each
+    /// start because Mullvad excludes a program by its path: if the app was moved, the new
+    /// path must go in the split tunnel list.
+    func start() {
+        guard process == nil, !starting, !stopping else { return }
+        let hasMullvad = toolPath.split(separator: ":").contains { FileManager.default.isExecutableFile(atPath: "\($0)/mullvad") }
+        guard hasMullvad else {
+            return fail("The mullvad command is not found. Install the Mullvad VPN app and log in to it.")
+        }
+        if !agreed && !FileManager.default.fileExists(atPath: keyPath) {
+            let text = "RelayBar tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nRelayBar also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN."
+            guard ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"]) else {
+                NSApp.terminate(nil)
+                return
+            }
+        }
+        agreed = true
+        starting = true
+        problem = nil
+        onChange()
+        DispatchQueue.global().async {
+            let setup = Process()
+            let pipe = Pipe()
+            setup.executableURL = URL(fileURLWithPath: self.picker)
+            setup.arguments = ["setup"]
+            setup.environment = self.environment
+            setup.standardOutput = pipe
+            setup.standardError = pipe
+            var output = "It did not start."
+            var passed = false
+            if (try? setup.run()) != nil {
+                output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                setup.waitUntilExit()
+                passed = setup.terminationReason == .exit && setup.terminationStatus == 0
+            }
+            DispatchQueue.main.async {
+                self.starting = false
+                if passed { self.launch() } else { self.fail("The setup failed. " + lastLine(output)) }
+            }
+        }
+    }
+
+    private func launch() {
+        guard !stopping else { return }
+        // The log grows by about 50 kB each day. Above 1 MB it starts again.
+        let size = (try? FileManager.default.attributesOfItem(atPath: logPath)[.size] as? Int) ?? 0
+        if size == 0 || size > 1_000_000 { FileManager.default.createFile(atPath: logPath, contents: nil) }
+        let log = FileHandle(forWritingAtPath: logPath)
+        log?.seekToEndOfFile()
+        let run = Process()
+        run.executableURL = URL(fileURLWithPath: picker)
+        run.arguments = ["run", "--with-parent"] + (dryRun ? ["--dry-run"] : [])
+        run.environment = environment
+        run.standardOutput = log ?? FileHandle.nullDevice
+        run.standardError = log ?? FileHandle.nullDevice
+        run.terminationHandler = { _ in
+            DispatchQueue.main.async {
+                self.process = nil
+                let text = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
+                if !self.stopping { self.fail("The test job stopped. " + lastLine(text)) }
+            }
+        }
+        do { try run.run() } catch { return fail("The test job did not start. \(error.localizedDescription)") }
+        process = run
+        onChange()
+    }
+
+    private func fail(_ text: String) {
+        problem = text
+        onChange()
+        DispatchQueue.main.asyncAfter(deadline: .now() + retrySeconds) { if self.problem != nil { self.start() } }
+    }
+
+    func stop() {
+        stopping = true
+        process?.terminate()
+    }
+}
+
 // MARK: - App
 
 /// The top and the bottom line of the text in the bar, and the graph next to them.
@@ -351,7 +489,7 @@ func barContent(_ history: History?, problem: String?) -> (graph: [Bucket], top:
 func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuItem] {
     guard let h = history, problem == nil else {
         return [
-            textRow(styled("No data from the mullvad-relay-picker ui job.", weight: .semibold), width: width),
+            textRow(styled("No data from the test job.", weight: .semibold), width: width),
             textRow(styled(problem ?? "The first read is not complete.", size: 11, dim: true), width: width),
         ]
     }
@@ -420,11 +558,19 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var item: NSStatusItem!
     var history: History?
     var problem: String?
+    var job: Job?
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        // macOS runs an app that was downloaded and not moved from a random read-only
+        // path. Mullvad excludes the test program by its path, so that path is of no use.
+        if Bundle.main.bundlePath.contains("/AppTranslocation/") {
+            _ = ask("Move RelayBar to the Applications folder", "Then open it again. RelayBar must stay in one place, because Mullvad knows its test program by its path.", buttons: ["Quit"])
+            NSApp.terminate(nil)
+            return
+        }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         // With a saved name, macOS keeps the place that the user gives the item (Cmd-drag).
-        item.autosaveName = "com.orb.vpn-bar"
+        item.autosaveName = "io.github.shyal.RelayBar"
         item.button?.imagePosition = .imageOnly
         showBar()
         let menu = NSMenu()
@@ -433,15 +579,43 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in self?.load() }
         RunLoop.main.add(timer, forMode: .common)
         load()
+        if let picker = pickerPath, !CommandLine.arguments.contains("--data") {
+            let job = Job(picker: picker, dryRun: CommandLine.arguments.contains("--dry-run"))
+            self.job = job
+            // The page of a new job needs a moment before it answers.
+            job.onChange = { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.load() }
+            }
+            job.start()
+        }
+    }
+
+    func applicationWillTerminate(_ note: Notification) {
+        job?.stop()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        let command = { (title: String, action: Selector) -> NSMenuItem in
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            return item
+        }
+        if let text = job?.problem {
+            menu.addItem(textRow(styled("The relays are not tested.", weight: .semibold), width: width))
+            menu.addItem(textRow(styled(text, size: 11, dim: true), width: width))
+            menu.addItem(command("Try again", #selector(startJob)))
+            menu.addItem(.separator())
+        }
         menuRows(history, problem: problem, width: width).forEach { menu.addItem($0) }
         menu.addItem(.separator())
-        let open = NSMenuItem(title: "Open the full history", action: #selector(openPage), keyEquivalent: "")
-        open.target = self
-        menu.addItem(open)
+        menu.addItem(command("Open the full history", #selector(openPage)))
+        if job != nil {
+            menu.addItem(command("Show the log", #selector(openLog)))
+            let login = command("Start at login", #selector(toggleLogin))
+            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            menu.addItem(login)
+        }
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         load()
     }
@@ -474,6 +648,22 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openPage() {
         NSWorkspace.shared.open(pageURL)
+    }
+
+    @objc func openLog() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+    }
+
+    @objc func startJob() {
+        job?.start()
+    }
+
+    @objc func toggleLogin() {
+        do {
+            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
+        } catch {
+            _ = ask("The login setting did not change", error.localizedDescription, buttons: ["OK"])
+        }
     }
 }
 

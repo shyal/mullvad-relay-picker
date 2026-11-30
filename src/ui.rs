@@ -12,9 +12,16 @@ use std::time::Duration;
 
 const PAGE: &str = include_str!("ui.html");
 
-pub fn serve(relays: &Relays, port: u16) -> Res<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+/// Take the port. Only this computer can connect to it.
+pub fn listen(port: u16) -> Res<TcpListener> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .map_err(|e| format!("cannot use port {port} for the history page: {e}"))?;
     println!("The history page is at http://127.0.0.1:{port}  (Ctrl-C stops it)");
+    Ok(listener)
+}
+
+/// Answer each request. This function has no end.
+pub fn serve(listener: TcpListener, relays: &Relays) {
     std::thread::scope(|scope| {
         for stream in listener.incoming().flatten() {
             scope.spawn(move || {
@@ -22,7 +29,6 @@ pub fn serve(relays: &Relays, port: u16) -> Res<()> {
             });
         }
     });
-    Ok(())
 }
 
 /// One request, one reply. The request line is all that is read.

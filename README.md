@@ -21,6 +21,46 @@ The tests run in WireGuard tunnels inside this program (`boringtun` + `smoltcp`)
 Your connection does not change during a test. The only change is the relay
 setting of Mullvad, when a better relay is found.
 
+## Install
+
+### macOS app (download)
+
+1. Download `RelayBar-<version>-macos.zip` from the
+   [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest).
+   One app for Apple silicon and Intel, macOS 13 or later.
+2. Unzip it and move `RelayBar.app` to the Applications folder. It must stay
+   there: Mullvad knows the test program by its path.
+3. The app is not notarized by Apple, so macOS blocks the first start. Run this
+   once, then open the app:
+   ```
+   xattr -dr com.apple.quarantine /Applications/RelayBar.app
+   ```
+
+The Mullvad VPN app must be installed and logged in. At the first start
+RelayBar asks before it adds one device to your Mullvad account (see
+[What setup does](#what-setup-does)). Then it tests relays in the background,
+as `watch` below, and shows them in the menu bar. Quit stops the tests.
+The menu has "Start at login" and "Show the log" (`~/Library/Logs/RelayBar.log`).
+
+### macOS app (from source)
+
+```
+sh install.sh
+```
+
+It builds the app, puts it in `/Applications` and opens it. It needs Rust
+(`cargo`) and the Xcode command line tools (`swiftc`). An app built on your own
+computer needs no `xattr` step. `sh widget/build.sh` only builds, into
+`widget/build/RelayBar.app`.
+
+### Linux, or the command line only
+
+```
+cargo install --git https://github.com/shyal/mullvad-relay-picker
+mullvad-relay-picker setup
+mullvad-relay-picker run       # watch and the history page, in one process
+```
+
 ## Use
 
 ```
@@ -72,7 +112,8 @@ is below 0.8 of the current score, because each change breaks open connections.
 
 ```
 target/release/mullvad-relay-picker ui        # the history page at http://127.0.0.1:8765
-sh widget/build.sh                            # macOS: the menu bar item, widget/build/RelayBar.app
+target/release/mullvad-relay-picker run       # watch and ui in one process
+sh widget/build.sh                            # macOS: the app, widget/build/RelayBar.app
 ```
 
 The page shows the tests of each relay, the relay changes, and the relays that
@@ -80,7 +121,9 @@ The page shows the tests of each relay, the relay changes, and the relays that
 
 ![The history page: four summary tiles, three charts of the tests of the current relay, a table of all relays, and a list of relay changes.](docs/screenshot-dashboard.png)
 
-The menu bar item reads the data of the page, so the `ui` command must run. In
+The app runs `mullvad-relay-picker run` itself, from inside its bundle, and
+reads the data of the page. A build with `--data <address>` starts no job and
+only reads that address. In
 the bar it shows a small graph of the last 2 hours of the current relay, the
 city code, and the newest small test. A red bar is a test with no handshake.
 The picture at the top of this page shows it with its menu open.
@@ -163,6 +206,17 @@ container tests the Linux form.
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests
 - The relay list is the one that the Mullvad app stores on disk.
 
+## Release
+
+Set the version in `Cargo.toml`, commit, then push a tag of the same version:
+
+```
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The `Release` workflow builds the app for Apple silicon and Intel and puts the
+zip in a GitHub release of that tag.
+
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). This program is not a product of Mullvad VPN AB.

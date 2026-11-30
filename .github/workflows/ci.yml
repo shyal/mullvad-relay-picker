@@ -54,7 +54,9 @@ jobs:
           swiftc --version
           sh widget/build.sh
           test -x widget/build/RelayBar.app/Contents/MacOS/RelayBar
+          test -x widget/build/RelayBar.app/Contents/MacOS/mullvad-relay-picker
           plutil -lint widget/build/RelayBar.app/Contents/Info.plist
+          codesign --verify --deep --strict widget/build/RelayBar.app
 
   scripts:
     name: Shell scripts
@@ -63,7 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Syntax
         run: |
-          for script in tests/*.sh widget/build.sh docs/screenshots.sh; do
+          for script in tests/*.sh widget/build.sh install.sh docs/screenshots.sh; do
             sh -n "$script" && echo "$script: valid"
           done
 
