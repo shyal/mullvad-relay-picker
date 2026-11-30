@@ -12,7 +12,7 @@ docker rm -f vpn-test > /dev/null 2>&1 || true
 # --cgroupns=host: the split tunnel of Mullvad for Linux needs the net_cls cgroup.
 docker run -d --name vpn-test --privileged --cgroupns=host \
   -v "$PWD":/src -v vpn-target:/target -v vpn-cargo:/usr/local/cargo/registry \
-  -e CARGO_TARGET_DIR=/target -e VPN_KEY=/root/key.json -e MULLVAD_ACCOUNT="$ACCOUNT" \
+  -e CARGO_TARGET_DIR=/target -e MULLVAD_RELAY_PICKER_KEY=/root/key.json -e MULLVAD_ACCOUNT="$ACCOUNT" \
   vpn-test sleep infinity > /dev/null
 status=0
 docker exec vpn-test sh /src/tests/in-container.sh || status=$?

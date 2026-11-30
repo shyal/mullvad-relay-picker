@@ -1,4 +1,4 @@
-//! The history, one JSON object per line, in ~/.local/share/vpn/:
+//! The history, one JSON object per line, in ~/.local/share/mullvad-relay-picker/:
 //! - samples.jsonl: each full test
 //! - events.jsonl: each small test of `watch`, each relay with no handshake,
 //!   each relay that was refused after a full test, and each relay change
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn dir() -> Res<PathBuf> {
-    Ok(PathBuf::from(std::env::var("HOME")?).join(".local/share/vpn"))
+    Ok(PathBuf::from(std::env::var("HOME")?).join(".local/share/mullvad-relay-picker"))
 }
 
 fn path() -> Res<PathBuf> {

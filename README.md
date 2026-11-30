@@ -29,7 +29,7 @@ target/release/mullvad-relay-picker test      # test the current relay, or the d
 ## What setup does
 
 - It adds one device (a WireGuard key) to your Mullvad account. The Mullvad
-  app does not share its own key. The key is in `~/.config/vpn/key.json`.
+  app does not share its own key. The key is in `~/.config/mullvad-relay-picker/key.json`.
   An account has five device slots. `setup --new-key` replaces the device.
 - It adds this program to the Mullvad split tunnel list. With Mullvad
   connected, the test tunnels must go around the tunnel of the current relay.
@@ -129,6 +129,6 @@ container tests the Linux form.
 
 ## Files
 
-- `~/.config/vpn/key.json`: the key of this program
-- `~/.local/share/vpn/samples.jsonl`: all full tests
+- `~/.config/mullvad-relay-picker/key.json`: the key of this program
+- `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests
 - The relay list is the one that the Mullvad app stores on disk.

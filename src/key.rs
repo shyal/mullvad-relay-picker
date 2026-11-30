@@ -29,12 +29,12 @@ impl Key {
     }
 }
 
-/// `VPN_KEY` names a different key file.
+/// `MULLVAD_RELAY_PICKER_KEY` names a different key file.
 fn path() -> Res<PathBuf> {
-    if let Ok(path) = std::env::var("VPN_KEY") {
+    if let Ok(path) = std::env::var("MULLVAD_RELAY_PICKER_KEY") {
         return Ok(path.into());
     }
-    Ok(PathBuf::from(std::env::var("HOME")?).join(".config/vpn/key.json"))
+    Ok(PathBuf::from(std::env::var("HOME")?).join(".config/mullvad-relay-picker/key.json"))
 }
 
 pub fn load() -> Res<Key> {
