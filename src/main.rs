@@ -326,19 +326,20 @@ const PING_AGAIN: Duration = Duration::from_secs(10);
 /// One round of pings of `scan`: the scouts, or the relays. `try_ping` gives
 /// `None` while too few answer (none, or less than half: see `healthy`); then
 /// the round runs again, see `ping_again`. Both rounds follow this rule.
-/// `error`: the error after the last try.
-fn ping_round<T>(mut try_ping: impl FnMut() -> Option<T>, error: &str) -> Res<T> {
+/// `few`: what went wrong, for the line before each new try, for example "No
+/// relay answered". `error`: the error after the last try.
+fn ping_round<T>(mut try_ping: impl FnMut() -> Option<T>, few: &str, error: &str) -> Res<T> {
     try_ping()
-        .or_else(|| ping_again(&mut try_ping, PING_AGAIN))
+        .or_else(|| ping_again(&mut try_ping, PING_AGAIN, few))
         .ok_or_else(|| error.into())
 }
 
-/// `scan`, after a ping that less than half of the relays answered: ping again
-/// (`try_ping`), up to two times, each after `wait`. `try_ping` gives `None`
-/// while less than half answer; so does this after the last try.
-fn ping_again<T>(mut try_ping: impl FnMut() -> Option<T>, wait: Duration) -> Option<T> {
+/// `scan`, after a ping that too few relays answered: ping again (`try_ping`),
+/// up to two times, each after `wait`. `try_ping` gives `None` while too few
+/// answer; so does this after the last try. `few`: see `ping_round`.
+fn ping_again<T>(mut try_ping: impl FnMut() -> Option<T>, wait: Duration, few: &str) -> Option<T> {
     for _ in 0..2 {
-        println!("Less than half answered. Ping again in {} s ...", wait.as_secs());
+        println!("{few}. Ping again in {} s ...", wait.as_secs());
         std::thread::sleep(wait);
         if let Some(result) = try_ping() {
             return Some(result);
@@ -514,17 +515,21 @@ fn candidates<'a>(pool: &[&'a Relay], count: usize) -> Res<Vec<&'a Relay>> {
             healthy(answered, pool.len())
         }
     };
-    let error = if all {
-        "no relay answered the ping: there is no internet"
+    // The rule is one answer: for all of them, and in a small pool (see `healthy`).
+    let (few, error) = if all || pool.len() < MIN_CHECKED_POOL {
+        ("No relay answered", "no relay answered the ping: there is no internet")
     } else {
-        "less than half of the relays answered the ping; the network is not stable"
+        (
+            "Less than half answered",
+            "less than half of the relays answered the ping; the network is not stable",
+        )
     };
     let ping = || {
         let reached = by_ping(pool);
         println!("{} relays answered.", reached.len());
         Some(reached).filter(|r| enough(r.len()))
     };
-    let mut reached = ping_round(ping, error)?;
+    let mut reached = ping_round(ping, few, error)?;
     if !all {
         reached.truncate(count);
         return Ok(reached);
@@ -562,6 +567,7 @@ fn scan_set<'a>(relays: &Relays, pool: Vec<&'a Relay>, name: &str, current: Opti
     };
     let (set, center) = ping_round(
         || ping_set(relays, pool.clone(), &keep, &ping),
+        "Less than half answered",
         "less than half of the scouts answered the ping; the network is not stable",
     )?;
     println!(
@@ -1369,9 +1375,9 @@ mod tests {
                 (tries.get() == n).then_some(n)
             }
         };
-        assert_eq!(ping_again(stable_at(2), Duration::ZERO), Some(2));
+        assert_eq!(ping_again(stable_at(2), Duration::ZERO, "Few"), Some(2));
         tries.set(0);
-        assert_eq!(ping_again(stable_at(3), Duration::ZERO), None);
+        assert_eq!(ping_again(stable_at(3), Duration::ZERO, "Few"), None);
         assert_eq!(tries.get(), 2);
 
         // The scout ping: one scout answers, then all of them.
@@ -1381,7 +1387,7 @@ mod tests {
         let flaky = one_then_all(&pings);
         let scout = || ping_set(&relays, pool.clone(), &|_| false, &flaky);
         assert!(scout().is_none());
-        assert!(ping_again(scout, Duration::ZERO).is_some());
+        assert!(ping_again(scout, Duration::ZERO, "Few").is_some());
         assert_eq!(pings.get(), 2);
     }
 

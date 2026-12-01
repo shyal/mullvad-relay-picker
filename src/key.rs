@@ -87,11 +87,17 @@ enum Way {
 /// any other case, an error: never direct in a state that is not known.
 /// `exits_through_mullvad` makes a request, so it runs only when Mullvad is
 /// connected, with the hostname of the relay. `exe`: the path of this program,
-/// for the advice in an error.
-fn way(state: &State, exits_through_mullvad: impl FnOnce(&str) -> Res<bool>, has_key: bool, exe: &str) -> Res<Way> {
+/// and `command`: `NEW_KEY` or `SETUP`, for the advice in an error.
+fn way(
+    state: &State,
+    exits_through_mullvad: impl FnOnce(&str) -> Res<bool>,
+    has_key: bool,
+    exe: &str,
+    command: &str,
+) -> Res<Way> {
     let hostname = match state {
         State::Disconnected => return Ok(Way::Direct),
-        State::Unsettled(text) => return Err(mullvad::unsettled(text, "setup").into()),
+        State::Unsettled(text) => return Err(mullvad::unsettled(text, command).into()),
         State::Connected(hostname) => hostname,
     };
     if exits_through_mullvad(hostname)? {
@@ -142,7 +148,13 @@ impl Route {
     /// advice in an error (see `tunnel_advice`).
     fn choose(relays: &Relays, exe: &str, path: &Path, command: &str) -> Res<Route> {
         let old = load_from(path).ok();
-        let hostname = match way(&mullvad::state()?, mullvad::exits_through_mullvad, old.is_some(), exe)? {
+        let hostname = match way(
+            &mullvad::state()?,
+            mullvad::exits_through_mullvad,
+            old.is_some(),
+            exe,
+            command,
+        )? {
             Way::Direct => return Ok(Route::Direct),
             Way::Tunnel(hostname) => hostname,
         };
@@ -383,15 +395,16 @@ enum Plan {
 }
 
 /// The plan for the devices on the account. `old_pubkey`: the public key of
-/// the old key of this program, if it has one.
-fn plan(devices: &[Value], old_pubkey: Option<&str>) -> Res<Plan> {
+/// the old key of this program, if it has one. `command`: the command to run
+/// again, for the advice in an error.
+fn plan(devices: &[Value], old_pubkey: Option<&str>, command: &str) -> Res<Plan> {
     let full = devices.len() >= MAX_DEVICES;
     match old_pubkey.and_then(|p| device_id(devices, p)) {
         Some(id) if full => Ok(Plan::RemoveThenAdd(id)),
         Some(id) => Ok(Plan::AddThenRemove(id)),
         None if full => Err(format!(
             "the Mullvad account has {} devices, none of them with the key of this program: \
-             remove one in the Mullvad app, then run setup again",
+             remove one in the Mullvad app, then run {command} again",
             devices.len()
         )
         .into()),
@@ -456,17 +469,18 @@ pub fn create(relays: &Relays, exe: &str) -> Res<Key> {
     let mut route = Route::choose(relays, exe, &path, NEW_KEY)?;
     let token = token(&mut route)?;
     let again = route.again(exe);
-    replace(&mut route, &token, &path, &again)
+    replace(&mut route, &token, &path, &again, NEW_KEY)
 }
 
-/// The calls of `create`, after the token. `path`: the key file. `again`: see `again`.
-fn replace(api: &mut dyn Api, token: &str, path: &Path, again: &str) -> Res<Key> {
+/// The calls of `create`, after the token. `path`: the key file. `again`: see
+/// `again`. `command`: the command to run again after a full account, see `plan`.
+fn replace(api: &mut dyn Api, token: &str, path: &Path, again: &str, command: &str) -> Res<Key> {
     let old_pubkey = load_from(path).and_then(|old| old.public()).ok();
     let devices = devices(api, token)?;
     if let Some(key) = adopt_pending(api, token, path, &devices, old_pubkey.as_deref())? {
         return Ok(key);
     }
-    match plan(&devices, old_pubkey.as_deref())? {
+    match plan(&devices, old_pubkey.as_deref(), command)? {
         Plan::Add => add(api, token, path),
         Plan::AddThenRemove(id) => {
             let key = add(api, token, path)?;
@@ -709,9 +723,15 @@ mod tests {
 
     #[test]
     fn direct_only_when_off_or_through_mullvad() {
-        assert_eq!(way(&State::Disconnected, not_asked, false, "/x").unwrap(), Way::Direct);
+        assert_eq!(
+            way(&State::Disconnected, not_asked, false, "/x", NEW_KEY).unwrap(),
+            Way::Direct
+        );
         // Not in the split tunnel list yet: the calls exit through Mullvad. No key is needed.
-        assert_eq!(way(&connected(), |_| Ok(true), false, "/x").unwrap(), Way::Direct);
+        assert_eq!(
+            way(&connected(), |_| Ok(true), false, "/x", NEW_KEY).unwrap(),
+            Way::Direct
+        );
     }
 
     #[test]
@@ -722,10 +742,10 @@ mod tests {
             Ok(false)
         };
         assert_eq!(
-            way(&connected(), check, true, "/x").unwrap(),
+            way(&connected(), check, true, "/x", NEW_KEY).unwrap(),
             Way::Tunnel("se-got-wg-001".into())
         );
-        let error = way(&connected(), |_| Ok(false), false, "/a b/it's")
+        let error = way(&connected(), |_| Ok(false), false, "/a b/it's", NEW_KEY)
             .err()
             .unwrap()
             .to_string();
@@ -741,7 +761,7 @@ mod tests {
             );
         }
         // No answer from the path check: no call at all.
-        assert!(way(&connected(), |_| Err("no internet".into()), true, "/x").is_err());
+        assert!(way(&connected(), |_| Err("no internet".into()), true, "/x", NEW_KEY).is_err());
     }
 
     #[test]
@@ -752,12 +772,14 @@ mod tests {
             "in an error state that blocks traffic",
             "disconnected with lockdown mode on",
         ] {
-            let error = way(&State::Unsettled(state.into()), not_asked, true, "/x")
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.starts_with(&format!("Mullvad is {state}: ")), "{error}");
-            assert!(error.ends_with("then run setup again"), "{error}");
+            for command in [NEW_KEY, SETUP] {
+                let error = way(&State::Unsettled(state.into()), not_asked, true, "/x", command)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(error.starts_with(&format!("Mullvad is {state}: ")), "{error}");
+                assert!(error.ends_with(&format!("then run {command} again")), "{error}");
+            }
         }
     }
 
@@ -770,22 +792,31 @@ mod tests {
         let devices = [device("1", "a"), device("2", "old")];
         assert_eq!(device_id(&devices, "old").as_deref(), Some("2"));
         assert_eq!(device_id(&devices, "other"), None);
-        assert_eq!(plan(&devices, Some("old")).unwrap(), Plan::AddThenRemove("2".into()));
+        assert_eq!(
+            plan(&devices, Some("old"), NEW_KEY).unwrap(),
+            Plan::AddThenRemove("2".into())
+        );
         // The old key is not on the account, or there is none: nothing to remove.
-        assert_eq!(plan(&devices, Some("other")).unwrap(), Plan::Add);
-        assert_eq!(plan(&devices, None).unwrap(), Plan::Add);
-        assert_eq!(plan(&[], None).unwrap(), Plan::Add);
+        assert_eq!(plan(&devices, Some("other"), NEW_KEY).unwrap(), Plan::Add);
+        assert_eq!(plan(&devices, None, NEW_KEY).unwrap(), Plan::Add);
+        assert_eq!(plan(&[], None, NEW_KEY).unwrap(), Plan::Add);
     }
 
     #[test]
     fn a_full_account_loses_the_old_device_first() {
         let mut devices: Vec<Value> = (1..5).map(|i| device(&i.to_string(), "x")).collect();
         devices.push(device("5", "old"));
-        assert_eq!(plan(&devices, Some("old")).unwrap(), Plan::RemoveThenAdd("5".into()));
+        assert_eq!(
+            plan(&devices, Some("old"), NEW_KEY).unwrap(),
+            Plan::RemoveThenAdd("5".into())
+        );
         // Full, and no device of this program: no slot for a new one.
-        let error = plan(&devices, Some("other")).err().unwrap().to_string();
+        let error = plan(&devices, Some("other"), NEW_KEY).err().unwrap().to_string();
         assert!(error.contains("5 devices"), "{error}");
-        assert!(plan(&devices, None).is_err());
+        assert!(error.ends_with("then run setup --new-key again"), "{error}");
+        let error = plan(&devices, Some("other"), SETUP).err().unwrap().to_string();
+        assert!(error.ends_with("then run setup again"), "{error}");
+        assert!(plan(&devices, None, NEW_KEY).is_err());
     }
 
     #[test]
@@ -1001,7 +1032,7 @@ mod tests {
     fn create_adds_a_device_and_saves_its_key() {
         let path = key_file("add", None);
         let mut api = script(vec![Some(json!([device("1", "a")])), Some(device("9", "new"))]);
-        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        let key = replace(&mut api, "t0k", &path, "Run setup again.", NEW_KEY).unwrap();
         assert_eq!(api.calls, [LIST, ADD]);
         assert_eq!(saved_key(&path), key.private_key);
         api.assert_added(&path);
@@ -1014,7 +1045,7 @@ mod tests {
         let path = key_file("add-remove", Some(ALICE));
         let devices = json!([device("1", "a"), device("2", ALICE_PUBLIC)]);
         let mut api = script(vec![Some(devices), Some(device("9", "new")), Some(json!({}))]);
-        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        let key = replace(&mut api, "t0k", &path, "Run setup again.", NEW_KEY).unwrap();
         assert_eq!(api.calls, [LIST, ADD, "DELETE /accounts/v1/devices/2"]);
         assert_ne!(key.private_key, ALICE);
         assert_eq!(saved_key(&path), key.private_key);
@@ -1028,7 +1059,7 @@ mod tests {
         let path = key_file("refused", Some(ALICE));
         let mut api = script(vec![Some(others_and(device("5", ALICE_PUBLIC))), Some(json!({}))]);
         api.replies.push_back(refused(400));
-        let error = replace(&mut api, "t0k", &path, "Run setup again.")
+        let error = replace(&mut api, "t0k", &path, "Run setup again.", NEW_KEY)
             .err()
             .unwrap()
             .to_string();
@@ -1043,7 +1074,7 @@ mod tests {
         let path = key_file("server-error", None);
         let mut api = script(vec![Some(json!([]))]);
         api.replies.push_back(refused(503));
-        let error = replace(&mut api, "t0k", &path, "").err().unwrap().to_string();
+        let error = replace(&mut api, "t0k", &path, "", NEW_KEY).err().unwrap().to_string();
         assert!(with_suffix(&path, ".new").exists());
         assert!(error.contains("the next setup keeps that device"), "{error}");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -1053,7 +1084,7 @@ mod tests {
     fn a_failed_add_on_a_full_account_moves_the_dead_key_aside() {
         let path = key_file("full", Some(ALICE));
         let mut api = script(vec![Some(others_and(device("5", ALICE_PUBLIC))), Some(json!({})), None]);
-        let error = replace(&mut api, "t0k", &path, &again(true, "/x"))
+        let error = replace(&mut api, "t0k", &path, &again(true, "/x"), NEW_KEY)
             .err()
             .unwrap()
             .to_string();
@@ -1085,7 +1116,7 @@ mod tests {
         let full = others_and(device("5", ALICE_PUBLIC));
         let gone = others_and(device("6", "y"));
         let mut api = script(vec![Some(full.clone()), None, Some(gone), Some(device("9", "new"))]);
-        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        let key = replace(&mut api, "t0k", &path, "Run setup again.", NEW_KEY).unwrap();
         let delete = "DELETE /accounts/v1/devices/5";
         assert_eq!(api.calls, [LIST, delete, LIST, ADD]);
         assert_eq!(saved_key(&path), key.private_key);
@@ -1094,7 +1125,7 @@ mod tests {
         // The device is still there: no add, and the key file stays.
         let path = key_file("kept-remove", Some(ALICE));
         let mut api = script(vec![Some(full.clone()), None, Some(full)]);
-        let error = replace(&mut api, "t0k", &path, "Run setup again.")
+        let error = replace(&mut api, "t0k", &path, "Run setup again.", NEW_KEY)
             .err()
             .unwrap()
             .to_string();
@@ -1113,7 +1144,7 @@ mod tests {
         std::fs::write(&pending, pending_text()).unwrap();
         let devices = json!([device("2", &other_public), device("3", ALICE_PUBLIC)]);
         let mut api = script(vec![Some(devices.clone()), Some(json!({}))]);
-        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        let key = replace(&mut api, "t0k", &path, "Run setup again.", NEW_KEY).unwrap();
         assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/2"]);
         assert_eq!((key.private_key.as_str(), saved_key(&path).as_str()), (ALICE, ALICE));
         assert!(!pending.exists());
@@ -1122,7 +1153,7 @@ mod tests {
         // setup adopts nothing.
         std::fs::write(&pending, pending_text()).unwrap();
         let mut api = script(vec![Some(devices.clone()), Some(device("9", "new")), Some(json!({}))]);
-        let key = replace(&mut api, "t0k", &path, "").unwrap();
+        let key = replace(&mut api, "t0k", &path, "", NEW_KEY).unwrap();
         assert_ne!(key.private_key, ALICE);
         assert_eq!(api.calls, [LIST, ADD, "DELETE /accounts/v1/devices/3"]);
         assert!(!pending.exists());

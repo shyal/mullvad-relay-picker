@@ -140,7 +140,9 @@ the computer, not through Mullvad:
   [How watch selects relays](#how-watch-selects-relays)). If less than half of
   the scouts, or of the relays, answer a round, `scan` runs that round up to
   two times more, 10 s apart, and `watch` tests nothing and pings again after
-  10 minutes. `watch` pings when the pool changes and once an hour, and every
+  10 minutes. A pool of no more relays than `scan` tests (`--relays`, 10)
+  gets the full test whole, so there `scan` pings again only if no relay
+  answered. `watch` pings when the pool changes and once an hour, and every
   10 minutes while the network is not stable.
 - With Mullvad connected, a request to `https://1.1.1.1/cdn-cgi/trace`, to
   check where the packets of the program exit: at each `scan` and `test`, in
@@ -332,8 +334,9 @@ container tests the Linux form.
 
 - `~/.config/mullvad-relay-picker/key.json`: the key of this program
 - `~/.config/mullvad-relay-picker/key.json.new`: the private key of a new
-  device while setup adds it; after an add that failed or lost its reply, it
-  stays until the next setup
+  device while setup adds it; after an add with no reply or a server error
+  (5xx), it stays until the next setup; after an add that Mullvad refused
+  (4xx), it is deleted at once
 - `~/.config/mullvad-relay-picker/key.json.removed`: an old key whose device
   was removed before an add that failed; the key is dead, so the file can be deleted
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests
