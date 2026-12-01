@@ -47,12 +47,14 @@ pub enum State {
 }
 
 /// The error for a command that needs Mullvad connected or off, in the
-/// `State::Unsettled` with this text. `again`: the command, for example "setup".
+/// `State::Unsettled` with this text. `again`: the command, for example "setup"
+/// (see `key::run_again`).
 pub fn unsettled(state: &str, again: &str) -> String {
+    let again = crate::key::run_again(again);
     if state.contains("lockdown") {
-        format!("Mullvad is {state}: connect it, then run {again} again")
+        format!("Mullvad is {state}: connect it, then {again}")
     } else {
-        format!("Mullvad is {state}: wait until it is connected (or disconnected), then run {again} again")
+        format!("Mullvad is {state}: wait until it is connected (or disconnected), then {again}")
     }
 }
 

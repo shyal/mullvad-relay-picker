@@ -324,8 +324,11 @@ fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()> {
     } else {
         Vec::new()
     };
+    // Before the device: its removal can fail.
+    print_staying(&others, remove_device, from_app);
     if remove_device {
-        println!("{}", key::remove_device(relays, &exe)?);
+        let command = if from_app { key::UNINSTALL_APP } else { key::UNINSTALL };
+        println!("{}", key::remove_device(relays, &exe, command)?);
     } else if let Ok(key) = key::load() {
         let name = if key.name.is_empty() {
             String::new()
@@ -342,23 +345,6 @@ fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()> {
              share, stays on your Mullvad account: {how}."
         );
     }
-    if !others.is_empty() {
-        let key = if remove_device {
-            ""
-        } else {
-            ", and they use the same key"
-        };
-        let how = if from_app {
-            "Remove them in the split tunneling settings of the Mullvad app."
-        } else {
-            "Run uninstall with each of them."
-        };
-        println!(
-            "These copies stay in the Mullvad split tunnel list, so they still go around the \
-             VPN{key}: {}. {how}",
-            others.join(", ")
-        );
-    }
     if from_app {
         return Ok(());
     }
@@ -368,6 +354,30 @@ fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()> {
         println!("Uninstall is complete. Delete the program now.");
     }
     Ok(())
+}
+
+/// For `uninstall`: name the other copies of this program that stay in the
+/// split tunnel list (`others`, see `staying`). With `remove_device` their key
+/// goes too; without it they keep the same key. `from_app`: see `uninstall`.
+fn print_staying(others: &[String], remove_device: bool, from_app: bool) {
+    if others.is_empty() {
+        return;
+    }
+    let key = if remove_device {
+        ""
+    } else {
+        ", and they use the same key"
+    };
+    let how = if from_app {
+        "Remove them in the split tunneling settings of the Mullvad app."
+    } else {
+        "Run uninstall with each of them."
+    };
+    println!(
+        "These copies stay in the Mullvad split tunnel list, so they still go around the \
+         VPN{key}: {}. {how}",
+        others.join(", ")
+    );
 }
 
 /// macOS, for `uninstall`: remove `exe` and the stale copies from the split

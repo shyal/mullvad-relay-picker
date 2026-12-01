@@ -486,6 +486,19 @@ let pickerPath: String? = {
     return FileManager.default.isExecutableFile(atPath: path) ? path : nil
 }()
 let keyPath = NSHomeDirectory() + "/.config/mullvad-relay-picker/key.json"
+
+/// True if key.json holds a key that `setup` loads (see `Key` in src/key.rs): a JSON
+/// object with a "private_key" string, an IPv4 "address" and, if any, a "name" string.
+/// Otherwise `setup` makes a new key, and so a new device on the account.
+func hasKey() -> Bool {
+    guard let data = FileManager.default.contents(atPath: keyPath),
+          let key = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+          key["private_key"] is String,
+          key["name"] == nil || key["name"] is String,
+          let address = key["address"] as? String else { return false }
+    var parsed = in_addr()
+    return inet_pton(AF_INET, address, &parsed) == 1
+}
 let logPath = NSHomeDirectory() + "/Library/Logs/MullvadRelayPicker.log"
 /// An app that Finder starts has a short PATH. The `mullvad` command is in /usr/local/bin.
 let toolPath = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -519,11 +532,14 @@ final class Job {
     private var stopping = false
     private var restarting = false
     /// The user said yes to a new device that no setup has made yet. A setup that
-    /// leaves a key file uses it up: with the key file gone later (an uninstall of
-    /// the command line program can delete it), the next start asks again.
+    /// leaves a key uses it up: with the key gone later (an uninstall of the command
+    /// line program can delete it), the next start asks again.
     private var agreed = false
-    /// Counts the failures: a retry that `fail` set up runs only if no later
-    /// failure (or failed uninstall) came after it.
+    /// The question about a new device is open. Blocks on the main queue still run
+    /// then, such as a retry of `fail`: no start runs until the answer.
+    private var asking = false
+    /// Counts the failures and starts: a retry that `fail` set up runs only if no
+    /// later failure, start or failed uninstall came after it.
     private var failures = 0
     /// An uninstall runs: no start until it fails, and no second uninstall.
     private(set) var uninstalling = false
@@ -543,17 +559,24 @@ final class Job {
     /// start because Mullvad excludes a program by its path: if the app was moved, the new
     /// path must go in the split tunnel list.
     func start() {
-        guard process == nil, !starting, !stopping, !uninstalling else { return }
+        guard canStart else { return }
+        // A retry that is still to come does not run: this start replaces it.
+        failures += 1
         let hasMullvad = toolPath.split(separator: ":").contains { FileManager.default.isExecutableFile(atPath: "\($0)/mullvad") }
         guard hasMullvad else {
             return fail("The mullvad command is not found. Install the Mullvad VPN app and log in to it.")
         }
-        if !agreed && !FileManager.default.fileExists(atPath: keyPath) {
+        if !agreed && !hasKey() {
             let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see the README)."
-            guard ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"]) else {
+            asking = true
+            let yes = ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"])
+            asking = false
+            guard yes else {
                 NSApp.terminate(nil)
                 return
             }
+            // While the question was open, something else can have started.
+            guard canStart else { return }
         }
         agreed = true
         starting = true
@@ -576,10 +599,15 @@ final class Job {
             }
             DispatchQueue.main.async {
                 self.starting = false
-                if FileManager.default.fileExists(atPath: keyPath) { self.agreed = false }
+                if hasKey() { self.agreed = false }
                 if passed { self.launch() } else { self.fail("The setup failed. " + lastLine(output)) }
             }
         }
+    }
+
+    /// No setup, test process, stop, uninstall or question runs: a start can begin.
+    private var canStart: Bool {
+        process == nil && !starting && !stopping && !uninstalling && !asking
     }
 
     private func launch() {
@@ -989,14 +1017,16 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         job.uninstall(removeDevice: removeDevice.state == .on) { passed, output in
+            // With --from-app the program words its lines for the app. All of them show:
+            // after a failure too, the lines before the error say what was done, and which
+            // copies stay in the split tunnel list.
+            let said = output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             guard passed else {
-                _ = ask("The uninstall failed", lastLine(output), buttons: ["OK"])
+                _ = ask("The uninstall failed", said.isEmpty ? lastLine(output) : said.joined(separator: "\n\n"), buttons: ["OK"])
                 return
             }
             try? SMAppService.mainApp.unregister()
-            // With --from-app the program words its lines for the app, and the advice to
-            // delete it is below.
-            let said = output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            // The advice to delete the app is below.
             let advice = "Now move MullvadRelayPicker to the Trash. If you open it again, it sets itself up again."
             _ = ask("MullvadRelayPicker is uninstalled", (said + [advice]).joined(separator: "\n\n"), buttons: ["Quit"])
             NSApp.terminate(nil)

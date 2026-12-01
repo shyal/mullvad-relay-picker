@@ -168,14 +168,17 @@ VPN on the calls go through Mullvad with no tunnel of its own: this works
 also when the device is already gone from the account. If Mullvad still
 sends the running program around the VPN, the calls go through a test
 tunnel with its key, as in `setup`. If the removal fails, run `uninstall
---remove-device` again. Without `--remove-device`, the device stays: remove
+--remove-device` again. If a key file is there but holds no key that it can
+read, it removes no device and keeps the file: remove the device in the
+Mullvad app, delete the file, and run it again. Without `--remove-device`, the device stays: remove
 it in the Mullvad app, or run `uninstall --remove-device` later. Delete the
 program yourself after this: on macOS a later `setup` adds it back to the
 list. On Linux `setup` adds no path to the list, so `uninstall` only removes
 the device (with `--remove-device`). In the macOS app, "Uninstall…" in the
 menu does the same, after a question with a check box for the device; then
 move the app to the Trash. If it fails, the tests stay stopped until "Try
-again" in the menu.
+again" in the menu or the next start of the app (with "Start at login" on,
+the next login), whose setup adds the app back to the list.
 
 ### What goes around the VPN
 
