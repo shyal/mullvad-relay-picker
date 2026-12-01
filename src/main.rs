@@ -323,6 +323,16 @@ fn ping_set<'a>(
 /// half of the relays answered.
 const PING_AGAIN: Duration = Duration::from_secs(10);
 
+/// One round of pings of `scan`: the scouts, or the relays. `try_ping` gives
+/// `None` while too few answer (none, or less than half: see `healthy`); then
+/// the round runs again, see `ping_again`. Both rounds follow this rule.
+/// `error`: the error after the last try.
+fn ping_round<T>(mut try_ping: impl FnMut() -> Option<T>, error: &str) -> Res<T> {
+    try_ping()
+        .or_else(|| ping_again(&mut try_ping, PING_AGAIN))
+        .ok_or_else(|| error.into())
+}
+
 /// `scan`, after a ping that less than half of the relays answered: ping again
 /// (`try_ping`), up to two times, each after `wait`. `try_ping` gives `None`
 /// while less than half answer; so does this after the last try.
@@ -433,33 +443,7 @@ fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
 
     let (pool, name) = pool(relays, &args.locations)?;
     let pool = scan_set(relays, pool, &name, current.as_deref())?;
-    let ping_once = || {
-        let reached = by_ping(&pool);
-        println!("{} relays answered.", reached.len());
-        reached
-    };
-    let mut reached = ping_once();
-    if reached.is_empty() {
-        return Err("no relay answered the ping: there is no internet".into());
-    }
-    let mut candidates: Vec<&Relay> = if pool.len() <= args.relays {
-        // Each relay gets the full test: the ping only gives the order, and a
-        // relay that drops the ping is tested also.
-        let mut all = reached.clone();
-        all.extend(
-            pool.iter()
-                .filter(|r| !reached.iter().any(|a| a.hostname == r.hostname)),
-        );
-        all
-    } else {
-        // With few answers, the nearest relays are possibly not in the list.
-        if !healthy(reached.len(), pool.len()) {
-            let stable = || Some(ping_once()).filter(|r| healthy(r.len(), pool.len()));
-            reached = ping_again(stable, PING_AGAIN)
-                .ok_or("less than half of the relays answered the ping; the network is not stable")?;
-        }
-        reached.into_iter().take(args.relays).collect()
-    };
+    let mut candidates = candidates(&pool, args.relays)?;
     // The current relay is always tested, to compare, if it is in the pool:
     // Mullvad gets a relay of the pool only, so a test outside it is of no use.
     if let Some(relay) = current.as_deref().and_then(|h| relays.get(h)) {
@@ -515,10 +499,49 @@ fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
     Ok(best.relay.clone())
 }
 
-/// The relays of `pool` that `scan` pings and selects from: see `ping_set`. If
-/// less than half of the scouts answer, the scout ping runs again, as the ping
-/// of the relays in `scan`. The relay that Mullvad is connected to (`current`)
-/// or set to stays in them. `name`: the name of the pool.
+/// The relays of `pool` that get the full test of `scan`, the fastest ping
+/// first. A pool of up to `count` relays: all of them, as the ping only gives
+/// the order, and a relay that drops the ping is tested also. A larger pool:
+/// the `count` fastest, after a ping that at least half of them answered (with
+/// few answers, the nearest relays are possibly not in the list). See
+/// `ping_round`.
+fn candidates<'a>(pool: &[&'a Relay], count: usize) -> Res<Vec<&'a Relay>> {
+    let all = pool.len() <= count;
+    let enough = |answered: usize| {
+        if all {
+            answered > 0
+        } else {
+            healthy(answered, pool.len())
+        }
+    };
+    let error = if all {
+        "no relay answered the ping: there is no internet"
+    } else {
+        "less than half of the relays answered the ping; the network is not stable"
+    };
+    let ping = || {
+        let reached = by_ping(pool);
+        println!("{} relays answered.", reached.len());
+        Some(reached).filter(|r| enough(r.len()))
+    };
+    let mut reached = ping_round(ping, error)?;
+    if !all {
+        reached.truncate(count);
+        return Ok(reached);
+    }
+    let silent: Vec<&Relay> = pool
+        .iter()
+        .filter(|r| !reached.iter().any(|a| a.hostname == r.hostname))
+        .copied()
+        .collect();
+    reached.extend(silent);
+    Ok(reached)
+}
+
+/// The relays of `pool` that `scan` pings and selects from: see `ping_set`. The
+/// scout ping follows the rule of `ping_round`, as the ping of the relays. The
+/// relay that Mullvad is connected to (`current`) or set to stays in them.
+/// `name`: the name of the pool.
 fn scan_set<'a>(relays: &Relays, pool: Vec<&'a Relay>, name: &str, current: Option<&str>) -> Res<Vec<&'a Relay>> {
     if pool.len() <= NEAR_RELAYS {
         // All of them: the relays to keep, and the setting of Mullvad, are not needed.
@@ -531,12 +554,16 @@ fn scan_set<'a>(relays: &Relays, pool: Vec<&'a Relay>, name: &str, current: Opti
     };
     let keep = keep_set(current.as_deref());
     let keep = |h: &str| keep.contains(h);
-    let cities = Relays::scouts(&pool, &keep).len();
-    println!("Ping one relay in each of the {cities} cities of {name} ...");
-    let scout = || ping_set(relays, pool.clone(), &keep, &by_ping);
-    let (set, center) = scout()
-        .or_else(|| ping_again(scout, PING_AGAIN))
-        .ok_or("less than half of the scouts answered the ping; the network is not stable")?;
+    println!("Ping one relay in each city of {name} ...");
+    let ping = |scouts: &[&'a Relay]| -> Vec<&'a Relay> {
+        let answered = by_ping(scouts);
+        println!("{} of {} scouts answered.", answered.len(), scouts.len());
+        answered
+    };
+    let (set, center) = ping_round(
+        || ping_set(relays, pool.clone(), &keep, &ping),
+        "less than half of the scouts answered the ping; the network is not stable",
+    )?;
     println!(
         "Ping {} relays in {} ...",
         set.len(),

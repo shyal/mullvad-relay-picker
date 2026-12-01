@@ -129,26 +129,29 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// The command that makes a new key: `setup --new-key`, or `setup` with no key.
+const NEW_KEY: &str = "setup --new-key";
+/// The command that makes no key: `setup` with a key, see `recover`.
+const SETUP: &str = "setup";
+
 impl Route {
     /// `exe` is the path of this program, as in the split tunnel list. `path`:
-    /// the key file. A tunnel needs the old key, so it runs only for `setup
-    /// --new-key`: with no key, `way` gives an error.
-    fn choose(relays: &Relays, exe: &str, path: &Path) -> Res<Route> {
+    /// the key file. A tunnel needs the old key, so it runs only with a key:
+    /// for `setup --new-key`, and for plain `setup` through `recover`. With no
+    /// key, `way` gives an error. `command`: `NEW_KEY` or `SETUP`, for the
+    /// advice in an error (see `tunnel_advice`).
+    fn choose(relays: &Relays, exe: &str, path: &Path, command: &str) -> Res<Route> {
         let old = load_from(path).ok();
         let hostname = match way(&mullvad::state()?, mullvad::exits_through_mullvad, old.is_some(), exe)? {
             Way::Direct => return Ok(Route::Direct),
             Way::Tunnel(hostname) => hostname,
         };
         let old = old.ok_or("no key")?;
-        let relay = relays.get(&hostname).ok_or_else(|| {
-            format!(
-                "the current relay {hostname} is not in the relay list of the Mullvad app, so no \
-                 tunnel to it can carry the calls to the Mullvad API. Select a different relay in \
-                 Mullvad and run setup --new-key again. {}",
-                leave_split_tunnel(exe, "setup --new-key")
-            )
-        })?;
-        let tunnel = Tunnel::open(&old, relay, relays.dns).map_err(|e| no_tunnel(&hostname, &e.to_string(), exe))?;
+        let relay = relays
+            .get(&hostname)
+            .ok_or_else(|| not_listed(&hostname, exe, command))?;
+        let tunnel =
+            Tunnel::open(&old, relay, relays.dns).map_err(|e| no_tunnel(&hostname, &e.to_string(), exe, command))?;
         Ok(Route::Tunnel(Box::new(tunnel)))
     }
 
@@ -185,22 +188,76 @@ impl Api for Route {
             }
         };
         if !(200..300).contains(&status) {
-            return Err(format!("Mullvad refused {method} {path} ({status}): {text}").into());
+            let message = format!("Mullvad refused {method} {path} ({status}): {text}");
+            return Err(Box::new(Refused { status, message }));
         }
         Ok(text)
     }
 }
 
+/// The error of a call that the Mullvad API answered with a status that is not
+/// 2xx. Any other error of a call has no reply: then the call can have happened.
+#[derive(Debug)]
+struct Refused {
+    status: u16,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// The error is a refusal of the request (4xx): Mullvad did not do the call.
+/// After a 5xx, or with no reply, it can have done it.
+fn not_done(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<Refused>()
+        .is_some_and(|r| (400..500).contains(&r.status))
+}
+
+/// The error when the current relay is not in the relay list. One line: see
+/// `leave_split_tunnel`. `command`: see `tunnel_advice`.
+fn not_listed(hostname: &str, exe: &str, command: &str) -> String {
+    let error = format!(
+        "the current relay {hostname} is not in the relay list of the Mullvad app, so no tunnel to \
+         it can carry the calls to the Mullvad API"
+    );
+    let advice = format!(
+        "Select a different relay in Mullvad and run {command} again. {}",
+        leave_split_tunnel(exe, command)
+    );
+    tunnel_advice(error, command, &advice)
+}
+
 /// The error when the old key gives no tunnel to the current relay. One line:
-/// see `leave_split_tunnel`.
-fn no_tunnel(hostname: &str, error: &str, exe: &str) -> String {
-    format!(
+/// see `leave_split_tunnel`. `command`: see `tunnel_advice`.
+fn no_tunnel(hostname: &str, error: &str, exe: &str, command: &str) -> String {
+    let error = format!(
         "no tunnel to {hostname} with the old key ({error}): the key is likely blocked or removed \
-         from the Mullvad account, so the calls to the Mullvad API cannot go through Mullvad. Run \
-         setup --new-key with Mullvad disconnected (the calls then leave from the address of this \
+         from the Mullvad account, so the calls to the Mullvad API cannot go through Mullvad"
+    );
+    let advice = format!(
+        "Run {command} with Mullvad disconnected (the calls then leave from the address of this \
          computer). Or: {}",
-        leave_split_tunnel(exe, "setup --new-key")
-    )
+        leave_split_tunnel(exe, command)
+    );
+    tunnel_advice(error, command, &advice)
+}
+
+/// `error` with `advice` after it, for `command`. Plain `setup` (`SETUP`, see
+/// `recover`) gets no advice: it does not run again outside Mullvad, nor make a
+/// key that the user did not ask for. Its error says that the next setup
+/// tries again (see `setup` in main.rs).
+fn tunnel_advice(error: String, command: &str, advice: &str) -> String {
+    if command == SETUP {
+        error
+    } else {
+        format!("{error}. {advice}")
+    }
 }
 
 /// The JSON of a reply of the Mullvad API. `what`: the call, for the error.
@@ -395,7 +452,8 @@ fn has_device(devices: &[Value], id: &str) -> bool {
 /// `exe` is the path of this program, for the advice in an error.
 pub fn create(relays: &Relays, exe: &str) -> Res<Key> {
     let path = path()?;
-    let mut route = Route::choose(relays, exe, &path)?;
+    // With no key, no tunnel: the advice of a tunnel error is for --new-key.
+    let mut route = Route::choose(relays, exe, &path, NEW_KEY)?;
     let token = token(&mut route)?;
     let again = route.again(exe);
     replace(&mut route, &token, &path, &again)
@@ -427,16 +485,22 @@ fn replace(api: &mut dyn Api, token: &str, path: &Path, again: &str) -> Res<Key>
 /// `setup` with a key: a key in ".new" from a `setup --new-key` whose reply was
 /// lost is adopted or deleted, as in `create` (see `take_pending`), and no new
 /// key is made. The macOS app runs only `setup`, so this is where its ".new"
-/// goes. Returns the adopted key; `None` if there was none, or its device is
-/// not on the account. With no ".new", no call to the Mullvad API.
+/// goes. Returns the adopted key; `None` if there was none, its device is not
+/// on the account, or it is the key in key.json already. With no ".new", no
+/// call to the Mullvad API.
 pub fn recover(relays: &Relays, exe: &str) -> Res<Option<Key>> {
-    let path = path()?;
-    if !with_suffix(&path, ".new").exists() {
+    recover_at(&path()?, |path| Route::choose(relays, exe, path, SETUP))
+}
+
+/// `recover` with the key file `path`. `choose` gives the way to the Mullvad
+/// API (see `Route::choose`): it runs only if there is a ".new".
+fn recover_at<A: Api>(path: &Path, choose: impl FnOnce(&Path) -> Res<A>) -> Res<Option<Key>> {
+    if !with_suffix(path, ".new").exists() {
         return Ok(None);
     }
-    let mut route = Route::choose(relays, exe, &path)?;
-    let token = token(&mut route)?;
-    recover_with(&mut route, &token, &path)
+    let mut api = choose(path)?;
+    let token = token(&mut api)?;
+    recover_with(&mut api, &token, path)
 }
 
 /// The calls of `recover`, after the token. `path`: the key file.
@@ -447,8 +511,9 @@ fn recover_with(api: &mut dyn Api, token: &str, path: &Path) -> Res<Option<Key>>
 }
 
 /// The key in ".new", if its device is on the account: see `take_pending`. It
-/// replaces the old key (`old_pubkey`), so the old device is removed, unless
-/// it has the same key (the key file was saved and ".new" stayed).
+/// replaces the old key (`old_pubkey`), so the old device is removed. If it is
+/// the old key (the key file was saved, and the stop came before ".new" went),
+/// nothing changes: `None`, so that no one takes it for a new device.
 fn adopt_pending(
     api: &mut dyn Api,
     token: &str,
@@ -459,9 +524,10 @@ fn adopt_pending(
     let Some(key) = take_pending(path, devices)? else {
         return Ok(None);
     };
-    let adopted = key.public()?;
-    let old = old_pubkey.filter(|old| *old != adopted);
-    if let Some(id) = old.and_then(|old| device_id(devices, old)) {
+    if old_pubkey == Some(key.public()?.as_str()) {
+        return Ok(None);
+    }
+    if let Some(id) = old_pubkey.and_then(|old| device_id(devices, old)) {
         remove_or_warn(api, token, &id);
     }
     Ok(Some(key))
@@ -496,7 +562,8 @@ fn adopt(pending: &str, devices: &[Value]) -> Option<Key> {
 /// Add a new key to the account as a device, and save it in `path`. During the
 /// call its private key is in a file next to the key file (".new"): if the
 /// reply is lost, the device can be on the account with that key. The next
-/// setup, with or without --new-key, then finds it: see `take_pending`.
+/// setup, with or without --new-key, then finds it: see `take_pending`. A
+/// refusal goes with its ".new": see `failed_add`.
 fn add(api: &mut dyn Api, token: &str, path: &Path) -> Res<Key> {
     let secret = StaticSecret::random_from_rng(rand_core::OsRng);
     let private_key = BASE64.encode(secret.to_bytes());
@@ -510,16 +577,28 @@ fn add(api: &mut dyn Api, token: &str, path: &Path) -> Res<Key> {
     let key = api
         .call(Some(token), "POST", DEVICES, Some(body))
         .and_then(|text| key_from_reply(private_key, &json_reply(&text, "the new device")?))
-        .map_err(|e| {
-            format!(
-                "{e} (the key of the new device is in {}: the next setup keeps that device if the \
-                 add happened, or deletes the file)",
-                pending.display()
-            )
-        })?;
+        .map_err(|e| failed_add(e, &pending))?;
     write_private(path, &serde_json::to_string_pretty(&key)?)?;
     let _ = std::fs::remove_file(&pending);
     Ok(key)
+}
+
+/// The error of an add that gave no key. `pending`: the ".new" file of the add.
+/// After a refusal (see `not_done`) there is no device with its key, so it goes
+/// now: a later setup makes no call for it (the macOS app runs setup at each
+/// start, maybe with the VPN off). After any other error the device can be on
+/// the account, so the file stays for the next setup.
+fn failed_add(error: Box<dyn std::error::Error>, pending: &Path) -> Box<dyn std::error::Error> {
+    if not_done(&*error) {
+        let _ = std::fs::remove_file(pending);
+        return error;
+    }
+    format!(
+        "{error} (the key of the new device is in {}: the next setup keeps that device if the add \
+         happened, or deletes the file)",
+        pending.display()
+    )
+    .into()
 }
 
 /// The key of the device in the reply of the Mullvad API.
@@ -822,7 +901,7 @@ mod tests {
 
     #[test]
     fn a_dead_old_key_gives_the_way_out() {
-        let error = no_tunnel("se-got-wg-001", "no handshake", "/x");
+        let error = no_tunnel("se-got-wg-001", "no handshake", "/x", NEW_KEY);
         assert!(error.contains("blocked or removed"), "{error}");
         assert!(error.contains("with Mullvad disconnected"), "{error}");
         assert!(!error.contains('\n'), "{error}");
@@ -836,19 +915,52 @@ mod tests {
         }
     }
 
-    /// The Mullvad API of a test: its replies in order, and the calls it got,
-    /// as "GET /accounts/v1/devices".
+    #[test]
+    fn plain_setup_gets_no_advice_to_make_a_key() {
+        // Plain setup only looks for a lost new key: no --new-key, no change
+        // of the split tunnel list. The next setup tries again.
+        for error in [
+            no_tunnel("se-got-wg-001", "no handshake", "/x", SETUP),
+            not_listed("se-got-wg-001", "/x", SETUP),
+        ] {
+            assert!(!error.contains("--new-key") && !error.contains("split"), "{error}");
+        }
+        let error = not_listed("se-got-wg-001", "/x", NEW_KEY);
+        assert!(error.contains("run setup --new-key again"), "{error}");
+        assert!(error.contains("not in the relay list"), "{error}");
+    }
+
+    /// The Mullvad API of a test: its replies in order, the calls it got, as
+    /// "GET /accounts/v1/devices", and the body of each call.
     struct Script {
         replies: std::collections::VecDeque<Res<String>>,
         calls: Vec<String>,
+        bodies: Vec<Option<Value>>,
     }
 
     impl Api for Script {
-        fn call(&mut self, token: Option<&str>, method: &str, path: &str, _: Option<Value>) -> Res<String> {
+        fn call(&mut self, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Res<String> {
             assert_eq!(token, Some("t0k"));
             self.calls.push(format!("{method} {path}"));
+            self.bodies.push(body);
             self.replies.pop_front().expect("a reply for each call")
         }
+    }
+
+    impl Script {
+        /// The body of the add, which must send the public key of the key
+        /// file `path`, and keep the DNS of this program.
+        fn assert_added(&self, path: &Path) {
+            let at = self.calls.iter().position(|c| c == ADD).expect("an add");
+            let pubkey = public_key(&saved_key(path)).unwrap();
+            assert_eq!(self.bodies[at], Some(json!({ "pubkey": pubkey, "hijack_dns": false })));
+        }
+    }
+
+    /// A refusal of the Mullvad API with this status.
+    fn refused(status: u16) -> Res<String> {
+        let message = format!("Mullvad refused POST /accounts/v1/devices ({status}): no");
+        Err(Box::new(Refused { status, message }))
     }
 
     /// `replies`: the text of each reply, or `None` for a call that fails.
@@ -857,6 +969,7 @@ mod tests {
         Script {
             replies: replies.into_iter().map(reply).collect(),
             calls: Vec::new(),
+            bodies: Vec::new(),
         }
     }
 
@@ -891,6 +1004,7 @@ mod tests {
         let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
         assert_eq!(api.calls, [LIST, ADD]);
         assert_eq!(saved_key(&path), key.private_key);
+        api.assert_added(&path);
         assert!(!with_suffix(&path, ".new").exists());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -904,6 +1018,34 @@ mod tests {
         assert_eq!(api.calls, [LIST, ADD, "DELETE /accounts/v1/devices/2"]);
         assert_ne!(key.private_key, ALICE);
         assert_eq!(saved_key(&path), key.private_key);
+        api.assert_added(&path);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_refused_add_deletes_its_new_key_at_once() {
+        // A full account: the old device went, then Mullvad refused the add.
+        let path = key_file("refused", Some(ALICE));
+        let mut api = script(vec![Some(others_and(device("5", ALICE_PUBLIC))), Some(json!({}))]);
+        api.replies.push_back(refused(400));
+        let error = replace(&mut api, "t0k", &path, "Run setup again.")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/5", ADD]);
+        // No device has the new key: no later setup needs to call for it.
+        assert!(!with_suffix(&path, ".new").exists());
+        assert!(with_suffix(&path, ".removed").exists());
+        assert!(error.starts_with("Mullvad refused POST"), "{error}");
+        assert!(!error.contains("the next setup keeps"), "{error}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        // A 5xx: the add can have happened, so the new key stays.
+        let path = key_file("server-error", None);
+        let mut api = script(vec![Some(json!([]))]);
+        api.replies.push_back(refused(503));
+        let error = replace(&mut api, "t0k", &path, "").err().unwrap().to_string();
+        assert!(with_suffix(&path, ".new").exists());
+        assert!(error.contains("the next setup keeps that device"), "{error}");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -947,6 +1089,7 @@ mod tests {
         let delete = "DELETE /accounts/v1/devices/5";
         assert_eq!(api.calls, [LIST, delete, LIST, ADD]);
         assert_eq!(saved_key(&path), key.private_key);
+        api.assert_added(&path);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         // The device is still there: no add, and the key file stays.
         let path = key_file("kept-remove", Some(ALICE));
@@ -974,11 +1117,36 @@ mod tests {
         assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/2"]);
         assert_eq!((key.private_key.as_str(), saved_key(&path).as_str()), (ALICE, ALICE));
         assert!(!pending.exists());
-        // The key file has the key of ".new" already: no device to remove.
+        // The key file has the key of ".new" already: ".new" goes, and that
+        // key is not a new one. --new-key goes on to make one, and plain
+        // setup adopts nothing.
+        std::fs::write(&pending, pending_text()).unwrap();
+        let mut api = script(vec![Some(devices.clone()), Some(device("9", "new")), Some(json!({}))]);
+        let key = replace(&mut api, "t0k", &path, "").unwrap();
+        assert_ne!(key.private_key, ALICE);
+        assert_eq!(api.calls, [LIST, ADD, "DELETE /accounts/v1/devices/3"]);
+        assert!(!pending.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        let path = key_file("adopt-same", Some(ALICE));
+        let pending = with_suffix(&path, ".new");
         std::fs::write(&pending, pending_text()).unwrap();
         let mut api = script(vec![Some(devices)]);
-        assert_eq!(replace(&mut api, "t0k", &path, "").unwrap().private_key, ALICE);
+        assert!(recover_with(&mut api, "t0k", &path).unwrap().is_none());
         assert_eq!(api.calls, [LIST]);
+        assert_eq!(saved_key(&path), ALICE);
+        assert!(!pending.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn plain_setup_chooses_a_route_only_with_a_new_key_file() {
+        let path = key_file("recover-at", Some(ALICE));
+        let never = |_: &Path| -> Res<Script> { panic!("no .new: no route and no call") };
+        assert!(recover_at(&path, never).unwrap().is_none());
+        // With ".new", the route comes first: here it fails, so no call.
+        std::fs::write(with_suffix(&path, ".new"), pending_text()).unwrap();
+        let no_route = |_: &Path| -> Res<Script> { Err("no route".into()) };
+        assert_eq!(recover_at(&path, no_route).err().unwrap().to_string(), "no route");
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

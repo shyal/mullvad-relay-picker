@@ -358,6 +358,39 @@ mod tests {
     }
 
     #[test]
+    fn cities_at_the_same_distance_stay_whole_in_the_order_of_their_codes() {
+        // Berlin and Oslo, here as far north and south of the center.
+        let relays = cities(&[
+            ("se-got", 0.0, 0.0, 1),
+            ("no-osl", 10.0, 0.0, 2),
+            ("de-ber", -10.0, 0.0, 2),
+        ]);
+        let place = |r: &str| relays.coordinates(relays.get(r).unwrap()).unwrap();
+        let from = place("se-got-wg-001");
+        assert_eq!(
+            distance_km(from, place("no-osl-wg-001")),
+            distance_km(from, place("de-ber-wg-001"))
+        );
+        // The relays of the two cities mixed in the pool.
+        let pool: Vec<&Relay> = [
+            "se-got-wg-001",
+            "no-osl-wg-001",
+            "de-ber-wg-001",
+            "no-osl-wg-002",
+            "de-ber-wg-002",
+        ]
+        .iter()
+        .map(|h| relays.get(h).unwrap())
+        .collect();
+        let got = relays.get("se-got-wg-001").unwrap();
+        // Berlin comes before Oslo, de before no, and whole: not one of each.
+        assert_eq!(
+            names(relays.near(pool, got, 2, &|_| false)),
+            ["se-got-wg-001", "de-ber-wg-001", "de-ber-wg-002"]
+        );
+    }
+
+    #[test]
     fn one_scout_in_each_city() {
         let relays = cities(&[("us-nyc", 40.7, -74.0, 3), ("se-got", 57.7, 11.9, 2)]);
         let mut pool: Vec<&Relay> = relays.matching(&[]).unwrap();

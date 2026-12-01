@@ -140,7 +140,8 @@ the computer, not through Mullvad:
   [How watch selects relays](#how-watch-selects-relays)). If less than half of
   the scouts, or of the relays, answer a round, `scan` runs that round up to
   two times more, 10 s apart, and `watch` tests nothing and pings again after
-  10 minutes. `watch` pings at most once an hour and when the pool changes.
+  10 minutes. `watch` pings when the pool changes and once an hour, and every
+  10 minutes while the network is not stable.
 - With Mullvad connected, a request to `https://1.1.1.1/cdn-cgi/trace`, to
   check where the packets of the program exit: at each `scan` and `test`, in
   `setup` before the calls to the Mullvad API, and in `watch` at the start,
@@ -188,9 +189,10 @@ there are 50 or more (the last city can add up to about 20 more), the relays
 with a test in the last 7 days, and the current relay: about 50 to 150
 relays, and only these are tested. The center follows you: on a trip from
 Europe to New York, the next ping puts the center in New York. `watch` does
-this at most once an hour and when the pool changes, not after a relay
-change. If less than half of the scouts answer, the network is not stable
-(see below): with few answers, the fastest scout can be far from you.
+this when the pool changes and once an hour (every 10 minutes while the
+network is not stable), not after a relay change. If less than half of the
+scouts answer, the network is not stable (see below): with few answers, the
+fastest scout can be far from you.
 
 The tests
 alternate between the current relay and one other relay. The other relay is
