@@ -3,9 +3,10 @@
 // In the bar: a small graph of the recent small tests of the current relay, one
 // bar for each 6 minutes of the last 2 hours, and next to it the city code of
 // the relay above its newest small-test time and the download speed of its
-// newest full test. A red bar is a test with no handshake. On a click: the current relay with its newest time, a chart of its
-// recent small tests, the best relays as bars, the last relay change, and a
-// link to the full history page.
+// newest full test. A red bar is a test with no handshake. On a click: the
+// current relay with its newest time, a chart of its recent small tests, the
+// best relays as bars, the last relay change, and a link to the full history
+// page.
 //
 // The app bundle has the mullvad-relay-picker program in it. The app starts
 // `mullvad-relay-picker run` (the test loop and the history page in one process)
@@ -39,8 +40,9 @@ let bestRows = 8
 /// A relay below this part of the median download speed is not in the list of
 /// best relays. The mullvad-relay-picker program uses the same rule when it selects a relay.
 let minDownRatio = 0.5
-/// The speed in the bar is dim when its full test is older than this many seconds.
-/// A relay gets a full test only when the job compares it with another relay.
+/// The speed in the bar, or "failed", is dim when its full test is older than
+/// this many seconds. A relay gets a full test only when the job compares it
+/// with another relay.
 let staleSpeedSeconds = 6.0 * 3600
 
 // MARK: - Data
@@ -299,13 +301,13 @@ enum Speed: Equatable {
     case none
     /// The newest full test gave this speed. `stale`: it is older than `staleSpeedSeconds`.
     case mbps(Double, stale: Bool)
-    /// The newest full test failed.
-    case failed
+    /// The newest full test failed. `stale`: it is older than `staleSpeedSeconds`.
+    case failed(stale: Bool)
 
     var text: String {
         switch self {
         case .none: return "- Mbps"
-        case .mbps(let v, _): return "\(whole(v)) Mbps"
+        case .mbps(let v, _): return mbpsText(v)
         case .failed: return "failed"
         }
     }
@@ -313,15 +315,20 @@ enum Speed: Equatable {
     /// Resolved when the bar draws, so it agrees with a light or a dark bar.
     var color: NSColor {
         switch self {
-        case .none, .mbps(_, stale: true): return .secondaryLabelColor
+        case .none, .mbps(_, stale: true), .failed(stale: true): return .secondaryLabelColor
         case .mbps: return .labelColor
         case .failed: return .systemRed
         }
     }
 }
 
+/// A download speed as text. A speed above 0 that rounds to 0 is "<1 Mbps".
+func mbpsText(_ v: Double) -> String {
+    v > 0 && v < 0.5 ? "<1 Mbps" : "\(whole(v)) Mbps"
+}
+
 /// What the bar shows: the graph, the city code, the newest small test, and the
-/// speed (`nil`: no speed, e.g. with the VPN off). `label` is the same as text,
+/// speed (`nil`: no speed, for example with the VPN off). `label` is the same as text,
 /// for the tooltip and VoiceOver.
 struct BarContent {
     var graph: [Bucket]
@@ -332,7 +339,8 @@ struct BarContent {
 }
 
 /// The picture in the menu bar: the graph, then two short lines of text. The
-/// speed is on the bottom line, after the small test.
+/// speed is on the bottom line, after the small test, in a slot as wide as
+/// "999 Mbps" at least, so the width of the item does not change with the speed.
 func barImage(_ content: BarContent) -> NSImage {
     let graph = content.graph, top = content.top, bottom = content.bottom
     let barWidth = 2.0, gap = 1.0, graphHeight = 14.0, floorY = 4.0, speedGap = 5.0
@@ -341,7 +349,8 @@ func barImage(_ content: BarContent) -> NSImage {
     let bottomFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
     let bottomInk: [NSAttributedString.Key: Any] = [.font: bottomFont, .foregroundColor: NSColor.labelColor]
     let bottomWidth = (bottom as NSString).size(withAttributes: bottomInk).width
-    let speedWidth = content.speed.map { speedGap + ($0.text as NSString).size(withAttributes: [.font: bottomFont]).width } ?? 0
+    let slotWidth = ("999 Mbps" as NSString).size(withAttributes: [.font: bottomFont]).width
+    let speedWidth = content.speed.map { speedGap + max(slotWidth, ($0.text as NSString).size(withAttributes: [.font: bottomFont]).width) } ?? 0
     let textWidth = ceil(max((top as NSString).size(withAttributes: topInk).width, bottomWidth + speedWidth))
     let size = NSSize(width: graphWidth + 5 + textWidth, height: 22)
     // The handler runs when the bar draws the picture, so the colors agree with a light or a dark bar.
@@ -615,7 +624,7 @@ func barContent(_ history: History?, problem: String?, now: Double = Date().time
     let speed: Speed
     let said: String
     if let full = full, full.failed {
-        speed = .failed
+        speed = .failed(stale: now - full.at > staleSpeedSeconds)
         said = "the full test \(ago(full.at, now: now)) failed"
     } else if let full = full {
         speed = .mbps(full.mbps, stale: now - full.at > staleSpeedSeconds)
@@ -625,6 +634,18 @@ func barContent(_ history: History?, problem: String?, now: Double = Date().time
         said = "no full test yet"
     }
     return BarContent(graph: graph, top: cityCode(relay), bottom: bottom, speed: speed, label: "\(cityCode(relay)) \(bottom), \(said)")
+}
+
+/// The newest full test of a relay as text, failed or not, as the bar shows it.
+/// After a failed test, the line under it is the newest test before it with a
+/// result. Empty if the relay has no full test.
+func fullTestLines(_ h: History, of relay: String, now: Double) -> [String] {
+    guard let newest = h.newestFullTest(of: relay) else { return [] }
+    let result = { (t: FullTest) in "score \(whole(t.score)) ms, \(mbpsText(t.mbps)), \(ago(t.at, now: now))" }
+    if !newest.failed { return ["Last full test: " + result(newest)] }
+    let failed = "Last full test failed, \(ago(newest.at, now: now))"
+    guard let before = h.tests.filter({ $0.relay == relay && !$0.failed }).max(by: { $0.at < $1.at }) else { return [failed] }
+    return [failed + ".", "Before: " + result(before)]
 }
 
 /// The rows of the menu above "Open the full history".
@@ -650,9 +671,9 @@ func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuI
         header.lost = newest.ms == nil
     }
     rows.append(viewRow(header))
-    if let relay = relay, let test = h.tests.last(where: { $0.relay == relay && !$0.failed }) {
-        let line = "Last full test: score \(whole(test.score)) ms, \(whole(test.mbps)) Mbps, \(ago(test.at))"
-        rows.append(textRow(styled(line, size: 11, dim: true, digits: true), width: width))
+    if let relay = relay {
+        let lines = fullTestLines(h, of: relay, now: now)
+        if !lines.isEmpty { rows.append(textRow(styled(lines.joined(separator: "\n"), size: 11, dim: true, digits: true), width: width)) }
     }
 
     // The small tests of the current relay.
@@ -909,9 +930,8 @@ if CommandLine.arguments.contains("--dump") {
     if let relay = h.current {
         let small = h.smallTests(of: relay, since: now - chartSeconds)
         print("small tests, last 2 h: \(small.count), no handshake: \(small.filter { $0.ms == nil }.count), newest: \(small.last?.ms.map(whole) ?? "-") ms")
-        if let test = h.tests.last(where: { $0.relay == relay && !$0.failed }) {
-            print("last full test: score \(whole(test.score)) ms, \(whole(test.mbps)) Mbps, \(ago(test.at))")
-        }
+        let lines = fullTestLines(h, of: relay, now: now)
+        if !lines.isEmpty { print(lines.joined(separator: " ").replacingOccurrences(of: "Last full test", with: "last full test")) }
     }
     for row in h.ranking().prefix(bestRows) {
         print("\(row.relay) score \(whole(row.score)) mbps \(whole(row.mbps)) tests \(row.count)")

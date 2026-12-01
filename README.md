@@ -151,8 +151,9 @@ reads the data of the page. A build with `--data <address>` starts no job and
 only reads that address. In
 the bar it shows a small graph of the last 2 hours of the current relay, the
 city code, the newest small test, and the download speed of the newest full
-test. A red bar is a test with no handshake. The speed is dim when that full
-test is more than 6 hours old, and "failed" in red when it failed.
+test. A red bar is a test with no handshake. "failed" in red is a full test
+that failed. Either is dim when that full test is more than 6 hours old. The
+menu names the same full test, and after a failed one the test before it.
 The picture at the top of this page shows it with its menu open.
 
 The pictures show synthetic data for a user in Singapore, not a real history.
