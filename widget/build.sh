@@ -13,7 +13,8 @@
 #
 # With no SIGN_IDENTITY, the app is signed with no identity ("ad hoc") and is not
 # notarized. SIGN_IDENTITY is a Developer ID Application identity in a keychain,
-# for example "Developer ID Application: Name (TEAMID)": the app is then signed
+# for example "Developer ID Application: Name (TEAMID)", or the SHA-1 hash of its
+# certificate (`security find-identity -v -p codesigning`): the app is then signed
 # with it, with the hardened runtime and a secure timestamp, as notarization needs.
 # NOTARY_KEY is the path of an App Store Connect API key (.p8), NOTARY_KEY_ID its
 # key ID and NOTARY_ISSUER its issuer ID.
@@ -91,10 +92,16 @@ if [ "$notarize" = 1 ]; then
   # macOS can check it with no network; the zip below is made after that.
   work=$(mktemp -d)
   ditto -c -k --keepParent "$app" "$work/notarize.zip"
+  # Its exit status is not what tells a rejected app, so it does not stop the
+  # script: the status in its output does. An error (no network, a bad key)
+  # leaves no status, and then the script stops.
   xcrun notarytool submit "$work/notarize.zip" --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" \
-    --issuer "$NOTARY_ISSUER" --wait --output-format json > "$work/result.json"
-  # The exit status of submit does not tell a rejected app: the status does.
-  status=$(plutil -extract status raw -o - "$work/result.json")
+    --issuer "$NOTARY_ISSUER" --wait --timeout 1h --output-format json > "$work/result.json" || true
+  status=$(plutil -extract status raw -o - "$work/result.json" 2>/dev/null) || {
+    echo "notarization: notarytool gave no status (see its error above):" >&2
+    cat "$work/result.json" >&2
+    exit 1
+  }
   if [ "$status" != Accepted ]; then
     echo "notarization: $status. Apple's log:" >&2
     xcrun notarytool log "$(plutil -extract id raw -o - "$work/result.json")" --key "$NOTARY_KEY" \

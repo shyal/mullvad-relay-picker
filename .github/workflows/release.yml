@@ -12,9 +12,11 @@ name: Release
 # runner. (--signer-workflow would not: gh matches it as a regex anchored only
 # at the start, so a workflow file release.yml-test.yml passes it too.)
 #
-# With the secrets of a Developer ID (see the README, "Release"), the app is
-# signed with it and notarized by Apple, so macOS opens it with no xattr step.
-# With no such secrets, it is signed ad hoc, as before.
+# With the secrets of a Developer ID in the environment `release` (see the
+# README, "Release"), the app is signed with it and notarized by Apple, so
+# macOS opens it with no xattr step. With no such secrets, it is signed ad hoc,
+# as before. The secrets are those of the environment, which lets only tags v*
+# deploy to it, so a run on another branch or tag does not get them.
 
 on:
   push:
@@ -30,9 +32,14 @@ jobs:
   macos:
     name: MullvadRelayPicker.app
     runs-on: macos-latest
+    # Notarization waits up to an hour (build.sh); the build takes some minutes.
+    timeout-minutes: 90
+    # The job gets the secrets of this environment. If it does not exist, GitHub
+    # makes it with no rules on the first run: make it first (see the README).
+    environment: release
     env:
-      # "true" if the repository has the certificate secret. A step cannot test a
-      # secret in its `if`, but it can test this.
+      # "true" if the environment (or the repository) has the certificate
+      # secret. A step cannot test a secret in its `if`, but it can test this.
       DEVELOPER_ID: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,16 +68,24 @@ jobs:
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
+          # If the import fails, the last step deletes the .p12.
           printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
           security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" \
             -T /usr/bin/codesign
           rm "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          # Exactly one Developer ID Application identity.
-          identities=$(security find-identity -v -p codesigning "$keychain" | grep -o '"Developer ID Application: [^"]*"' | sort -u)
-          test "$(echo "$identities" | grep -c .)" -eq 1
-          echo "SIGN_IDENTITY=$(echo "$identities" | tr -d '"')" >> "$GITHUB_ENV"
+          # Exactly one Developer ID Application identity, by its SHA-1 hash:
+          # two certificates of the same name would make the name ambiguous
+          # to codesign. Lines of find-identity: `  1) <SHA-1> "<name>"`.
+          hashes=$(security find-identity -v -p codesigning "$keychain" \
+            | awk '/"Developer ID Application: / { print $2 }')
+          count=$(printf '%s' "$hashes" | grep -c . || true)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::the .p12 has $count Developer ID Application identities: export exactly one, with its private key"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$hashes" >> "$GITHUB_ENV"
           printf '%s' "$API_KEY_P8" > "$RUNNER_TEMP/notary.p8"
           echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
       - name: Build the app
@@ -130,4 +145,4 @@ jobs:
         if: always() && env.DEVELOPER_ID == 'true'
         run: |
           security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
-          rm -f "$RUNNER_TEMP/notary.p8"
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
