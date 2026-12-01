@@ -296,9 +296,9 @@ func buckets(_ points: [(at: Double, ms: Double?)], from: Double, to: Double, co
 }
 
 /// The download speed in the bar, from the newest full test of the current relay.
-enum Speed: Equatable {
+enum Speed {
     /// The relay has no full test.
-    case none
+    case noTest
     /// The newest full test gave this speed. `stale`: it is older than `staleSpeedSeconds`.
     case mbps(Double, stale: Bool)
     /// The newest full test failed. `stale`: it is older than `staleSpeedSeconds`.
@@ -306,7 +306,7 @@ enum Speed: Equatable {
 
     var text: String {
         switch self {
-        case .none: return "- Mbps"
+        case .noTest: return "- Mbps"
         case .mbps(let v, _): return mbpsText(v)
         case .failed: return "failed"
         }
@@ -315,7 +315,7 @@ enum Speed: Equatable {
     /// Resolved when the bar draws, so it agrees with a light or a dark bar.
     var color: NSColor {
         switch self {
-        case .none, .mbps(_, stale: true), .failed(stale: true): return .secondaryLabelColor
+        case .noTest, .mbps(_, stale: true), .failed(stale: true): return .secondaryLabelColor
         case .mbps: return .labelColor
         case .failed: return .systemRed
         }
@@ -328,8 +328,8 @@ func mbpsText(_ v: Double) -> String {
 }
 
 /// What the bar shows: the graph, the city code, the newest small test, and the
-/// speed (`nil`: no speed, for example with the VPN off). `label` is the same as text,
-/// for the tooltip and VoiceOver.
+/// speed (`nil`: no speed, for example with the VPN off). `label` says the same
+/// in words, with the age of the full test, for the tooltip and VoiceOver.
 struct BarContent {
     var graph: [Bucket]
     var top: String
@@ -338,9 +338,11 @@ struct BarContent {
     var label: String
 }
 
-/// The picture in the menu bar: the graph, then two short lines of text. The
-/// speed is on the bottom line, after the small test, in a slot as wide as
-/// "999 Mbps" at least, so the width of the item does not change with the speed.
+/// The picture in the menu bar: the graph, then two short lines of text. On the
+/// bottom line, the small test is in a slot as wide as "999 ms" at least, and
+/// the speed after it in a slot as wide as "999 Mbps" at least, so the width of
+/// the item, and the place of the speed, do not change with the values. Wider
+/// text, such as "no answer", makes its slot wider.
 func barImage(_ content: BarContent) -> NSImage {
     let graph = content.graph, top = content.top, bottom = content.bottom
     let barWidth = 2.0, gap = 1.0, graphHeight = 14.0, floorY = 4.0, speedGap = 5.0
@@ -348,9 +350,9 @@ func barImage(_ content: BarContent) -> NSImage {
     let topInk: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9, weight: .semibold), .foregroundColor: NSColor.labelColor]
     let bottomFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
     let bottomInk: [NSAttributedString.Key: Any] = [.font: bottomFont, .foregroundColor: NSColor.labelColor]
-    let bottomWidth = (bottom as NSString).size(withAttributes: bottomInk).width
-    let slotWidth = ("999 Mbps" as NSString).size(withAttributes: [.font: bottomFont]).width
-    let speedWidth = content.speed.map { speedGap + max(slotWidth, ($0.text as NSString).size(withAttributes: [.font: bottomFont]).width) } ?? 0
+    let width = { (text: String) in (text as NSString).size(withAttributes: [.font: bottomFont]).width }
+    let bottomWidth = max(width("999 ms"), width(bottom))
+    let speedWidth = content.speed.map { speedGap + max(width("999 Mbps"), width($0.text)) } ?? 0
     let textWidth = ceil(max((top as NSString).size(withAttributes: topInk).width, bottomWidth + speedWidth))
     let size = NSSize(width: graphWidth + 5 + textWidth, height: 22)
     // The handler runs when the bar draws the picture, so the colors agree with a light or a dark bar.
@@ -427,7 +429,7 @@ final class RankView: NSView {
             NSBezierPath(roundedRect: bar, xRadius: 3, yRadius: 3).fill()
             let score = styled("\(whole(row.score)) ms", size: 11, weight: row.current ? .semibold : .regular, digits: true)
             score.draw(at: NSPoint(x: bounds.width - 74 - score.size().width, y: y + 3))
-            let mbps = styled("\(whole(row.mbps)) Mbps", size: 10, dim: true, digits: true)
+            let mbps = styled(mbpsText(row.mbps), size: 10, dim: true, digits: true)
             mbps.draw(at: NSPoint(x: bounds.width - 16 - mbps.size().width, y: y + 3.5))
         }
     }
@@ -625,12 +627,12 @@ func barContent(_ history: History?, problem: String?, now: Double = Date().time
     let said: String
     if let full = full, full.failed {
         speed = .failed(stale: now - full.at > staleSpeedSeconds)
-        said = "the full test \(ago(full.at, now: now)) failed"
+        said = "full test \(ago(full.at, now: now)): failed"
     } else if let full = full {
         speed = .mbps(full.mbps, stale: now - full.at > staleSpeedSeconds)
-        said = "\(speed.text) in the full test \(ago(full.at, now: now))"
+        said = "full test \(ago(full.at, now: now)): \(speed.text)"
     } else {
-        speed = .none
+        speed = .noTest
         said = "no full test yet"
     }
     return BarContent(graph: graph, top: cityCode(relay), bottom: bottom, speed: speed, label: "\(cityCode(relay)) \(bottom), \(said)")
@@ -930,11 +932,10 @@ if CommandLine.arguments.contains("--dump") {
     if let relay = h.current {
         let small = h.smallTests(of: relay, since: now - chartSeconds)
         print("small tests, last 2 h: \(small.count), no handshake: \(small.filter { $0.ms == nil }.count), newest: \(small.last?.ms.map(whole) ?? "-") ms")
-        let lines = fullTestLines(h, of: relay, now: now)
-        if !lines.isEmpty { print(lines.joined(separator: " ").replacingOccurrences(of: "Last full test", with: "last full test")) }
+        for line in fullTestLines(h, of: relay, now: now) { print(line) }
     }
     for row in h.ranking().prefix(bestRows) {
-        print("\(row.relay) score \(whole(row.score)) mbps \(whole(row.mbps)) tests \(row.count)")
+        print("\(row.relay) score \(whole(row.score)) ms, \(mbpsText(row.mbps)), tests \(row.count)")
     }
     print("relays in the ranking: \(h.ranking().count) | failed tests: \(h.tests.filter { $0.failed && $0.relay != "direct" }.count)")
     print("last change: \(h.events.last(where: { $0.kind == "change" }).map { "\($0.from ?? "?") to \($0.relay)" } ?? "none")")
