@@ -14,7 +14,7 @@
 #                    so each of its actions runs, the Wi-Fi off and on included
 #             hung:  the restore step gets 4 failed checks that are not real, and
 #                    its mullvad commands do nothing, as with a daemon that hangs
-#     LIMIT = seconds, default 60
+#     LIMIT = seconds, default 90
 #
 # The test does not assume that Mullvad works:
 # - Each command has its own time limit.
@@ -281,7 +281,7 @@ fi
 
 # --- The test
 PART=${1:-}
-LIMIT=${2:-60}
+LIMIT=${2:-90}
 case "$PART" in test | scan | watch | outage | hang | drill | hung) ;; *) echo "usage: $0 test|scan|watch|outage|hang|drill|hung [LIMIT]"; exit 2 ;; esac
 # The watchdog of an earlier run can still restore (after a time limit or a
 # test that died). A new run would change Mullvad and remove the files of
@@ -412,24 +412,27 @@ if [ "$PART" = test ]; then
   relay=$(connected_relay)
   if wait_exit 10 "$relay"; then pass "traffic leaves through $relay"; else fail "no web request leaves through $relay in 10 s"; fi
   say "== mullvad-relay-picker test: the current relay, around the tunnel"
-  out=$(limit 25 "$VPN" test 2>&1); echo "$out" | tee -a "$LOG"
+  # About 17 s, and about 6 s more when a slow run downloads again.
+  out=$(limit 32 "$VPN" test 2>&1); echo "$out" | tee -a "$LOG"
   if echo "$out" | grep -q "^$relay "; then pass "the program tested $relay with the VPN on"; else fail "no result for $relay"; fi
   exit $FAILED
 fi
 
 # The scan and watch parts start from a slow relay. Mullvad then has Singapore
 # only, so the two get all countries: there are faster relays than this one.
+# Each gives a full test to two relays, the slow one and a faster one. A slow
+# run downloads again: about 6 s more for each of the two.
 limit 15 mullvad relay set location $SLOW > /dev/null 2>&1
 i=0; until [ "$(connected_relay)" = $SLOW ] && [ "$(state)" = Connected ] || [ $i -ge 12 ]; do sleep 1; i=$((i + 1)); done
 
 if [ "$PART" = scan ]; then
   say "== mullvad-relay-picker scan: from $SLOW, Mullvad changes to a faster relay"
-  out=$(limit 40 "$VPN" scan --relays 1 all 2>&1); echo "$out" | tee -a "$LOG"
+  out=$(limit 55 "$VPN" scan --relays 1 all 2>&1); echo "$out" | tee -a "$LOG"
 else
   say "== mullvad-relay-picker watch: from $SLOW, Mullvad changes to a faster relay"
   "$VPN" watch --interval 4 --countries all > tests/.macos.watch 2>&1 &
   watch_pid=$!
-  end=$(($(date +%s) + 40))
+  end=$(($(date +%s) + 55))
   until grep -q "uses it now" tests/.macos.watch || [ "$(date +%s)" -ge "$end" ]; do sleep 1; done
   kill $watch_pid 2> /dev/null
   tee -a "$LOG" < tests/.macos.watch; rm -f tests/.macos.watch

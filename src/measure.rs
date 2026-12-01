@@ -9,6 +9,7 @@ use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,14 +26,37 @@ pub const IDLE_PROBES: usize = 12;
 pub const DNS_NAMES: [&str; 5] = ["google.com", "github.com", "wikipedia.org", "amazon.com", "apple.com"];
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Large HTTPS files (host, path) that make the line busy. The second is used if the first refuses.
+/// Large HTTPS files (host, path) that make the line busy.
+/// Through a relay, the second is used if the first gives no result: the
+/// lookup of its name fails, its server refuses, or no download gets the whole
+/// head of a reply of 200 (see `Tunnel::loaded`).
+/// On the direct line, each download asks for the other file after a request
+/// that fails (see `direct_download`).
+/// Cloudflare answers 200 to `bytes=99999999` and 403 from 100000000 (seen
+/// 2026-12-01). The limit is not documented and may move, so 90 MB keeps a
+/// margin below it.
+/// Through a relay each download gets the file once, and only the bytes after
+/// the 1 s warm-up count. So the measured speed is highest, about 480 Mbps,
+/// when the 4 files (`LOAD_STREAMS`) end just at the end of the 6 s test. On a
+/// faster line it is lower, because a file that ends early leaves part of the
+/// timed 5 s with no bytes (`Load::ended` shows it): a true 1 Gbps measures
+/// about 380 Mbps, and a line that gets all 4 files within the warm-up (about
+/// 2.9 Gbps) measures 0, a failed test. The direct line asks for the file
+/// again after it ends, so it has no such limit.
 pub const LOAD_FILES: [(&str, &str); 2] = [
-    ("speed.cloudflare.com", "/__down?bytes=100000000"),
+    ("speed.cloudflare.com", "/__down?bytes=90000000"),
     ("mensura.cdn-apple.com", "/api/v1/gm/large"),
 ];
 pub const LOAD_STREAMS: usize = 4;
 pub const LOAD_WARMUP: Duration = Duration::from_secs(1);
 pub const LOAD_TIME: Duration = Duration::from_secs(5);
+/// A download speed below this part of the usual speed of the relay (see
+/// `store::usual_mbps`) is slow: the full test downloads again, and keeps the
+/// faster of the two runs. A run can be too slow (the line busy with something
+/// else, a server that sends little), not too fast. Only a relay with at
+/// least 3 full tests with a result in the last 7 days has a usual speed, so
+/// a relay with fewer keeps its single run.
+pub const SLOW_RATIO: f64 = 0.25;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Sample {
@@ -49,6 +73,48 @@ pub struct Sample {
     /// Round trip with the line busy. See `Idle::loaded_ms`.
     pub loaded_ms: f64,
     pub down_mbps: f64,
+    /// What the downloads got, to explain `down_mbps`. Not in samples of
+    /// earlier versions. Through a relay, not there when no file of
+    /// `LOAD_FILES` gave a result: for each file, the lookup of its name
+    /// failed, one download of it was refused (a TLS error or a status that
+    /// is not 200, even if other downloads got a 200), or no download got the
+    /// whole head of a reply of 200 (see `Tunnel::loaded`). On the direct
+    /// line, not there when no request of a download got a reply (ureq takes
+    /// a status of 400 or more as no reply; see `direct_download`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
+}
+
+/// What the downloads of a full test got.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Load {
+    /// The servers of `LOAD_FILES` that sent the file: they replied 200 to at
+    /// least one download. In the tunnel there is one; a direct test can have
+    /// both, as a download asks for the other file after a request that fails.
+    pub hosts: Vec<String>,
+    /// The bytes of the file that each download got in the timed part, after
+    /// `LOAD_WARMUP`: about `LOAD_TIME`. On the direct line it can be up to
+    /// about 2 s longer, as `direct_loaded` checks the time only between
+    /// probes, and a probe can take `PROBE_TIMEOUT` plus `PROBE_GAP`. The
+    /// speed divides the bytes by the real time. The head of the HTTP reply is not counted.
+    pub stream_bytes: Vec<u64>,
+    /// The downloads whose file ended before the end of the test, warm-up
+    /// included: after a reply of 200, the whole file arrived or the server
+    /// closed the connection. A download that the client gave up (a timeout),
+    /// or that got no reply of 200, is not counted. Each download counts once:
+    /// a direct one then gets the file again, one in the tunnel stops.
+    pub ended: usize,
+    /// The download ran two times (see `SLOW_RATIO`): the speed of the run
+    /// that was not kept. Not there if the second run had no result (the
+    /// server refused or gave no reply, or the lookup failed): then the first
+    /// run is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_mbps: Option<f64>,
+}
+
+/// True if `mbps` is slow for a relay with the usual speed `usual`: see `SLOW_RATIO`.
+pub fn slow(mbps: f64, usual: Option<f64>) -> bool {
+    usual.is_some_and(|u| mbps < SLOW_RATIO * u)
 }
 
 impl Sample {
@@ -62,7 +128,14 @@ impl Sample {
             idle_ms,
             loaded_ms,
             down_mbps,
+            load: None,
         }
+    }
+
+    /// A timeout value (DNS 4 s, round trip 2 s), or no download: no result.
+    /// The app and the page use the same rule.
+    pub fn failed(&self) -> bool {
+        self.dns_ms >= ms(DNS_TIMEOUT) - 1.0 || self.loaded_ms >= ms(PROBE_TIMEOUT) - 1.0 || self.down_mbps <= 0.0
     }
 
     /// Lower is better.
@@ -160,8 +233,11 @@ pub fn direct() -> Sample {
         .map(|i| (i % 3, direct_round_trip_ms(PROBE_TARGETS[i % 3])))
         .collect();
     let idle = Idle::new(&probes);
-    let (probes, mbps) = direct_loaded();
-    Sample::new("direct", 0.0, dns, idle.ms, (idle.loaded_ms(&probes), mbps))
+    let (probes, mbps, load) = direct_loaded();
+    let mut sample = Sample::new("direct", 0.0, dns, idle.ms, (idle.loaded_ms(&probes), mbps));
+    // No server sent the file: there is nothing to explain.
+    sample.load = Some(load).filter(|l| !l.hosts.is_empty());
+    sample
 }
 
 fn direct_round_trip_ms(target: Ipv4Addr) -> f64 {
@@ -172,49 +248,98 @@ fn direct_round_trip_ms(target: Ipv4Addr) -> f64 {
     }
 }
 
-/// The probes while `LOAD_STREAMS` downloads run, and the download speed in Mbps.
-fn direct_loaded() -> (Vec<(usize, f64)>, f64) {
-    let bytes = AtomicU64::new(0);
-    let stop = AtomicBool::new(false);
+/// What the direct downloads share: the bytes of each one, whether its file
+/// ended (see `Load::ended`), the servers.
+#[derive(Default)]
+struct Downloads {
+    bytes: [AtomicU64; LOAD_STREAMS],
+    ended: [AtomicBool; LOAD_STREAMS],
+    hosts: Mutex<Vec<String>>,
+    stop: AtomicBool,
+}
+
+/// The probes while `LOAD_STREAMS` downloads run, the download speed in Mbps,
+/// and what the downloads got.
+fn direct_loaded() -> (Vec<(usize, f64)>, f64, Load) {
+    let shared = Downloads::default();
     thread::scope(|scope| {
-        for _ in 0..LOAD_STREAMS {
-            scope.spawn(|| direct_download(&bytes, &stop));
+        for stream in 0..LOAD_STREAMS {
+            let shared = &shared;
+            scope.spawn(move || direct_download(shared, stream));
         }
         thread::sleep(LOAD_WARMUP);
         let start = Instant::now();
-        let bytes_at_start = bytes.load(Ordering::Relaxed);
+        let bytes = || {
+            shared
+                .bytes
+                .iter()
+                .map(|b| b.load(Ordering::Relaxed))
+                .collect::<Vec<_>>()
+        };
+        let at_start = bytes();
         let mut times = Vec::new();
         while start.elapsed() < LOAD_TIME {
             let target = times.len() % 3;
             times.push((target, direct_round_trip_ms(PROBE_TARGETS[target])));
             thread::sleep(PROBE_GAP);
         }
-        let received = bytes.load(Ordering::Relaxed) - bytes_at_start;
-        let mbps = received as f64 * 8.0 / 1e6 / start.elapsed().as_secs_f64();
-        stop.store(true, Ordering::Relaxed);
-        (times, mbps)
+        let stream_bytes: Vec<u64> = bytes().iter().zip(&at_start).map(|(b, s)| b - s).collect();
+        let mbps = stream_bytes.iter().sum::<u64>() as f64 * 8.0 / 1e6 / start.elapsed().as_secs_f64();
+        let ended = shared.ended.iter().filter(|e| e.load(Ordering::Relaxed)).count();
+        shared.stop.store(true, Ordering::Relaxed);
+        let mut hosts = shared.hosts.lock().map(|h| h.clone()).unwrap_or_default();
+        hosts.sort();
+        let load = Load {
+            hosts,
+            stream_bytes,
+            ended,
+            other_mbps: None,
+        };
+        (times, mbps, load)
     })
 }
 
-fn direct_download(bytes: &AtomicU64, stop: &AtomicBool) {
+/// True if a read of a download body that gave no bytes means that the file
+/// ended: all of it arrived (0), or the server closed or broke the connection.
+/// False for a timeout of the read: the client gave up.
+fn file_ended(read: &std::io::Result<usize>) -> bool {
+    match read {
+        Ok(n) => *n == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::TimedOut,
+    }
+}
+
+/// One download, `stream` of `LOAD_STREAMS`, until `stop`. It asks for the
+/// first file of `LOAD_FILES`. After a request that fails, it waits 200 ms and
+/// asks for the other file. After a file that ends, or a read that times out,
+/// it asks for the same file again.
+fn direct_download(shared: &Downloads, stream: usize) {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(4))
         .timeout_read(Duration::from_secs(2))
         .build();
     let mut buf = vec![0u8; 64 * 1024];
     let mut file = 0;
-    while !stop.load(Ordering::Relaxed) {
+    while !shared.stop.load(Ordering::Relaxed) {
         let (host, path) = LOAD_FILES[file % LOAD_FILES.len()];
         let Ok(response) = agent.get(&format!("https://{host}{path}")).call() else {
             file += 1;
             thread::sleep(Duration::from_millis(200));
             continue;
         };
+        if let Ok(mut hosts) = shared.hosts.lock() {
+            if !hosts.iter().any(|h| h == host) {
+                hosts.push(host.to_owned());
+            }
+        }
         let mut body = response.into_reader();
-        while !stop.load(Ordering::Relaxed) {
+        while !shared.stop.load(Ordering::Relaxed) {
             match body.read(&mut buf) {
-                Ok(n) if n > 0 => bytes.fetch_add(n as u64, Ordering::Relaxed),
-                _ => break,
+                Ok(n) if n > 0 => shared.bytes[stream].fetch_add(n as u64, Ordering::Relaxed),
+                read => {
+                    shared.ended[stream].fetch_or(file_ended(&read), Ordering::Relaxed);
+                    break;
+                }
             };
         }
     }
@@ -310,5 +435,53 @@ mod tests {
         let sample = Sample::new("se-got-wg-001", 5.0, 6.0, 7.0, (30.0, 90.0));
         assert_eq!(sample.score(), 36.0);
         assert_eq!(sample.down_mbps, 90.0);
+    }
+
+    #[test]
+    fn a_speed_far_below_the_usual_one_is_slow() {
+        assert!(slow(20.0, Some(100.0)));
+        assert!(!slow(25.0, Some(100.0)));
+        // With no usual speed, nothing is slow.
+        assert!(!slow(0.5, None));
+    }
+
+    #[test]
+    fn a_read_ends_the_file_at_its_end_or_when_the_server_closes_but_not_at_a_timeout() {
+        use std::io::{Error, ErrorKind};
+        assert!(file_ended(&Ok(0)));
+        assert!(!file_ended(&Ok(5)));
+        assert!(file_ended(&Err(Error::from(ErrorKind::UnexpectedEof))));
+        assert!(file_ended(&Err(Error::from(ErrorKind::ConnectionReset))));
+        assert!(!file_ended(&Err(Error::from(ErrorKind::TimedOut))));
+    }
+
+    #[test]
+    fn a_test_with_a_timeout_or_no_download_failed() {
+        let ok = Sample::new("r", 5.0, 6.0, 7.0, (30.0, 90.0));
+        assert!(!ok.failed());
+        assert!(Sample::new("r", 5.0, 4000.0, 7.0, (30.0, 90.0)).failed());
+        assert!(Sample::new("r", 5.0, 6.0, 7.0, (2000.0, 90.0)).failed());
+        assert!(Sample::new("r", 5.0, 6.0, 7.0, (30.0, 0.0)).failed());
+    }
+
+    #[test]
+    fn samples_of_earlier_versions_have_no_load() {
+        let line = r#"{"relay":"r","at":5,"handshake_ms":1,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":1}"#;
+        let sample: Sample = serde_json::from_str(line).unwrap();
+        assert_eq!(sample.load, None);
+        // A sample with no load is written as before.
+        assert!(!serde_json::to_string(&sample).unwrap().contains(r#""load""#));
+        let mut sample = sample;
+        sample.load = Some(Load {
+            hosts: vec!["speed.cloudflare.com".into()],
+            stream_bytes: vec![1, 2],
+            ended: 1,
+            other_mbps: Some(0.5),
+        });
+        let line = serde_json::to_string(&sample).unwrap();
+        assert!(line.ends_with(
+            r#""load":{"hosts":["speed.cloudflare.com"],"stream_bytes":[1,2],"ended":1,"other_mbps":0.5}}"#
+        ));
+        assert_eq!(serde_json::from_str::<Sample>(&line).unwrap().load, sample.load);
     }
 }

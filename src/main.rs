@@ -164,7 +164,7 @@ fn run(command: Cmd) -> Res<()> {
                         .ok_or("the current relay is not in the relay list")?;
                     Tunnel::open(&key::load()?, relay, relays.dns)
                         .map_err(|e| format!("{e} from {hostname}; {KEY_HINT}"))?
-                        .sample(&hostname, &tunnel::tls_config())
+                        .sample(&hostname, &tunnel::tls_config(), store::usual_mbps(&hostname))
                 }
                 None => measure::direct(),
             };
@@ -731,7 +731,7 @@ fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
     for relay in candidates {
         match Tunnel::open(&key, relay, relays.dns) {
             Ok(mut tunnel) => {
-                let sample = tunnel.sample(&relay.hostname, &tls);
+                let sample = tunnel.sample(&relay.hostname, &tls, store::usual_mbps(&relay.hostname));
                 record(&sample);
                 samples.push(sample);
             }
@@ -1224,9 +1224,11 @@ impl<'r> Watch<'r> {
     fn full_test_and_change(&mut self, target: &Relay, current: &Relay, outside: bool) -> Res<()> {
         let relays = self.relays;
         let full = |relay: &Relay| {
-            let sample = Tunnel::open(&self.key, relay, relays.dns)
-                .ok()?
-                .sample(&relay.hostname, &self.tls);
+            let sample = Tunnel::open(&self.key, relay, relays.dns).ok()?.sample(
+                &relay.hostname,
+                &self.tls,
+                store::usual_mbps(&relay.hostname),
+            );
             let _ = store::append(&sample);
             Some(sample)
         };

@@ -111,6 +111,45 @@ fn tested_in(samples: &str, events: &str, since: u64) -> HashSet<String> {
     full.chain(small).collect()
 }
 
+/// The usual download speed needs at least this many full tests of the relay
+/// with a result, and takes the newest `USUAL_TESTS` of them.
+const USUAL_MIN: usize = 3;
+const USUAL_TESTS: usize = 5;
+/// Full tests older than this many seconds are not in the usual speed.
+const USUAL_AGE: u64 = 7 * 24 * 3600;
+
+/// The usual download speed of `relay`: the median (see `higher_median`) of
+/// its newest full tests with a result, of the last `USUAL_AGE`. `None` with
+/// fewer than `USUAL_MIN`.
+pub fn usual_mbps(relay: &str) -> Option<f64> {
+    let text = path().and_then(|p| Ok(std::fs::read_to_string(p)?)).unwrap_or_default();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    usual_in(&text, relay, now)
+}
+
+/// See `usual_mbps`. `samples`: the text of samples.jsonl.
+fn usual_in(samples: &str, relay: &str, now: u64) -> Option<f64> {
+    let mut tests: Vec<Sample> = samples
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Sample>(l).ok())
+        .filter(|s| s.relay == relay && !s.failed() && s.at + USUAL_AGE >= now)
+        .collect();
+    tests.sort_by_key(|s| std::cmp::Reverse(s.at));
+    tests.truncate(USUAL_TESTS);
+    let speeds: Vec<f64> = tests.iter().map(|s| s.down_mbps).collect();
+    (speeds.len() >= USUAL_MIN).then(|| higher_median(&speeds))
+}
+
+/// The median of `speeds`, not empty. With an even count, the higher of the
+/// two in the middle: a run can measure a speed that is too low (the line busy
+/// with something else, a server that sends little), not one that is too
+/// high. The app takes the speed in the bar the same way.
+fn higher_median(speeds: &[f64]) -> f64 {
+    let mut v = speeds.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
 /// The newest sample of each relay.
 pub fn latest() -> HashMap<String, Sample> {
     let text = path().and_then(|p| Ok(std::fs::read_to_string(p)?)).unwrap_or_default();
@@ -148,6 +187,43 @@ mod tests {
         // A relay with no handshake has no result, and the direct line is no relay.
         assert_eq!(tested, ["full", "small"]);
         assert_eq!(tested_in(samples, events, 0).len(), 4);
+    }
+
+    #[test]
+    fn usual_speed_is_the_median_of_the_newest_tests_with_a_result() {
+        let line = |relay: &str, at: u64, mbps: f64| {
+            format!(
+                r#"{{"relay":"{relay}","at":{at},"handshake_ms":1,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":{mbps}}}"#
+            )
+        };
+        let week = 7 * 24 * 3600;
+        let now = 2 * week;
+        let text = [
+            line("r", 1, 500.0), // older than a week
+            line("r", now - 50, 100.0),
+            line("r", now - 40, 0.0), // failed
+            line("other", now - 30, 1.0),
+            line("r", now - 20, 90.0),
+            "not json".into(),
+        ]
+        .join("\n");
+        // Two tests with a result: not enough.
+        assert_eq!(usual_in(&text, "r", now), None);
+        let text = format!("{text}\n{}", line("r", now - 10, 2.0));
+        assert_eq!(usual_in(&text, "r", now), Some(90.0));
+        // The newest 5 only: the two oldest are left out.
+        let more: Vec<String> = (1..=4).map(|i| line("r", now - 5 + i, 3.0)).collect();
+        let text = format!("{text}\n{}", more.join("\n"));
+        assert_eq!(usual_in(&text, "r", now), Some(3.0));
+        assert_eq!(usual_in(&text, "none", now), None);
+    }
+
+    #[test]
+    fn the_median_of_an_even_count_is_the_higher_of_the_two_in_the_middle() {
+        assert_eq!(higher_median(&[3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(higher_median(&[90.0, 1.0]), 90.0);
+        assert_eq!(higher_median(&[4.0, 1.0, 3.0, 2.0]), 3.0);
+        assert_eq!(higher_median(&[7.0]), 7.0);
     }
 
     #[test]
