@@ -66,13 +66,17 @@ setting of Mullvad, when a better relay is found.
    Releases up to v0.1.1 have none of these files.
 3. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
    there: Mullvad knows the test program by its path.
-4. If the zip came from a browser, macOS blocks the first start, because the
-   app is not notarized by Apple. Run this once, then open the app:
+4. The first line of the release notes says how the app is signed. Signed
+   with a Developer ID and notarized by Apple: open it, macOS checks it.
+   Signed ad hoc and not notarized (all releases up to v0.1.1): if the zip
+   came from a browser, macOS blocks the first start. Run this once, then
+   open the app:
    ```
    /usr/bin/xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
-   After a download with `curl` or `gh` this step is not needed (it does
-   nothing): they do not mark the zip as downloaded.
+   This turns off the check of macOS for this app, so do it only after the
+   checks of step 2. After a download with `curl` or `gh` this step is not
+   needed (it does nothing): they do not mark the zip as downloaded.
 
 The Mullvad VPN app must be installed and logged in. At the first start, and
 at any later start with no key that it can read (see
@@ -158,10 +162,11 @@ in Mullvad.
   on its path, or own one of them, any process of yours can put a different
   program there. That
   is the case with `target/release/` and `~/.cargo/bin/`, and with the app in
-  `/Applications` too: the app is signed ad hoc and not notarized, and an
+  `/Applications` too, when the app is signed ad hoc and not notarized: an
   admin user can write to `/Applications`. macOS protects an app there from
-  other apps only if it is signed with a Developer ID and notarized (issue #3
-  tracks that for the release). On the command line, `setup` warns each time
+  other apps only if it is signed with a Developer ID and notarized (see
+  [Release](#release)); `setup` checks only the permissions, so it warns for
+  such an app too. On the command line, `setup` warns each time
   you can write to (or own) the program or a folder above it. The app shows
   the output of `setup` only after an error, so it says this once, in its
   first question, before it adds the device. To lower the risk for the
@@ -470,7 +475,33 @@ SHA-256 in the notes. It also makes a build provenance attestation of the zip
 (`actions/attest`), which GitHub keeps and the release has as the
 `.sigstore.json` file; the notes have the `gh attestation verify` line for the
 tag (see [macOS app (download)](#macos-app-download)).
-The app is signed ad hoc and not notarized: that needs an Apple Developer ID.
+
+Without the secrets below, the app is signed ad hoc and not notarized. With
+them, the workflow signs the app and its program with a Developer ID (the
+hardened runtime and a secure timestamp), sends it to Apple for
+notarization, staples the ticket to the app, and checks it with Gatekeeper
+(`spctl`) before the zip; a rejection fails the release with Apple's log.
+macOS then opens the app with no `xattr` step, and protects it in
+/Applications from changes by other programs. This needs a membership of the
+Apple Developer Program. Once you have it:
+
+1. In Xcode or on developer.apple.com, make a "Developer ID Application"
+   certificate, and export it with its private key from Keychain Access as a
+   `.p12` file with a password.
+2. In App Store Connect, Users and Access, Integrations, make an API key with
+   the "Developer" role. Download the `.p8` file (only once), and note its key
+   ID and the issuer ID.
+3. Store them as secrets of the repository:
+   ```
+   base64 -i DeveloperID.p12 | gh secret set MACOS_CERTIFICATE_P12
+   gh secret set MACOS_CERTIFICATE_PASSWORD      # the password of the .p12
+   gh secret set APPLE_API_KEY_P8 < AuthKey_XXXXXXXXXX.p8
+   gh secret set APPLE_API_KEY_ID                # the key ID
+   gh secret set APPLE_API_ISSUER_ID             # the issuer ID
+   ```
+   Then delete the local `.p12` and `.p8`, or keep them somewhere safe.
+
+`sh widget/build.sh --notarize` does the same on your own Mac: see its header.
 
 ## License
 
