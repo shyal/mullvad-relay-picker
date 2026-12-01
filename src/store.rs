@@ -76,6 +76,16 @@ pub fn event(relay: &str, event: Event) {
     }
 }
 
+/// The relay of the newest `Change` event: the relay that this program set last.
+pub fn last_change() -> Option<String> {
+    let text = std::fs::read_to_string(dir().ok()?.join("events.jsonl")).ok()?;
+    text.lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Record>(l).ok())
+        .find(|r| matches!(r.event, Event::Change { .. }))
+        .map(|r| r.relay)
+}
+
 /// The newest sample of each relay.
 pub fn latest() -> HashMap<String, Sample> {
     let text = path().and_then(|p| Ok(std::fs::read_to_string(p)?)).unwrap_or_default();

@@ -34,8 +34,139 @@ fn parse_connected(status_json: &str) -> Res<Option<String>> {
 }
 
 /// Set the relay. If Mullvad is connected, it reconnects to this relay.
-pub fn select(hostname: &str) -> Res<()> {
-    run(&["relay", "set", "location", hostname]).map(|_| ())
+/// The location setting from before is saved: see `origin`. It is saved first,
+/// for the new relay and the relay in Mullvad now, so a process stopped between
+/// the two steps loses nothing. After the change, it is saved for the new relay only.
+/// If the setting cannot be read, the relay is set all the same.
+/// `chosen`: the locations that the user gave `scan`. They are saved in place of
+/// the setting from before, so they stay the pool: see `CHOSEN`.
+pub fn select(hostname: &str, chosen: &[String]) -> Res<()> {
+    let before = run(&["relay", "get"]).and_then(|text| {
+        let location = before(&text, saved().as_ref(), chosen)?;
+        Ok((parse_selected(&text), location))
+    });
+    let location = match before {
+        Ok((now, location)) => {
+            let both = match now {
+                Some(now) if now != hostname => format!("{hostname} {now}"),
+                _ => hostname.to_owned(),
+            };
+            if let Err(e) = write_origin(&both, &location) {
+                eprintln!("cannot save the location setting of Mullvad: {e}");
+            }
+            Some(location)
+        }
+        Err(e) => {
+            eprintln!("cannot read the location setting of Mullvad: {e}");
+            None
+        }
+    };
+    run(&["relay", "set", "location", hostname])?;
+    if let Some(location) = location {
+        if let Err(e) = write_origin(hostname, &location) {
+            eprintln!("cannot save the location setting of Mullvad: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// `scan`, when Mullvad has the best relay already: the locations that the user
+/// gave are saved as in `select`, with no change of relay. No locations: nothing to save.
+pub fn keep(hostname: &str, chosen: &[String]) -> Res<()> {
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    write_origin(hostname, &before("", None, chosen)?)
+}
+
+/// The location to save in `select`: the locations that the user chose, or the
+/// setting from before (see `origin`).
+fn before(relay_get: &str, saved: Option<&(String, String)>, chosen: &[String]) -> Res<String> {
+    if !chosen.is_empty() {
+        return Ok(format!("{CHOSEN}{}", chosen.join(",")));
+    }
+    let origin = origin(relay_get, saved)?;
+    if origin != LOST {
+        return Ok(origin);
+    }
+    // The relay of the earlier version is about to change: save its country,
+    // not the country of the next relay.
+    let location = setting(relay_get, "Location:")?;
+    Ok(match parse_location(location) {
+        Location::Country(code) => format!("{LOST} {code}"),
+        _ => location.to_owned(),
+    })
+}
+
+/// The file with the relay that this program set last, and the location
+/// setting of Mullvad before this program changed it, separated by a tab.
+/// During a change, the first field has two relays, separated by a space.
+fn origin_path() -> Res<std::path::PathBuf> {
+    Ok(crate::store::dir()?.join("mullvad-location"))
+}
+
+/// The `before` in the file for a relay that an earlier version of this program
+/// set: that version saved no file, so the setting from before is not known.
+/// The pool is then the country of that relay. The first change of relay saves
+/// that country after it, for example "lost se", so the pool stays there.
+const LOST: &str = "lost";
+
+/// The start of the `before` in the file after `scan` with locations, which
+/// follow, separated by commas, for example "chosen jp,sg". The user chose them,
+/// so they are the pool from then on, in place of the setting from before.
+const CHOSEN: &str = "chosen ";
+
+/// The file, or with no file but a relay change in the history (an earlier
+/// version of this program set that relay), that relay with `LOST`.
+pub fn saved() -> Option<(String, String)> {
+    read_origin().or_else(|| Some((crate::store::last_change()?, LOST.to_owned())))
+}
+
+/// True if this program set `hostname` in Mullvad, and the user did not set a
+/// different relay after that. The user can select the same relay again by hand:
+/// the output of `mullvad relay get` is then the same, and this is not known here.
+/// `saved`: see `saved`.
+pub fn set_by_this_program(saved: Option<&(String, String)>, hostname: &str) -> bool {
+    saved.is_some_and(|(hostnames, _)| hostnames.split(' ').next() == Some(hostname))
+}
+
+fn read_origin() -> Option<(String, String)> {
+    let text = std::fs::read_to_string(origin_path().ok()?).ok()?;
+    let (hostname, location) = text.trim_end().split_once('\t')?;
+    Some((hostname.to_owned(), location.to_owned()))
+}
+
+/// Through a temporary file and a rename, so that a reader at the same time, or
+/// after a stop in the middle, sees the old file or the new one, never a part.
+fn write_origin(hostname: &str, location: &str) -> Res<()> {
+    std::fs::create_dir_all(crate::store::dir()?)?;
+    let path = origin_path()?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&temporary, format!("{hostname}\t{location}\n"))?;
+    std::fs::rename(&temporary, &path)?;
+    Ok(())
+}
+
+/// The location setting that the user gave Mullvad. After this program sets a
+/// relay, Mullvad shows that relay, for example "city fra, de, hostname
+/// de-fra-wg-001", and the setting "any" of the user is lost. While Mullvad has
+/// the relay that this program set, the setting from before counts.
+fn origin(relay_get: &str, saved: Option<&(String, String)>) -> Res<String> {
+    let location = setting(relay_get, "Location:")?;
+    let selected = parse_selected(relay_get);
+    Ok(match saved {
+        Some((hostnames, before)) if hostnames.split(' ').any(|h| selected.as_deref() == Some(h)) => before.clone(),
+        _ => location.to_owned(),
+    })
+}
+
+/// The value of the first line that starts with `name` in `mullvad relay get`.
+fn setting<'a>(relay_get: &'a str, name: &str) -> Res<&'a str> {
+    Ok(relay_get
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(name))
+        .map(str::trim)
+        .ok_or_else(|| format!("no \"{name}\" in the output of mullvad relay get"))?)
 }
 
 pub fn account() -> Res<String> {
@@ -79,6 +210,104 @@ pub fn selected_relay() -> Res<Option<String>> {
 fn parse_selected(relay_get: &str) -> Option<String> {
     let line = relay_get.lines().find(|l| l.contains("Location:")).unwrap_or("");
     line.split([' ', ',']).find(|w| w.contains("-wg-")).map(str::to_owned)
+}
+
+/// The location setting of Mullvad, as far as the pool needs it.
+#[derive(Debug, PartialEq)]
+pub enum Location {
+    /// The setting "any".
+    Any,
+    /// A country, a city in it, or a relay in it.
+    Country(String),
+    /// A setting that this program does not read, for example a custom list.
+    Unknown(String),
+    /// An earlier version of this program set a relay, and the setting from
+    /// before that is not known. See `LOST`. The country of that relay.
+    Lost(String),
+    /// The locations that the user gave `scan`. See `CHOSEN`.
+    Chosen(Vec<String>),
+}
+
+/// The relay settings of Mullvad that limit where the VPN exits.
+#[derive(Debug, PartialEq)]
+pub struct Constraints {
+    pub location: Location,
+    /// `None` for any provider.
+    pub providers: Option<Vec<String>>,
+    /// `Some(true)`: relays that Mullvad owns only. `Some(false)`: rented relays only.
+    pub owned: Option<bool>,
+}
+
+pub fn constraints() -> Res<Constraints> {
+    let relay_get = run(&["relay", "get"])?;
+    let mut saved = saved();
+    if let Some(entry) = settled(&relay_get, saved.as_ref()) {
+        if let Err(e) = write_origin(&entry.0, &entry.1) {
+            eprintln!("cannot save the location setting of Mullvad: {e}");
+        }
+        saved = Some(entry);
+    }
+    parse_constraints(&relay_get, saved.as_ref())
+}
+
+/// A stop between the two writes of `select` leaves the relay from before the
+/// change in the file. Once Mullvad has the new relay, the file gets the new
+/// relay only, so a later selection of the old relay by the user is their own
+/// setting. Returns the new content of the file, or `None` for no change.
+fn settled(relay_get: &str, saved: Option<&(String, String)>) -> Option<(String, String)> {
+    let (hostnames, before) = saved?;
+    let (new, _) = hostnames.split_once(' ')?;
+    (parse_selected(relay_get).as_deref() == Some(new)).then(|| (new.to_owned(), before.clone()))
+}
+
+/// `mullvad relay get`. The first line of each setting is the exit; the
+/// multihop entry comes later. `saved`: see `origin`.
+fn parse_constraints(relay_get: &str, saved: Option<&(String, String)>) -> Res<Constraints> {
+    let value = |name: &str| setting(relay_get, name);
+    let location = match origin(relay_get, saved)?.as_str() {
+        // The setting now is the relay itself, so it gives the country of the relay.
+        LOST => match parse_location(value("Location:")?) {
+            Location::Country(code) => Location::Lost(code),
+            other => other,
+        },
+        location => match (location.strip_prefix(CHOSEN), location.strip_prefix(LOST)) {
+            (Some(list), _) => Location::Chosen(list.split(',').map(str::to_owned).collect()),
+            // The country of the relay of the earlier version, saved at the first change.
+            (_, Some(code)) if code.starts_with(' ') => Location::Lost(code.trim().to_owned()),
+            _ => parse_location(location),
+        },
+    };
+    let providers = match value("Provider(s):")? {
+        "any" => None,
+        list => Some(list.split(',').map(|p| p.trim().to_owned()).collect()),
+    };
+    let ownership = value("Ownership:")?;
+    let owned = match ownership.to_lowercase() {
+        o if o == "any" => None,
+        o if o.contains("rented") => Some(false),
+        o if o.contains("owned") => Some(true),
+        _ => return Err(format!("the ownership \"{ownership}\" of Mullvad is not known here").into()),
+    };
+    Ok(Constraints {
+        location,
+        providers,
+        owned,
+    })
+}
+
+/// "any", "country se", "city got, se" or "city got, se, hostname se-got-wg-001".
+/// An unknown location is not an error here: with --countries, it is not used.
+fn parse_location(location: &str) -> Location {
+    let parts: Vec<&str> = location.split(',').map(str::trim).collect();
+    if location == "any" {
+        Location::Any
+    } else if let Some(code) = parts[0].strip_prefix("country ") {
+        Location::Country(code.to_owned())
+    } else if parts[0].starts_with("city ") && parts.len() > 1 {
+        Location::Country(parts[1].to_owned())
+    } else {
+        Location::Unknown(location.to_owned())
+    }
 }
 
 /// True if a request from this program leaves through the Mullvad tunnel.
@@ -142,5 +371,142 @@ mod tests {
         assert_eq!(parse_selected(city), None);
         assert_eq!(parse_selected("    Location:               country se\n"), None);
         assert_eq!(parse_selected(""), None);
+    }
+
+    #[test]
+    fn constraints_of_the_exit() {
+        let relay = "Generic constraints\n    Location:               city mnl, ph, hostname ph-mnl-wg-002\n    Provider(s):            any\n    Ownership:              any\nWireGuard constraints\n    Multihop entry:         country se\n";
+        let c = parse_constraints(relay, None).unwrap();
+        assert_eq!(
+            c,
+            Constraints {
+                location: Location::Country("ph".into()),
+                providers: None,
+                owned: None
+            }
+        );
+        let country = "    Location:               country se\n    Provider(s):            31173, DataPacket\n    Ownership:              Mullvad-owned servers\n";
+        let c = parse_constraints(country, None).unwrap();
+        assert_eq!(c.location, Location::Country("se".into()));
+        assert_eq!(c.providers, Some(vec!["31173".into(), "DataPacket".into()]));
+        assert_eq!(c.owned, Some(true));
+        let city = "    Location:               city got, se\n    Provider(s):            any\n    Ownership:              Rented servers\n";
+        let c = parse_constraints(city, None).unwrap();
+        assert_eq!((c.location, c.owned), (Location::Country("se".into()), Some(false)));
+        let any = "    Location:               any\n    Provider(s):            any\n    Ownership:              any\n";
+        assert_eq!(parse_constraints(any, None).unwrap().location, Location::Any);
+        // A custom list is not known here, but the provider and ownership still are.
+        let list = "    Location:               custom list fast\n    Provider(s):            a\n    Ownership:              any\n";
+        let c = parse_constraints(list, None).unwrap();
+        assert_eq!(c.location, Location::Unknown("custom list fast".into()));
+        assert_eq!(c.providers, Some(vec!["a".into()]));
+        assert!(parse_constraints("", None).is_err());
+    }
+
+    #[test]
+    fn location_from_before_this_program_set_a_relay() {
+        let set = "    Location:               city fra, de, hostname de-fra-wg-001\n    Provider(s):            any\n    Ownership:              any\n";
+        let saved = ("de-fra-wg-001".to_owned(), "any".to_owned());
+        // Mullvad has the relay that this program set: the setting "any" of the user counts.
+        assert_eq!(parse_constraints(set, Some(&saved)).unwrap().location, Location::Any);
+        assert_eq!(origin(set, Some(&saved)).unwrap(), "any");
+        // The user set a different relay or location after that: it counts.
+        let other = ("se-got-wg-001".to_owned(), "any".to_owned());
+        assert_eq!(
+            parse_constraints(set, Some(&other)).unwrap().location,
+            Location::Country("de".into())
+        );
+        let country = "    Location:               country se\n    Provider(s):            any\n    Ownership:              any\n";
+        assert_eq!(origin(country, Some(&saved)).unwrap(), "country se");
+        // During a change the file has the new relay and the old one: both count.
+        let during = ("se-got-wg-001 de-fra-wg-001".to_owned(), "any".to_owned());
+        assert_eq!(origin(set, Some(&during)).unwrap(), "any");
+        let during = ("de-fra-wg-001 se-got-wg-001".to_owned(), "any".to_owned());
+        assert_eq!(origin(set, Some(&during)).unwrap(), "any");
+    }
+
+    #[test]
+    fn locations_given_to_scan_replace_the_setting_from_before() {
+        // Mullvad has a relay that this program set, and the setting from before was "country se".
+        let set = "    Location:               city got, se, hostname se-got-wg-001\n    Provider(s):            any\n    Ownership:              any\n";
+        let saved = ("se-got-wg-001".to_owned(), "country se".to_owned());
+        assert_eq!(before(set, Some(&saved), &[]).unwrap(), "country se");
+        // `scan jp sg`: the user chose these, so they are saved instead.
+        let chosen = ["jp".to_owned(), "sg".to_owned()];
+        assert_eq!(before(set, Some(&saved), &chosen).unwrap(), "chosen jp,sg");
+        // After that scan, Mullvad has a relay in Japan: the pool is Japan and Singapore,
+        // also after a later change by `watch`, which saves the same again.
+        let jp = "    Location:               city tyo, jp, hostname jp-tyo-wg-001\n    Provider(s):            any\n    Ownership:              any\n";
+        let saved = ("jp-tyo-wg-001".to_owned(), "chosen jp,sg".to_owned());
+        assert_eq!(
+            parse_constraints(jp, Some(&saved)).unwrap().location,
+            Location::Chosen(vec!["jp".into(), "sg".into()])
+        );
+        assert_eq!(before(jp, Some(&saved), &[]).unwrap(), "chosen jp,sg");
+        // The user then sets a location in Mullvad: it counts.
+        let country = "    Location:               country fr\n    Provider(s):            any\n    Ownership:              any\n";
+        assert_eq!(
+            parse_constraints(country, Some(&saved)).unwrap().location,
+            Location::Country("fr".into())
+        );
+    }
+
+    #[test]
+    fn the_old_relay_leaves_the_file_after_a_change() {
+        let set = "    Location:               city fra, de, hostname de-fra-wg-001\n";
+        // Mullvad has the new relay: the old one goes.
+        let during = ("de-fra-wg-001 se-got-wg-001".to_owned(), "any".to_owned());
+        assert_eq!(
+            settled(set, Some(&during)),
+            Some(("de-fra-wg-001".into(), "any".into()))
+        );
+        // Mullvad still has the old relay: the change did not happen, the file stays.
+        let during = ("se-got-wg-001 de-fra-wg-001".to_owned(), "any".to_owned());
+        assert_eq!(settled(set, Some(&during)), None);
+        let done = ("de-fra-wg-001".to_owned(), "any".to_owned());
+        assert_eq!(settled(set, Some(&done)), None);
+        assert_eq!(settled(set, None), None);
+    }
+
+    #[test]
+    fn a_relay_of_an_earlier_version_keeps_its_country() {
+        let set = "    Location:               city fra, de, hostname de-fra-wg-001\n    Provider(s):            any\n    Ownership:              any\n";
+        let saved = ("de-fra-wg-001".to_owned(), LOST.to_owned());
+        // The setting from before is not known: the country of the relay counts.
+        assert_eq!(
+            parse_constraints(set, Some(&saved)).unwrap().location,
+            Location::Lost("de".into())
+        );
+        // The user selected a different relay after that: it counts.
+        let other = ("se-got-wg-001".to_owned(), LOST.to_owned());
+        assert_eq!(
+            parse_constraints(set, Some(&other)).unwrap().location,
+            Location::Country("de".into())
+        );
+    }
+
+    #[test]
+    fn a_relay_change_keeps_the_country_of_the_earlier_version() {
+        // Mullvad has the relay of the earlier version, in Sweden.
+        let se = "    Location:               city got, se, hostname se-got-wg-001\n    Provider(s):            any\n    Ownership:              any\n";
+        let saved = ("se-got-wg-001".to_owned(), LOST.to_owned());
+        // `watch --countries de` selects a relay in Germany: Sweden is saved.
+        let location = before(se, Some(&saved), &[]).unwrap();
+        assert_eq!(location, "lost se");
+        // Then a plain `watch`: the pool is Sweden, not the country of the relay now.
+        let de = "    Location:               city fra, de, hostname de-fra-wg-001\n    Provider(s):            any\n    Ownership:              any\n";
+        let saved = ("de-fra-wg-001".to_owned(), location);
+        assert_eq!(
+            parse_constraints(de, Some(&saved)).unwrap().location,
+            Location::Lost("se".into())
+        );
+        // A later change saves Sweden again.
+        assert_eq!(before(de, Some(&saved), &[]).unwrap(), "lost se");
+        // The user then sets a location in Mullvad: it counts.
+        let country = "    Location:               country fr\n    Provider(s):            any\n    Ownership:              any\n";
+        assert_eq!(
+            parse_constraints(country, Some(&saved)).unwrap().location,
+            Location::Country("fr".into())
+        );
     }
 }

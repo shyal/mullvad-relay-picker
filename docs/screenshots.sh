@@ -34,9 +34,11 @@ until curl -s -o /dev/null "http://127.0.0.1:$port/data.json"; do
 done
 
 # The menu bar item: its own snapshot mode draws it with its menu open, in the
-# top right corner of an invented desktop.
+# top right corner of an invented desktop. The countries are the ones that the
+# user of the demo data checked in the menu.
 sh widget/build.sh >/dev/null
-widget/build/MullvadRelayPicker.app/Contents/MacOS/MullvadRelayPicker --data "http://127.0.0.1:$port/data.json" --snapshot "$site"
+widget/build/MullvadRelayPicker.app/Contents/MacOS/MullvadRelayPicker --data "http://127.0.0.1:$port/data.json" \
+    --snapshot "$site" --countries sg,my,id
 mv "$site/widget.png" docs/screenshot-widget.png
 
 # The history page: a browser with no window and a new, empty profile.

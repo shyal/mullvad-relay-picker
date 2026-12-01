@@ -2,9 +2,11 @@
 """Synthetic history for the pictures in the README. Prints the JSON of /data.json.
 
 The data is invented: no test ran. It shows a user in Singapore for 24 hours.
-A scan selects sg-sin-wg-002. In the evening that relay becomes slow, and the
-watch job changes to sg-sin-wg-001. The times are relative to now, and the
-random numbers have a fixed seed, so two runs give the same shapes.
+Mullvad is set to Singapore, and the user checked Malaysia and Indonesia in the
+menu, so the pool is the relays of those three countries. A scan selects
+sg-sin-wg-002. In the evening that relay becomes slow, and the watch job changes
+to sg-sin-wg-001. The times are relative to now, and the random numbers have a
+fixed seed, so two runs give the same shapes.
 """
 import json
 import random
@@ -23,13 +25,11 @@ RELAYS = {
     "my-kul-wg-002": ("Kuala Lumpur", 10.4, 350),
     "id-jpu-wg-001": ("Jakarta", 14.8, 300),
     "id-jpu-wg-002": ("Jakarta", 15.6, 70),
-    "th-bkk-wg-001": ("Bangkok", 28.0, 280),
-    "hk-hkg-wg-201": ("Hong Kong", 36.5, 330),
-    "hk-hkg-wg-301": ("Hong Kong", 38.2, 310),
-    "au-per-wg-301": ("Perth", 48.0, 260),
-    "jp-tyo-wg-001": ("Tokyo", 69.0, 300),
-    "jp-tyo-wg-201": ("Tokyo", 72.5, 285),
 }
+# The countries with a relay, for the Countries menu. Mullvad has more.
+COUNTRIES = {"au": "Australia", "de": "Germany", "hk": "Hong Kong", "id": "Indonesia", "jp": "Japan",
+             "my": "Malaysia", "nl": "Netherlands", "se": "Sweden", "sg": "Singapore", "th": "Thailand",
+             "gb": "UK", "us": "USA"}
 # The extra round trip under load, in ms. sg-sin-wg-003 is a busy relay.
 LOAD = {"sg-sin-wg-003": 24.0, "id-jpu-wg-002": 40.0}
 
@@ -81,8 +81,8 @@ def small(relay, at, calm=False):
     events.append({"at": at, "relay": relay, "kind": "light", "ms": round(ms, 3)})
 
 
-# The scan: a full test of the 10 relays with the fastest ping.
-for i, relay in enumerate(list(RELAYS)[:10]):
+# The scan: the pool has no more relays than --relays (10), so each one gets a full test.
+for i, relay in enumerate(RELAYS):
     full(relay, SCAN - 60 + i * 5)
 events.append({"at": SCAN, "relay": OLD, "kind": "change", "from": FIRST, "by": "scan"})
 
@@ -116,13 +116,15 @@ events.append({"at": CHANGE, "relay": NEW, "kind": "change", "from": OLD, "by": 
 # A full test of the current relay, about one each 50 minutes.
 for at in range(SCAN + 25 * 60, now - 20 * 60, 50 * 60):
     full(current(at), at + rng.randint(-240, 240))
-# One failed full test, and a second test of the far relays.
+# One failed full test, and two more tests of the slow relay.
 full(NEW, now - int(2.3 * HOUR), failed=True)
-for hours, relay in [(19.0, "th-bkk-wg-001"), (15.5, "hk-hkg-wg-201"), (11.0, "au-per-wg-301"), (8.5, "jp-tyo-wg-001"),
-                     (6.5, "jp-tyo-wg-201"), (2.0, "hk-hkg-wg-301"), (9.9, OLD), (9.7, OLD)]:
-    full(relay, now - int(hours * HOUR))
+for hours in (9.9, 9.7):
+    full(OLD, now - int(hours * HOUR))
 
 samples.sort(key=lambda row: row["at"])
 events.sort(key=lambda row: row["at"])
 print(json.dumps({"connected": NEW, "selected": NEW, "cities": {r: RELAYS[r][0] for r in RELAYS},
+                  "countries": [{"code": c, "name": n} for c, n in sorted(COUNTRIES.items(), key=lambda kv: kv[1])],
+                  "pool": {"name": "sg, my, id", "relays": list(RELAYS)},
+                  "mullvad_location": "sg", "mullvad_location_lost": False,
                   "samples": samples, "events": events}))

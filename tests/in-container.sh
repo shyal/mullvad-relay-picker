@@ -58,7 +58,8 @@ echo "$out" | grep -q "^$SLOW " || fail "the current relay was not tested"
 [ "$(selected)" = "$SLOW" ] || fail "--dry-run changed the relay"
 
 echo "== 4. VPN on: scan changes Mullvad to a faster relay"
-$VPN scan --relays 4
+# Mullvad has Singapore only now: all countries, so there are faster relays.
+$VPN scan --relays 4 all
 new=$(selected)
 [ "$new" != "$SLOW" ] || fail "scan did not leave the slow relay"
 exits_through "$new" || fail "the traffic does not leave through $new"
@@ -67,7 +68,7 @@ echo "the traffic leaves through $new"
 echo "== 5. VPN on: watch changes Mullvad from a slow relay to a faster one"
 mullvad relay set location $SLOW > /dev/null
 exits_through $SLOW || fail "cannot go back to the slow relay"
-$VPN watch --interval 10 > /tmp/watch.log 2>&1 &
+$VPN watch --interval 10 --countries all > /tmp/watch.log 2>&1 &
 watch_pid=$!
 i=0; until grep -q "uses it now" /tmp/watch.log; do i=$((i + 1)); [ $i -lt 100 ] || break; sleep 3; done
 kill $watch_pid 2> /dev/null || true

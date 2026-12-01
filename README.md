@@ -11,7 +11,7 @@ browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it cou
 be disruptive. So I decided to write a little app that regularly pings and
 benchmarks nearby relays for transfer speeds, and picks the fastest one.
 
-<img src="docs/screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 9 ms. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays as bars, and the last relay change.">
+<img src="docs/screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 10 ms. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays of the pool as bars, the last relay change, and the countries of the pool: Singapore, Malaysia, Indonesia.">
 
 *The menu bar item, with synthetic data for a user in Singapore. See [History page and menu bar item](#history-page-and-menu-bar-item).*
 
@@ -41,6 +41,8 @@ MullvadRelayPicker asks before it adds one device to your Mullvad account (see
 [What setup does](#what-setup-does)). Then it tests relays in the background,
 as `watch` below, and shows them in the menu bar. Quit stops the tests.
 The menu has "Start at login" and "Show the log" (`~/Library/Logs/MullvadRelayPicker.log`).
+"Countries" in the menu sets where a relay change can go: by default only the
+country set in Mullvad. Check other countries to add them, or select "All countries".
 
 ### macOS app (from source)
 
@@ -74,6 +76,20 @@ target/release/mullvad-relay-picker test      # test the current relay, or the d
 
 `scan` and `watch` have `--dry-run`: they test and report, and Mullvad is not changed.
 
+`scan` and `watch` select only relays in the country set in Mullvad, with the
+provider and ownership set in Mullvad. If Mullvad is set to a city or a relay,
+that is its country; if Mullvad is set to any location, all countries. If Mullvad
+has a relay that an earlier version of this program set, the setting from before
+is not known: the pool is the country of that relay, also after a change of
+relay. To select from other
+countries, give them: `scan se ch`, `watch --countries se,ch`,
+`run --countries se,ch`, or `all` for all countries. Next to a separate `watch`,
+give `ui` the same `--countries`: they set the pool in `/data.json`, and the
+menu bar app shows the best relays of that pool. The page does not use them.
+The locations that you give `scan` stay the pool after it: a later `scan` or
+`watch` with no locations selects from them too, until you change the location
+in Mullvad.
+
 ## What setup does
 
 - It adds one device (a WireGuard key) to your Mullvad account. The Mullvad
@@ -99,7 +115,9 @@ The small test of `watch` is `dns` + `idle`. It uses almost no data.
 
 ## How watch selects relays
 
-Each interval (120 s) has one small test, thus one handshake. The tests
+Each interval (120 s) has one small test, thus one handshake. The relays are
+those of the pool: the country set in Mullvad, or the countries of
+`--countries` (see [Use](#use)). Only the relays of the pool get a ping. The tests
 alternate between the current relay and one other relay. The other relay is
 selected at random: a relay with no test yet (fast ping preferred), or a relay
 with a test (low result preferred). The set of tested relays grows slowly.
@@ -107,6 +125,13 @@ with a test (low result preferred). The set of tested relays grows slowly.
 A relay that is better than the current relay in the small test gets the full
 test, together with the current relay. Mullvad changes to it only if its score
 is below 0.8 of the current score, because each change breaks open connections.
+
+If the current relay is not in the pool, for example after you remove its
+country from the menu, `watch` changes to the first relay of the pool that
+passes the full test. This includes a relay that Mullvad picked for a country, a
+city or any location. A relay that you select yourself in Mullvad (the location
+setting is that one relay) stays: while it is outside the pool, `watch` tests nothing. If the network looks unstable
+(less than half of the pool answers the ping), `watch` skips that interval.
 
 ## History page and menu bar item
 
@@ -156,8 +181,8 @@ tests/container.sh          # the program against a real Mullvad, in a Linux con
 | PART | What it does | Time |
 |---|---|---|
 | `test` | `mullvad-relay-picker test` measures the current relay around the tunnel | 17 s |
-| `scan` | from a slow relay, `mullvad-relay-picker scan` changes Mullvad to a faster relay | 35 s |
-| `watch` | from a slow relay, `mullvad-relay-picker watch` changes Mullvad to a faster relay | 38 s |
+| `scan` | from a slow relay, `mullvad-relay-picker scan all` changes Mullvad to a faster relay | 35 s |
+| `watch` | from a slow relay, `mullvad-relay-picker watch --countries all` changes Mullvad to a faster relay | 38 s |
 | `outage` | a real outage: Wi-Fi off. The restore step sets it to on | 30 s |
 | `hang` | a real hang: the daemon is stopped. The restore step restarts it | 38 s |
 | `hung` | the restore step with a daemon that ignores commands (simulated) | 28 s |

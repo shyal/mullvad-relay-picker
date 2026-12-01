@@ -3,8 +3,8 @@
 #
 #   tests/macos.sh PART [LIMIT]
 #     PART  = test:  the program tests the current relay around the tunnel
-#             scan:  from a slow relay, `mullvad-relay-picker scan` changes Mullvad to a faster relay
-#             watch: from a slow relay, `mullvad-relay-picker watch` changes Mullvad to a faster relay
+#             scan:  from a slow relay, `mullvad-relay-picker scan all` changes Mullvad to a faster relay
+#             watch: from a slow relay, `mullvad-relay-picker watch --countries all` changes Mullvad to a faster relay
 #             outage: a real outage: Wi-Fi off. The restore step must get the
 #                    internet back
 #             hang:  a real hang: the Mullvad daemon is stopped (SIGSTOP). There
@@ -21,8 +21,9 @@
 # - A watchdog process, separate from the test, stops the test after LIMIT
 #   seconds, or earlier if the test process dies.
 # - At the end, in each case, Mullvad goes back to its first state (connected
-#   or not, and its relay). Then the internet is checked, and the check
-#   repeats until it passes.
+#   or not, and its relay), and the program's file of the location setting
+#   from before goes back to its first state. Then the internet is checked,
+#   and the check repeats until it passes.
 # The test never sets lockdown mode to on. The log is tests/macos.log.
 set -u
 cd "$(dirname "$0")/.."
@@ -30,6 +31,11 @@ VPN=$PWD/target/release/mullvad-relay-picker
 LOG=$PWD/tests/macos.log
 DONE=$PWD/tests/.macos.done
 SLOW=sg-sin-wg-101
+# The file in which the program saves the location setting of Mullvad from
+# before its change. The scan and watch parts write to it, so a copy from the
+# start goes back at the end. No copy: there was no file.
+ORIGIN=$HOME/.local/share/mullvad-relay-picker/mullvad-location
+SAVED=$PWD/tests/.macos.origin
 
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$LOG"; }
 # Run a command for $1 seconds at most.
@@ -110,6 +116,7 @@ restart_daemon() {
 restore() {
   say "restore: first state was connected=$1 relay=${2:-none}"
   pkill -f "$VPN" 2> /dev/null
+  if [ -e "$SAVED" ]; then cp -p "$SAVED" "$ORIGIN"; else rm -f "$ORIGIN"; fi
   [ "$1" = no ] && obey disconnect
   [ -n "$2" ] && obey relay set location "$2"
   [ "$1" = yes ] && obey connect
@@ -194,6 +201,8 @@ LIMIT=${2:-60}
 case "$PART" in test | scan | watch | outage | hang | drill | hung) ;; *) echo "usage: $0 test|scan|watch|outage|hang|drill|hung [LIMIT]"; exit 2 ;; esac
 : > "$LOG"; rm -f "$DONE"
 [ -x "$VPN" ] || { say "no program: run cargo build --release"; exit 1; }
+rm -f "$SAVED"
+[ ! -e "$ORIGIN" ] || cp -p "$ORIGIN" "$SAVED" || { say "cannot copy $ORIGIN"; exit 1; }
 if [ "$(state)" = Connected ]; then WAS_CONNECTED=yes; else WAS_CONNECTED=no; fi
 FIRST_RELAY=$(selected_relay)
 say "start: part $PART, limit $LIMIT s. Mullvad: connected=$WAS_CONNECTED, relay setting=${FIRST_RELAY:-none}, lockdown mode: $(lockdown)"
@@ -275,16 +284,17 @@ if [ "$PART" = test ]; then
   exit $FAILED
 fi
 
-# The scan and watch parts start from a slow relay.
+# The scan and watch parts start from a slow relay. Mullvad then has Singapore
+# only, so the two get all countries: there are faster relays than this one.
 limit 15 mullvad relay set location $SLOW > /dev/null 2>&1
 i=0; until [ "$(connected_relay)" = $SLOW ] && [ "$(state)" = Connected ] || [ $i -ge 12 ]; do sleep 1; i=$((i + 1)); done
 
 if [ "$PART" = scan ]; then
   say "== mullvad-relay-picker scan: from $SLOW, Mullvad changes to a faster relay"
-  out=$(limit 40 "$VPN" scan --relays 1 2>&1); echo "$out" | tee -a "$LOG"
+  out=$(limit 40 "$VPN" scan --relays 1 all 2>&1); echo "$out" | tee -a "$LOG"
 else
   say "== mullvad-relay-picker watch: from $SLOW, Mullvad changes to a faster relay"
-  "$VPN" watch --interval 4 > tests/.macos.watch 2>&1 &
+  "$VPN" watch --interval 4 --countries all > tests/.macos.watch 2>&1 &
   watch_pid=$!
   end=$(($(date +%s) + 40))
   until grep -q "uses it now" tests/.macos.watch || [ "$(date +%s)" -ge "$end" ]; do sleep 1; done
