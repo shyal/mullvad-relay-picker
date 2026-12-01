@@ -27,11 +27,12 @@ pub const DNS_NAMES: [&str; 5] = ["google.com", "github.com", "wikipedia.org", "
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Large HTTPS files (host, path) that make the line busy.
-/// Through a relay, the second is used if the first gives no result: the
-/// lookup of its name fails, or no download gets the whole head of a reply of
-/// 200 (each is refused, or gets no reply; see `Tunnel::loaded`). It is used
-/// too if the server of the first refuses some downloads, and the run with
-/// fewer refused downloads, then the faster, is kept (see `Load::refused`).
+/// Through a relay, the second is used if the first gives no result (each
+/// reason is in `Sample::skipped`): the lookup of its name fails; its server
+/// refuses one download (a status that is not 200, or a TLS error before the
+/// whole head of a reply of 200), even if other downloads got a 200; or no
+/// download gets the whole head of a reply of 200 by the end of the test (no
+/// connect, no TLS handshake, or no whole head). See `Tunnel::loaded`.
 /// On the direct line, each download asks for the other file after a request
 /// that fails (see `direct_download`).
 /// Cloudflare answers 200 to `bytes=99999999` and 403 from 100000000 (seen
@@ -54,8 +55,7 @@ pub const LOAD_WARMUP: Duration = Duration::from_secs(1);
 pub const LOAD_TIME: Duration = Duration::from_secs(5);
 /// A download speed below this part of the usual speed of the relay (see
 /// `store::usual_mbps`) is slow: the full test downloads again, and keeps the
-/// faster of the two runs (but first the one with fewer refused downloads, see
-/// `Load::refused`). A run can be too slow (the line busy with something
+/// faster of the two runs. A run can be too slow (the line busy with something
 /// else, a server that sends little), not too fast. Only a relay with at
 /// least 3 full tests with a result in the last 7 days has a usual speed, so
 /// a relay with fewer keeps its single run.
@@ -78,31 +78,36 @@ pub struct Sample {
     pub down_mbps: f64,
     /// What the downloads got, to explain `down_mbps`. Not in samples of
     /// earlier versions. Through a relay, not there when no file of
-    /// `LOAD_FILES` gave a result: for each file, the lookup of its name
-    /// failed, or no download got the whole head of a reply of 200 (each was
-    /// refused, or got no reply; see `Tunnel::loaded`). On the direct
-    /// line, not there when no request of a download got a reply (ureq takes
-    /// a status of 400 or more as no reply; see `direct_download`).
+    /// `LOAD_FILES` gave a result: `skipped` then has the reason of each
+    /// file. On the direct line, not there when no request of a download got
+    /// a reply (ureq takes a status of 400 or more as no reply; see
+    /// `direct_download`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
-    /// Each file of `LOAD_FILES` that ran through the relay and is not the
-    /// one in `load` (all of them when there is no `load`), as "host:
-    /// reason". The reason is one of:
-    /// - "lookup failed";
-    /// - "status 429", or another status that is not 200, or "TLS error": the
-    ///   reason of the first download, in order, that was refused (see
-    ///   `Load::refused`). "TLS error" is also the reason when a TLS error
-    ///   ended every download within the warm-up, after its reply of 200;
-    /// - "no reply": no connect, or no TLS handshake, in the time of the test;
-    /// - "no probe result": the downloads stopped before a probe of the busy
-    ///   line ended;
-    /// - "3 of 4 downloads refused (status 429)", for example: the run got a
-    ///   result, but a run of another file with fewer refused downloads was
-    ///   kept.
+    /// Each file of `LOAD_FILES` that gave no result through the relay, as
+    /// "host: reason", in order: the file in `load` is the next one (when
+    /// there is no `load`, every file is here). The reason is one of:
+    /// - "lookup failed": the resolver of the relay gave no address for the
+    ///   host;
+    /// - "status 429", or another status that is not 200: the server refused
+    ///   a download, even if other downloads got a 200. The run stops at once;
+    /// - "TLS error": a TLS error in a download before the whole head of a
+    ///   reply of 200. The run stops at once too. A TLS error after that head
+    ///   is not a refusal: it stops only its own download, and its bytes
+    ///   count;
+    /// - "no reply": no download got the whole head of a reply of 200 by the
+    ///   end of the test: no connect, no TLS handshake, or no whole head;
+    /// - "no warm-up" or "no probe result": the test ended before the end of
+    ///   `LOAD_WARMUP`, or before a probe of the busy line ended. The test
+    ///   runs its whole time unless a download is refused, so these happen
+    ///   only when the program did not run for seconds in the test (it was
+    ///   paused);
+    /// - "not a valid host name" or "TLS setup failed": these cannot happen
+    ///   with the hosts of `LOAD_FILES` and the TLS setup of the program.
     ///
     /// Only the first run of each file is there, not a second run of a slow
-    /// run (see `SLOW_RATIO`). Not there when the first file gave a run with
-    /// no refused download, nor on the direct line.
+    /// run (see `SLOW_RATIO`). Not there when the first file gave a result,
+    /// nor on the direct line. See `Tunnel::loaded`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
 }
@@ -119,34 +124,21 @@ pub struct Load {
     /// about 2 s longer, as `direct_loaded` checks the time only between
     /// probes, and a probe can take `PROBE_TIMEOUT` plus `PROBE_GAP`. The
     /// speed divides the bytes by the real time. The head of the HTTP reply is not counted.
+    /// Through a relay, a download that a TLS error stopped after the head
+    /// of a reply of 200 keeps the bytes it got before it stopped.
     pub stream_bytes: Vec<u64>,
     /// The downloads whose file ended before the end of the test, warm-up
     /// included: after a reply of 200, the whole file arrived or the server
-    /// closed the connection. A download that the client gave up (a timeout),
-    /// or that got no reply of 200, is not counted. Each download counts once:
-    /// a direct one then gets the file again, one in the tunnel stops.
+    /// closed the connection. A download that the client gave up (a timeout,
+    /// or a TLS error in the tunnel), or that got no reply of 200, is not
+    /// counted. Each download counts once: a direct one then gets the file
+    /// again, one in the tunnel stops.
     pub ended: usize,
     /// The download ran two times (see `SLOW_RATIO`): the speed of the run
-    /// that was not kept. Not there if the second run had no result (the
-    /// server refused every download, or none got a reply, or the lookup
-    /// failed): then the first run is kept.
+    /// that was not kept. Not there if the second run had no result (for one
+    /// of the reasons in `Sample::skipped`): then the first run is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_mbps: Option<f64>,
-    /// Through a relay: the downloads that the server refused, that is, that
-    /// failed before the whole head of a reply of 200 arrived: a status that
-    /// is not 200, or a TLS error. Each stops with no bytes, and the others go
-    /// on. A TLS error after that head is not a refusal: it only ends its
-    /// download, and the bytes it got count. A kept run with refused
-    /// downloads measured with fewer downloads, so the line was less busy than
-    /// in a full run: it is kept only when no file of `LOAD_FILES` gave a run
-    /// with fewer refused (see `Tunnel::sample`). Not there when it is 0, and
-    /// always 0 on the direct line.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub refused: usize,
-}
-
-fn is_zero(n: &usize) -> bool {
-    *n == 0
 }
 
 /// True if `mbps` is slow for a relay with the usual speed `usual`: see `SLOW_RATIO`.
@@ -332,7 +324,6 @@ fn direct_loaded() -> (Vec<(usize, f64)>, f64, Load) {
             stream_bytes,
             ended,
             other_mbps: None,
-            refused: 0,
         };
         (times, mbps, load)
     })
@@ -517,7 +508,6 @@ mod tests {
             stream_bytes: vec![1, 2],
             ended: 1,
             other_mbps: Some(0.5),
-            refused: 0,
         });
         let line = serde_json::to_string(&sample).unwrap();
         assert!(line.ends_with(
@@ -527,19 +517,17 @@ mod tests {
     }
 
     #[test]
-    fn refused_downloads_and_skipped_files_are_written_only_when_there_are_some() {
+    fn skipped_files_are_written_only_when_there_are_some() {
         let mut sample = Sample::new("r", 5.0, 6.0, 7.0, (30.0, 90.0));
         sample.load = Some(Load {
             hosts: vec!["mensura.cdn-apple.com".into()],
-            stream_bytes: vec![1, 0],
+            stream_bytes: vec![1, 2],
             ended: 0,
             other_mbps: None,
-            refused: 1,
         });
         sample.skipped = vec!["speed.cloudflare.com: status 429".into()];
         let line = serde_json::to_string(&sample).unwrap();
-        assert!(line.contains(r#""ended":0,"refused":1}"#));
-        assert!(line.ends_with(r#""skipped":["speed.cloudflare.com: status 429"]}"#));
+        assert!(line.ends_with(r#""ended":0},"skipped":["speed.cloudflare.com: status 429"]}"#));
         let back: Sample = serde_json::from_str(&line).unwrap();
         assert_eq!(back.load, sample.load);
         assert_eq!(back.skipped, sample.skipped);

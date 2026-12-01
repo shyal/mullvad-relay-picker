@@ -284,9 +284,8 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
      from the bytes of the timed 5 s after it. A run below a quarter of the
      usual speed of the relay (the median of its newest 5 full tests with a
      result of the last 7 days, with 3 at least; of the two in the middle, the
-     faster) is slow: the downloads run again, and the faster run is kept
-     (but first the one with fewer refused downloads: see `refused` in
-     [Files](#files)), with its `loaded` (so the Score is from that run too). A
+     faster) is slow: the downloads run again, and the faster run is kept,
+     with its `loaded` (so the Score is from that run too). A
      run can come out too slow (the line busy with something else, a server
      that sends little), not too fast. A relay with fewer than 3 such tests
      has no usual speed, so it keeps its single run.
@@ -482,8 +481,12 @@ container tests the Linux form.
   test of this version or later has `load` with what its downloads got, to
   explain a low speed (see `down` in [How a relay is tested](#how-a-relay-is-tested)). A test
   through a relay has no `load` when neither file gave a result: for each
-  file, the lookup of its name failed, or no download got the whole head of
-  a reply of 200 (each was refused, or got no reply). A test of the direct
+  file, the lookup of its name failed; the server refused one download (a
+  status other than 200, or an HTTPS error before the whole head of a reply
+  of 200), even if other downloads got a 200; no download got the whole head
+  of a reply of 200 by the end of the test (no connect, no TLS handshake, or
+  no whole head); or the program was paused during the test. `skipped`, below,
+  has the reason of each file. A test of the direct
   line has no `load` when no download got a reply (a status of 400 or more
   counts as no reply). `load` has these fields:
   - `hosts`: the servers that sent the file. One through a relay, one or both
@@ -491,32 +494,40 @@ container tests the Linux form.
   - `stream_bytes`: the bytes of the file that each download got in the timed
     part: about 5 s, but on the direct line it can be up to about 2 s longer,
     as the time is checked only between probes. The speed divides the bytes
-    by the real time. The head of the reply is not counted.
+    by the real time. The head of the reply is not counted. Through a relay,
+    an HTTPS error in a download after the server started to send the file
+    stops that download: the bytes it got count, and the others go on to the
+    end.
   - `ended`: the downloads whose file ended before the end of the test, the
     first 1 s included. The whole file arrived, or the server closed the
-    connection. A download that timed out is not counted. Through a relay a
-    download gets the file only once, so a download that ended means the
-    speed may be too low.
+    connection. A download that timed out, or that an HTTPS error stopped, is
+    not counted. Through a relay a download gets the file only once, so a
+    download that ended means the speed may be too low.
   - `other_mbps`: only after a slow run that ran again and got a result. The
     speed of the run that was not kept.
-  - `refused`: through a relay, the downloads that the server refused: they
-    failed before the whole head of a reply of 200 arrived (a status other
-    than 200, or an HTTPS error). Each stops with no bytes, and the others go
-    on. An HTTPS error after that head is not a refusal: it only ends its
-    download, and the bytes it got count. When the server of the first file
-    refuses some downloads, the second file runs too, and the run with fewer
-    refused downloads is kept (of two with as many, the faster). A kept run
-    with refused downloads measured with fewer downloads, so its `down` and
-    `loaded` are from a line less busy. Not there when it is 0.
 
-  A test through a relay also has `skipped` when the first file did not give
-  a run with no refused download: each file that ran and is not the one in
-  `load` (all of them when there is no `load`), with the reason, for example
-  `"speed.cloudflare.com: status 429"` (the server limits how much one
-  address downloads), `"lookup failed"`, `"TLS error"`, `"no reply"`,
-  `"no probe result"`, or `"speed.cloudflare.com: 3 of 4 downloads refused
-  (status 429)"` (a run with a result, but the other file gave a run with
-  fewer refused downloads).
+  Through a relay, the second file is used when the first gives no result.
+  A test through a relay then has `skipped`: each file that gave no result,
+  as `"host: reason"`. The reasons are:
+  - `"lookup failed"`: the resolver of the relay gave no address for the
+    server.
+  - a status other than 200, for example `"speed.cloudflare.com: status
+    429"` (the server limits how much one address downloads): the server
+    refused one download, even if the others got a 200. The test of that
+    file stops at once.
+  - `"TLS error"`: an HTTPS error in one download before the whole head of a
+    reply of 200. The test of that file stops at once too.
+  - `"no reply"`: no download got the whole head of a reply of 200 by the end
+    of the test: no connect, no TLS handshake, or no whole head.
+  - `"no warm-up"` or `"no probe result"`: the test ended before the end of
+    the first 1 s, or before a round trip of the busy line ended. The test
+    runs its whole 6 s unless a download is refused, so these happen only
+    when the program was paused during the test.
+  - `"not a valid host name"` or `"TLS setup failed"`: these cannot happen
+    with the two files of this version.
+
+  Only the first run of each file is in `skipped`, not the second run of a
+  slow run.
 - The relay list is the one that the Mullvad app stores on disk.
 
 ## Release
