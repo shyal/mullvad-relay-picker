@@ -143,8 +143,9 @@ sh widget/build.sh                            # macOS: the app, widget/build/Mul
 
 The page shows the tests of each relay, the relay changes, and the relays that
 `watch` refused. Only this computer can open it.
-It answers only at http://127.0.0.1:<port> or http://localhost:<port>, so an
-SSH tunnel must forward to the same local port.
+It answers only at `http://127.0.0.1:<port>` or `http://localhost:<port>`, and
+not to requests from other websites. So the local end of an SSH tunnel must use
+the same port: `ssh -L 8765:127.0.0.1:8765 <host>`.
 
 ![The history page: four summary tiles, three charts of the tests of the current relay, a table of all relays, and a list of relay changes.](docs/screenshot-dashboard.png)
 

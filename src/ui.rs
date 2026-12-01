@@ -49,6 +49,16 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 /// A website can point its own name at 127.0.0.1 (DNS rebinding): the browser
 /// then sends that name as the `Host`. The connection is closed with no reply,
 /// so the page of that website cannot read the history, nor see what answered.
+///
+/// Any website can also make the browser ask 127.0.0.1 itself, with the right
+/// `Host`, as an image or a `no-cors` fetch. The browser hides the reply, but
+/// the time of the reply shows that the program runs, and each data.json runs
+/// `mullvad` 3 times. So a request from another site gets no reply either: one
+/// with a `Sec-Fetch-Site` other than `same-origin` or `none`, or with an
+/// `Origin` other than this page. The page itself sends `same-origin`, a URL
+/// typed or opened by the menu bar app sends `none`, and curl and the menu bar
+/// app send neither header.
+///
 /// A head that is too long, too slow or cut short also gets no reply.
 fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::io::Result<()> {
     let port = stream.local_addr()?.port();
@@ -56,7 +66,7 @@ fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::
         stream: &stream,
         deadline: Instant::now() + HEAD_TIME,
     };
-    let Some(head) = read_head(&mut timed)?.filter(|head| host_ok(head, port)) else {
+    let Some(head) = read_head(&mut timed)?.filter(|head| host_ok(head, port) && site_ok(head, port)) else {
         return Ok(());
     };
     let path = head.split_whitespace().nth(1).unwrap_or("/");
@@ -118,15 +128,40 @@ fn read_head(stream: &mut impl Read) -> std::io::Result<Option<String>> {
 /// True if the head has exactly one `Host` header, and it names this computer
 /// at `port`: `127.0.0.1:<port>` or `localhost:<port>` (without the port when it is 80).
 fn host_ok(head: &str, port: u16) -> bool {
-    let mut hosts = head
+    matches!(header(head, "host"), Ok(Some(host)) if this_computer(host, port))
+}
+
+/// True if the request does not come from another site: a `Sec-Fetch-Site`
+/// header, if there is one, is `same-origin` or `none`, and an `Origin` header,
+/// if there is one, is `http://` and a `Host` that `host_ok` takes. A header
+/// that is there more than once is refused.
+fn site_ok(head: &str, port: u16) -> bool {
+    let (Ok(site), Ok(origin)) = (header(head, "sec-fetch-site"), header(head, "origin")) else {
+        return false;
+    };
+    let site_ok = matches!(site, None | Some("same-origin" | "none"));
+    let origin_ok = origin.is_none_or(|o| o.strip_prefix("http://").is_some_and(|h| this_computer(h, port)));
+    site_ok && origin_ok
+}
+
+/// The value of the header `name`, in any case, trimmed. `Ok(None)` if the head
+/// has no such header, `Err(())` if it has more than one: which one a proxy or
+/// browser used is not known.
+fn header<'a>(head: &'a str, name: &str) -> Result<Option<&'a str>, ()> {
+    let mut values = head
         .split("\r\n")
         .skip(1)
         .filter_map(|line| line.split_once(':'))
-        .filter(|(name, _)| name.eq_ignore_ascii_case("host"))
+        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, value)| value.trim());
-    let (Some(host), None) = (hosts.next(), hosts.next()) else {
-        return false;
-    };
+    match (values.next(), values.next()) {
+        (value, None) => Ok(value),
+        _ => Err(()),
+    }
+}
+
+/// True if `host` is `127.0.0.1:<port>` or `localhost:<port>` (without the port when it is 80).
+fn this_computer(host: &str, port: u16) -> bool {
     let (name, host_port) = match host.rsplit_once(':') {
         Some((name, p)) => (name, port_number(p)),
         None => (host, Some(80)),
@@ -260,6 +295,70 @@ mod tests {
         assert_eq!(port_number("65536"), None);
     }
 
+    fn site(lines: &str) -> bool {
+        site_ok(&head(&format!("Host: 127.0.0.1:8765\r\n{lines}")), 8765)
+    }
+
+    #[test]
+    fn requests_of_this_page_are_answered() {
+        // curl and the menu bar app send neither header.
+        assert!(site(""));
+        assert!(site("Sec-Fetch-Site: same-origin\r\n"));
+        assert!(site("sec-fetch-site:none\r\n"));
+        assert!(site("Origin: http://127.0.0.1:8765\r\n"));
+        assert!(site("ORIGIN: http://localhost:8765\r\nSec-Fetch-Site: same-origin\r\n"));
+        assert!(site_ok(&head("Origin: http://127.0.0.1\r\n"), 80));
+    }
+
+    #[test]
+    fn requests_of_other_sites_are_refused() {
+        assert!(!site("Sec-Fetch-Site: cross-site\r\n"));
+        assert!(!site("Sec-Fetch-Site: same-site\r\n"));
+        assert!(!site("Sec-Fetch-Site: \r\n"));
+        assert!(!site("Origin: https://evil.example\r\n"));
+        assert!(!site("Origin: null\r\n"));
+        assert!(!site("Origin: https://127.0.0.1:8765\r\n"));
+        assert!(!site("Origin: http://127.0.0.1:8766\r\n"));
+        assert!(!site("Origin: http://127.0.0.1:8765/\r\n"));
+        assert!(!site("Origin: http://127.0.0.1\r\n"));
+        assert!(!site("Origin: http://127.0.0.1:8765\r\nSec-Fetch-Site: cross-site\r\n"));
+        // Twice: which one counts is not known.
+        assert!(!site("Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\n"));
+        assert!(!site("Sec-Fetch-Site: none\r\nsec-fetch-site: none\r\n"));
+        assert!(!site(
+            "Origin: http://127.0.0.1:8765\r\nOrigin: https://evil.example\r\n"
+        ));
+    }
+
+    #[test]
+    fn timed_gives_up_at_the_deadline() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // The client sends nothing. If Timed did not stop the read, this would.
+        server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+        let start = Instant::now();
+        let err = Timed {
+            stream: &server,
+            deadline: start,
+        }
+        .read(&mut [0; 1])
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(500));
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(50);
+        assert!(Timed {
+            stream: &server,
+            deadline
+        }
+        .read(&mut [0; 1])
+        .is_err());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
     /// Gives the bytes `step` at a time, as a socket can.
     struct Slow<'a>(&'a [u8], usize);
     impl Read for Slow<'_> {
@@ -321,5 +420,10 @@ mod tests {
         // DNS rebinding: the connection is closed, with not one byte.
         let reply = ask(port, &format!("GET / HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"));
         assert!(reply.is_empty());
+
+        // Another site, with the right Host: no byte either.
+        let request =
+            format!("GET /data.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+        assert!(ask(port, &request).is_empty());
     }
 }
