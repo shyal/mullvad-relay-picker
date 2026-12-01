@@ -65,7 +65,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Syntax
         run: |
-          for script in tests/*.sh widget/build.sh install.sh docs/screenshots.sh; do
+          for script in tests/*.sh widget/build.sh install.sh docs/screenshots.sh .github/download.sh; do
             sh -n "$script" && echo "$script: valid"
           done
 
@@ -77,15 +77,21 @@ jobs:
         with:
           # All commits, not only the newest one.
           fetch-depth: 0
+      # The cache key is the SHA-256, and download.sh checks it again.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: download-gitleaks-79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e
       - name: Install gitleaks
         env:
+          GH_TOKEN: ${{ github.token }}
           GITLEAKS_VERSION: 8.30.0
           GITLEAKS_SHA256: 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+          file="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          sh .github/download.sh gitleaks/gitleaks "v${GITLEAKS_VERSION}" "$file" \
+            "$GITLEAKS_SHA256" "$RUNNER_TEMP/downloads/$file"
+          tar -xzf "$RUNNER_TEMP/downloads/$file" -C "$RUNNER_TEMP" gitleaks
           "$RUNNER_TEMP/gitleaks" version
       - name: Scan all commits
         # --redact: a value that is found is not printed in this public log.
@@ -97,18 +103,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: download-cargo-audit-ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39
       - name: Install cargo-audit
         env:
+          GH_TOKEN: ${{ github.token }}
           CARGO_AUDIT_VERSION: 0.22.2
           # The release has no checksum file. This is the SHA-256 of the file
           # as it was on 2026-12-01.
           CARGO_AUDIT_SHA256: ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39
         run: |
           name="cargo-audit-x86_64-unknown-linux-gnu-v${CARGO_AUDIT_VERSION}"
-          curl -sSfL -o "$RUNNER_TEMP/cargo-audit.tgz" \
-            "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/${name}.tgz"
-          echo "${CARGO_AUDIT_SHA256}  $RUNNER_TEMP/cargo-audit.tgz" | sha256sum --check
-          tar -xzf "$RUNNER_TEMP/cargo-audit.tgz" -C "$RUNNER_TEMP" "${name}/cargo-audit"
+          sh .github/download.sh rustsec/rustsec "cargo-audit/v${CARGO_AUDIT_VERSION}" "${name}.tgz" \
+            "$CARGO_AUDIT_SHA256" "$RUNNER_TEMP/downloads/${name}.tgz"
+          tar -xzf "$RUNNER_TEMP/downloads/${name}.tgz" -C "$RUNNER_TEMP" "${name}/cargo-audit"
           echo "CARGO_AUDIT=$RUNNER_TEMP/${name}/cargo-audit" >> "$GITHUB_ENV"
       - name: Check the packages in Cargo.lock
         # A new advisory can make this job fail with no change to the code.
@@ -127,18 +137,23 @@ jobs:
           rustup toolchain install stable --profile minimal --component llvm-tools
           rustup default stable
           rustc --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: download-cargo-llvm-cov-1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff
       - name: Install cargo-llvm-cov
         env:
+          GH_TOKEN: ${{ github.token }}
           CARGO_LLVM_COV_VERSION: 0.9.2
           # The release has no checksum file. This is the SHA-256 of the file
           # as it was on 2026-12-01.
           CARGO_LLVM_COV_SHA256: 1e0ed5c64f11e9217f7b9d7c776b3125eab26f27d49313919c909881a2fc7cff
         run: |
-          curl -sSfL -o "$RUNNER_TEMP/cargo-llvm-cov.tar.gz" \
-            "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${CARGO_LLVM_COV_VERSION}/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz"
-          echo "${CARGO_LLVM_COV_SHA256}  $RUNNER_TEMP/cargo-llvm-cov.tar.gz" | sha256sum --check
+          file=cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz
+          sh .github/download.sh taiki-e/cargo-llvm-cov "v${CARGO_LLVM_COV_VERSION}" "$file" \
+            "$CARGO_LLVM_COV_SHA256" "$RUNNER_TEMP/downloads/$file"
           mkdir -p "$RUNNER_TEMP/bin"
-          tar -xzf "$RUNNER_TEMP/cargo-llvm-cov.tar.gz" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
+          tar -xzf "$RUNNER_TEMP/downloads/$file" -C "$RUNNER_TEMP/bin" cargo-llvm-cov
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Coverage of the unit tests
         # The unit tests do not run the tunnel code: it needs a Mullvad account
