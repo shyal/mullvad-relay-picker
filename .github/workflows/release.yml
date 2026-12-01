@@ -20,34 +20,38 @@ name: Release
 # limits the tag, not the commit: anyone who can push a tag v* can push one on
 # a commit with a changed workflow, unless a tag ruleset or required reviewers
 # of the environment stop it (see the README).
+#
+# Two jobs, each on its own new VM. The job `build` compiles the Rust program
+# with cargo, which runs the build scripts and proc-macros of every
+# dependency; it has no environment, so no secrets, and can only read the
+# repository. It passes the two programs to the job `release` as an artifact
+# of this run. The job `release` gets the secrets: it installs no Rust
+# toolchain and runs no cargo, so what a dependency runs while compiling (a
+# process left running, a changed file or PATH) is never on the VM that has
+# the Developer ID and the notary key. It compiles only the Swift app of this
+# repository, with the swiftc and the macOS tools of the runner image, which
+# it trusts as it trusts the runner. A bad dependency can still change the
+# program that the job `release` signs: the split keeps the secrets from it,
+# not it from the app.
 
 on:
   push:
     tags: ["v*"]
 
-# contents: the release. id-token and attestations: the build provenance attestation.
+# Each job sets its own.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
-  macos:
-    name: MullvadRelayPicker.app
+  build:
+    name: The program (Apple silicon and Intel)
     runs-on: macos-latest
-    # Notarization waits up to an hour (build.sh); the build takes some minutes.
-    timeout-minutes: 90
-    # The job gets the secrets of this environment. If it does not exist, GitHub
-    # makes it with no rules on the first run: make it first (see the README).
-    environment: release
-    env:
-      # "true" if the environment (or the repository) has the certificate
-      # secret. A step cannot test a secret in its `if`, but it can test this.
-      DEVELOPER_ID: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # No git command needs the token: `gh release create` gets GH_TOKEN.
           persist-credentials: false
       - name: The tag agrees with Cargo.toml
         run: |
@@ -58,15 +62,7 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      # Before the Developer ID is in a keychain: cargo runs the build scripts
-      # and proc-macros of every dependency, which must not get to sign or
-      # notarize anything. The build step then runs build.sh with --prebuilt,
-      # which runs no cargo. (Only skipping cargo there is safe: a build
-      # script can make itself run again, e.g. with rerun-if-env-changed on a
-      # variable that only the build step has.) The same command and
-      # MACOSX_DEPLOYMENT_TARGET as build.sh. This keeps the keychain and the
-      # key from them, not the runner: a separate job, with no secrets, would
-      # also keep what they leave on it (a process, a changed file) away.
+      # The same command and MACOSX_DEPLOYMENT_TARGET as build.sh.
       - name: Compile the program
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -74,6 +70,53 @@ jobs:
           for arch in aarch64 x86_64; do
             cargo build --release --locked --target "$arch-apple-darwin"
           done
+      # The artifact keeps the paths below target/ (the common folder of the
+      # two): <triple>/release/mullvad-relay-picker.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: |
+            target/aarch64-apple-darwin/release/mullvad-relay-picker
+            target/x86_64-apple-darwin/release/mullvad-relay-picker
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: MullvadRelayPicker.app
+    needs: build
+    runs-on: macos-latest
+    # Notarization waits up to an hour (build.sh); the build takes some minutes.
+    timeout-minutes: 90
+    # The job gets the secrets of this environment. If it does not exist, GitHub
+    # makes it with no rules on the first run: make it first (see the README).
+    environment: release
+    # contents: the release. id-token and attestations: the build provenance attestation.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      # "true" if the environment (or the repository) has the certificate
+      # secret. A step cannot test a secret in its `if`, but it can test this.
+      DEVELOPER_ID: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No git command needs the token: `gh release create` gets GH_TOKEN.
+          persist-credentials: false
+      # Into the paths where build.sh --prebuilt --universal takes them:
+      # target/<triple>/release/mullvad-relay-picker.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+          path: target
+      - name: The programs are there
+        run: |
+          # The artifact zip does not keep the permissions of the files.
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            chmod +x "target/$triple/release/mullvad-relay-picker"
+          done
+          lipo -info target/*/release/mullvad-relay-picker
       - name: Import the Developer ID
         if: env.DEVELOPER_ID == 'true'
         env:

@@ -476,6 +476,16 @@ SHA-256 in the notes. It also makes a build provenance attestation of the zip
 `.sigstore.json` file; the notes have the `gh attestation verify` line for the
 tag (see [macOS app (download)](#macos-app-download)).
 
+It has two jobs, each on a new VM. `build` compiles the Rust program with
+cargo, with no secrets and only read access to the repository, and passes the
+two programs (Apple silicon and Intel) to `release` as an artifact of the run.
+`release` gets the secrets of the environment `release` (below): it runs no
+cargo, only `widget/build.sh --universal --prebuilt`, which compiles the Swift
+app of this repository, signs the app (and notarizes it, with the secrets) and
+zips it; the job then attests and releases the zip. So
+what the build scripts and proc-macros of the dependencies run while
+compiling is never on the VM that has the Developer ID and the notary key.
+
 Without the secrets below, the app is signed ad hoc and not notarized. With
 them, the workflow signs the app and its program with a Developer ID (the
 hardened runtime and a secure timestamp), sends it to Apple for
@@ -510,10 +520,14 @@ Apple Developer Program. Once you have it:
    The rule limits the tag, not the commit: anyone with write access can
    push a tag `v*` on a commit with a changed workflow, and its run gets the
    secrets. If others can write to the repository, also restrict who makes
-   such tags (Settings, Rules, Rulesets, New tag ruleset: target `v*`,
-   "Restrict creations", with only you in the bypass list), or add yourself
-   as a required reviewer of the environment, so each release run waits for
-   your approval.
+   or moves such tags (Settings, Rules, Rulesets, New tag ruleset:
+   Enforcement status "Active", target `v*`, "Restrict creations", "Restrict
+   updates" and "Restrict deletions", with the Repository admin role in the
+   bypass list; a force-push of an existing tag `v*` also starts a release
+   run), or add yourself as a required reviewer of the environment, so each
+   release run waits for your approval. A bypass list holds roles, teams and
+   apps, not single users; on a personal repository, only the owner has the
+   admin role.
 4. Store them as secrets of the environment `release`:
    ```
    base64 -i DeveloperID.p12 | gh secret set MACOS_CERTIFICATE_P12 --env release

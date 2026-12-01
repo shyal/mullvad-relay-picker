@@ -14,7 +14,10 @@
 #                                   `cargo build --release --locked` (with --target
 #                                   aarch64-apple-darwin and x86_64-apple-darwin for
 #                                   --universal) left in target/, with
-#                                   MACOSX_DEPLOYMENT_TARGET=13.0 as below
+#                                   MACOSX_DEPLOYMENT_TARGET=13.0 as below. It does
+#                                   not check that they are of the current source
+#                                   or Cargo.toml version: build them right before
+#                                   (as the Release workflow does)
 #
 # With no SIGN_IDENTITY, the app is signed with no identity ("ad hoc") and is not
 # notarized. SIGN_IDENTITY is a Developer ID Application identity in a keychain,
