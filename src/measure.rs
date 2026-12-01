@@ -129,9 +129,11 @@ pub struct Load {
     /// speed divides the bytes by the real time. The head of the HTTP reply is not counted.
     pub stream_bytes: Vec<u64>,
     /// The downloads whose file ended before the end of the test, warm-up
-    /// included: after a reply of 200, the whole file arrived or the server
-    /// closed the connection. A download that the client gave up (a timeout),
-    /// or that got no reply of 200, is not counted. Each download counts once:
+    /// included: after a reply, the whole file arrived or the server closed
+    /// the connection. The reply is one of 200 through a relay; on the direct
+    /// line it is any status below 400, after redirects (see
+    /// `direct_download`). A download that the client gave up (a timeout), or
+    /// that got no such reply, is not counted. Each download counts once:
     /// a direct one then gets the file again, one in the tunnel stops.
     pub ended: usize,
     /// The download ran two times (see `SLOW_RATIO`): the speed of the run
