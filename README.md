@@ -140,9 +140,10 @@ the computer, not through Mullvad:
   [How watch selects relays](#how-watch-selects-relays)). If less than half of
   the scouts, or of the relays, answer a round, `scan` runs that round up to
   two times more, 10 s apart, and `watch` tests nothing and pings again after
-  10 minutes. A pool of no more relays than `scan` tests (`--relays`, 10)
-  gets the full test whole, so there `scan` pings again only if no relay
-  answered. `watch` pings when the pool changes and once an hour, and every
+  10 minutes. With fewer than 4 scouts, or fewer than 4 relays, one answer is
+  enough. When the pinged relays are no more than `scan` tests (`--relays`,
+  10), they all get the full test, so there `scan` pings again only if no
+  relay answered. `watch` pings when the pool changes and once an hour, and every
   10 minutes while the network is not stable.
 - With Mullvad connected, a request to `https://1.1.1.1/cdn-cgi/trace`, to
   check where the packets of the program exit: at each `scan` and `test`, in
@@ -163,9 +164,10 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
 1. **Ping**: a TCP connect to each relay gives the round trip. No key is used.
    A large pool is pinged in part: see [How watch selects relays](#how-watch-selects-relays).
    If less than half of the relays (or of the scouts) answer, the ping runs
-   again: in `scan` after 10 s, in `watch` after 10 minutes. In a pool of no
-   more relays than `scan` tests (`--relays`), `scan` pings again only if no
-   relay answers: see [What goes around the VPN](#what-goes-around-the-vpn).
+   again: in `scan` after 10 s, in `watch` after 10 minutes. With fewer than
+   4 of them, one answer is enough. When the pinged relays are no more than
+   `scan` tests (`--relays`), `scan` pings again only if no relay answers:
+   see [What goes around the VPN](#what-goes-around-the-vpn).
 2. **Full test**, in a tunnel to the relay:
    - `handshake`: round trip of the WireGuard handshake
    - `dns`: median lookup time at the resolver of the relay
@@ -195,8 +197,8 @@ relays, and only these are tested. The center follows you: on a trip from
 Europe to New York, the next ping puts the center in New York. `watch` does
 this when the pool changes and once an hour (every 10 minutes while the
 network is not stable), not after a relay change. If less than half of the
-scouts answer, the network is not stable (see below): with few answers, the
-fastest scout can be far from you.
+scouts answer (with fewer than 4 scouts, none), the network is not stable (see
+below): with few answers, the fastest scout can be far from you.
 
 The tests
 alternate between the current relay and one other relay. The other relay is
@@ -214,8 +216,8 @@ city or any location. A relay that you select yourself in Mullvad (the location
 setting is that one relay) stays: while it is outside the pool, `watch` tests nothing.
 
 If the network looks unstable (less than half of the pinged relays, or of the
-scouts, answer the ping), `watch` tests nothing and pings again after 10
-minutes.
+scouts, answer the ping; with fewer than 4 of them, none answers), `watch`
+tests nothing and pings again after 10 minutes.
 
 ## History page and menu bar item
 
