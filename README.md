@@ -25,16 +25,54 @@ setting of Mullvad, when a better relay is found.
 
 ### macOS app (download)
 
-1. Download `MullvadRelayPicker-<version>-macos.zip` from the
-   [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest).
+1. Download the zip, its `.sha256` file and its `.sigstore.json` file from the
+   [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest)
+   in Terminal, with `v` set to the version of the release. By default
+   (Open "safe" files after downloading), Safari unzips a downloaded zip and
+   moves the zip to the Trash, and the check needs the zip.
+   ```
+   v=<version>
+   u=https://github.com/shyal/mullvad-relay-picker/releases/download/v$v
+   curl -fLO $u/MullvadRelayPicker-$v-macos.zip
+   curl -fLO $u/MullvadRelayPicker-$v-macos.zip.sha256
+   curl -fLO $u/MullvadRelayPicker-$v-macos.zip.sigstore.json
+   ```
+   With `gh` logged in, one line gets the three files:
+   `gh release download v$v -R shyal/mullvad-relay-picker -p 'MullvadRelayPicker-*-macos.zip*'`.
    One app for Apple silicon and Intel, macOS 13 or later.
-2. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
+2. Check the download before you unzip it, in the folder with the three files.
+   Its test program goes in the Mullvad split tunnel list, so a replaced
+   download would go around the VPN too:
+   ```
+   shasum -a 256 -c MullvadRelayPicker-$v-macos.zip.sha256
+   gh attestation verify MullvadRelayPicker-$v-macos.zip \
+     --bundle MullvadRelayPicker-$v-macos.zip.sigstore.json \
+     -R shyal/mullvad-relay-picker \
+     --cert-identity https://github.com/shyal/mullvad-relay-picker/.github/workflows/release.yml@refs/tags/v$v \
+     --source-ref refs/tags/v$v --deny-self-hosted-runners
+   ```
+   The first line compares the zip with the SHA-256 of the release (also in
+   its notes). It comes from the same release page as the zip, so it finds a
+   broken download, not a replaced one.
+   The second line needs the GitHub command `gh` (no login with `--bundle`;
+   without `--bundle` it gets the attestation from GitHub, after
+   `gh auth login`). It checks the build provenance attestation of the zip:
+   that it names the SHA-256 of this zip, and that it is signed with a
+   Sigstore certificate that GitHub Actions got for a run of exactly
+   `.github/workflows/release.yml` of this repository at the tag
+   `v<version>` (`--cert-identity`, compared as a whole string, and
+   `--source-ref`), on a GitHub-hosted runner. A replaced zip, or a bundle signed by any
+   other workflow file, repository or tag, fails it.
+   Releases up to v0.1.1 have none of these files.
+3. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
    there: Mullvad knows the test program by its path.
-3. The app is not notarized by Apple, so macOS blocks the first start. Run this
-   once, then open the app:
+4. If the zip came from a browser, macOS blocks the first start, because the
+   app is not notarized by Apple. Run this once, then open the app:
    ```
-   xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
+   /usr/bin/xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
+   After a download with `curl` or `gh` this step is not needed (it does
+   nothing): they do not mark the zip as downloaded.
 
 The Mullvad VPN app must be installed and logged in. At the first start, and
 at any later start with no key that it can read (see
@@ -427,7 +465,12 @@ git tag v0.1.1 && git push origin v0.1.1
 ```
 
 The `Release` workflow builds the app for Apple silicon and Intel and puts the
-zip in a GitHub release of that tag.
+zip in a GitHub release of that tag, with a `.sha256` file of the zip and its
+SHA-256 in the notes. It also makes a build provenance attestation of the zip
+(`actions/attest`), which GitHub keeps and the release has as the
+`.sigstore.json` file; the notes have the `gh attestation verify` line for the
+tag (see [macOS app (download)](#macos-app-download)).
+The app is signed ad hoc and not notarized: that needs an Apple Developer ID.
 
 ## License
 
