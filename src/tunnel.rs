@@ -186,6 +186,18 @@ struct Download {
     requested: bool,
     /// The start of the reply: "HTTP/1.1 200".
     head: Vec<u8>,
+    /// The bytes of the file that arrived.
+    bytes: u64,
+}
+
+/// The downloads of a full test: the probes while they ran, the speed in
+/// Mbps, and what they got.
+struct Busy {
+    probes: Vec<(usize, f64)>,
+    mbps: f64,
+    load: Load,
+    /// The file of `LOAD_FILES` that was downloaded.
+    file: (&'static str, &'static str),
 }
 
 pub struct Tunnel {
@@ -340,16 +352,41 @@ impl Tunnel {
         self.dns_ms() + self.idle().ms
     }
 
-    /// The full measurement. It downloads data for some seconds.
-    pub fn sample(&mut self, relay: &str, tls: &Arc<ClientConfig>) -> Sample {
+    /// The full measurement. It downloads data for some seconds. `usual`: the
+    /// usual download speed of the relay (see `store::usual_mbps`). A run that
+    /// is slow for it runs again, and the faster run is kept: see `SLOW_RATIO`.
+    pub fn sample(&mut self, relay: &str, tls: &Arc<ClientConfig>, usual: Option<f64>) -> Sample {
         let dns = self.dns_ms();
         let idle = self.idle();
-        let loaded = match LOAD_FILES.iter().find_map(|(host, path)| self.loaded(tls, host, path)) {
-            Some((probes, mbps)) => (idle.loaded_ms(&probes), mbps),
+        let mut busy = LOAD_FILES.iter().find_map(|&file| self.loaded(tls, file));
+        if let Some(first) = busy.take_if(|b| slow(b.mbps, usual)) {
+            busy = Some(match self.loaded(tls, first.file) {
+                Some(mut again) if again.mbps > first.mbps => {
+                    again.load.other_mbps = Some(first.mbps);
+                    again
+                }
+                again => {
+                    let mut first = first;
+                    first.load.other_mbps = Some(again.map_or(0.0, |a| a.mbps));
+                    first
+                }
+            });
+        }
+        match busy {
+            Some(busy) => {
+                let mut sample = Sample::new(
+                    relay,
+                    self.handshake_ms,
+                    dns,
+                    idle.ms,
+                    (idle.loaded_ms(&busy.probes), busy.mbps),
+                );
+                sample.load = Some(busy.load);
+                sample
+            }
             // No download server answered: the line was not busy, and the speed is unknown.
-            None => (idle.ms, 0.0),
-        };
-        Sample::new(relay, self.handshake_ms, dns, idle.ms, loaded)
+            None => Sample::new(relay, self.handshake_ms, dns, idle.ms, (idle.ms, 0.0)),
+        }
     }
 
     /// One HTTPS request through the tunnel. `request` is a whole HTTP/1.0
@@ -398,9 +435,10 @@ impl Tunnel {
         }
     }
 
-    /// The probes while `LOAD_STREAMS` downloads run, and the download speed in Mbps.
+    /// `LOAD_STREAMS` downloads of `file`, and probes while they run.
     /// `None` if the server refuses.
-    fn loaded(&mut self, tls: &Arc<ClientConfig>, host: &str, path: &str) -> Option<(Vec<(usize, f64)>, f64)> {
+    fn loaded(&mut self, tls: &Arc<ClientConfig>, file: (&'static str, &'static str)) -> Option<Busy> {
+        let (host, path) = file;
         let address = self.lookup(host).1?;
         let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8\r\nAccept: */*\r\n\r\n");
         let mut downloads = Vec::new();
@@ -410,12 +448,13 @@ impl Tunnel {
                 tls: ClientConnection::new(tls.clone(), ServerName::try_from(host.to_owned()).ok()?).ok()?,
                 requested: false,
                 head: Vec::new(),
+                bytes: 0,
             });
         }
 
         let start = Instant::now();
-        let mut bytes = 0u64;
-        let mut warm: Option<(Instant, u64)> = None;
+        // The time and the bytes of each download at the end of `LOAD_WARMUP`.
+        let mut warm: Option<(Instant, Vec<u64>)> = None;
         let mut probes = Probes {
             open: None,
             opened_at: start,
@@ -428,15 +467,20 @@ impl Tunnel {
             self.pump();
             for d in &mut downloads {
                 let (received, bad) = self.move_data(d, request.as_bytes(), &mut plain);
-                bytes += received;
+                d.bytes += received;
                 refused |= bad;
             }
             if warm.is_none() && start.elapsed() >= LOAD_WARMUP {
-                warm = Some((Instant::now(), bytes));
+                warm = Some((Instant::now(), downloads.iter().map(|d| d.bytes).collect()));
             }
             self.probe(&mut probes, warm.is_some());
         }
 
+        // A download that the server ended: it can receive no more.
+        let ended = downloads
+            .iter()
+            .filter(|d| !self.sockets.get::<tcp::Socket>(d.socket).may_recv())
+            .count();
         for socket in downloads.iter().map(|d| d.socket).chain(probes.open.map(|p| p.0)) {
             self.tcp_close(socket);
         }
@@ -444,8 +488,20 @@ impl Tunnel {
         if refused || probes.times.is_empty() {
             return None;
         }
-        let mbps = (bytes - warm_bytes) as f64 * 8.0 / 1e6 / warm_at.elapsed().as_secs_f64();
-        Some((probes.times, mbps))
+        let stream_bytes: Vec<u64> = downloads.iter().zip(&warm_bytes).map(|(d, w)| d.bytes - w).collect();
+        let mbps = stream_bytes.iter().sum::<u64>() as f64 * 8.0 / 1e6 / warm_at.elapsed().as_secs_f64();
+        let load = Load {
+            hosts: vec![host.to_owned()],
+            stream_bytes,
+            ended,
+            other_mbps: None,
+        };
+        Some(Busy {
+            probes: probes.times,
+            mbps,
+            load,
+            file,
+        })
     }
 
     /// One pass for one download: take the data that arrived, send the request

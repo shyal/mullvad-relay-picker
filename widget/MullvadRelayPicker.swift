@@ -54,6 +54,9 @@ let minDownRatio = 0.5
 /// this many seconds. A relay gets a full test only when the job compares it
 /// with another relay.
 let staleSpeedSeconds = 6.0 * 3600
+/// The speed in the bar is the median of this many newest full tests of the
+/// relay with a result, so one slow test alone does not change it.
+let barSpeedTests = 3
 
 // MARK: - Data
 
@@ -130,6 +133,17 @@ struct History {
     /// The newest full test of one relay, failed or not. `nil` if it has none.
     func newestFullTest(of relay: String) -> FullTest? {
         tests.filter { $0.relay == relay }.max { $0.at < $1.at }
+    }
+
+    /// The speed in the bar for `relay`: the median of its newest
+    /// `barSpeedTests` full tests with a result. Of two, the faster: a test can
+    /// measure a speed that is too low (the line busy with something else, a
+    /// server that sends little), not one that is too high. `nil` if it has none.
+    func barSpeed(of relay: String) -> Double? {
+        let newest = tests.filter { $0.relay == relay && !$0.failed }.sorted { $0.at > $1.at }.prefix(barSpeedTests)
+        let speeds = newest.map { $0.mbps }.sorted()
+        guard !speeds.isEmpty else { return nil }
+        return speeds[speeds.count / 2]
     }
 
     /// The countries of the location set in Mullvad. Empty if it is not known.
@@ -305,13 +319,13 @@ func buckets(_ points: [(at: Double, ms: Double?)], from: Double, to: Double, co
     return out
 }
 
-/// The download speed in the bar, from the newest full test of the current
-/// relay.
+/// The download speed in the bar, from the newest full tests of the current
+/// relay: see `History.barSpeed`.
 enum Speed {
     /// The relay has no full test.
     case noTest
-    /// The newest full test gave this speed. `stale`: it is older than
-    /// `staleSpeedSeconds`.
+    /// The newest full test has a result, and the newest tests give this
+    /// speed. `stale`: the newest test is older than `staleSpeedSeconds`.
     case mbps(Double, stale: Bool)
     /// The newest full test failed. `stale`: it is older than
     /// `staleSpeedSeconds`.
@@ -778,8 +792,12 @@ func barContent(_ history: History?, problem: String?, now: Double = Date().time
         speed = .failed(stale: now - full.at > staleSpeedSeconds)
         said = "full test \(ago(full.at, now: now)): failed"
     } else if let full = full {
-        speed = .mbps(full.mbps, stale: now - full.at > staleSpeedSeconds)
-        said = "full test \(ago(full.at, now: now)): \(speed.text)"
+        let mbps = h.barSpeed(of: relay) ?? full.mbps
+        speed = .mbps(mbps, stale: now - full.at > staleSpeedSeconds)
+        let newest = mbpsText(full.mbps)
+        said = newest == speed.text
+            ? "full test \(ago(full.at, now: now)): \(speed.text)"
+            : "\(speed.text) in the newest full tests, the last one \(ago(full.at, now: now)): \(newest)"
     } else {
         speed = .noTest
         said = "no full test yet"

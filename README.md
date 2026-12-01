@@ -279,7 +279,11 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
    - `dns`: median lookup time at the resolver of the relay
    - `idle`: median round trip to 1.1.1.1, 8.8.8.8 and 9.9.9.9
    - `loaded`: idle plus the 90th percentile increase while 4 downloads run
-   - `down`: download speed
+   - `down`: download speed. A run below a quarter of the usual speed of the
+     relay (the median of its newest 5 full tests of the last 7 days, with 3
+     at least) is slow: the downloads run again, and the faster run is kept.
+     A run can come out too slow (the line busy with something else, a server
+     that sends little), not too fast.
 3. **Score** = `dns` + `loaded`, in ms. Lower is better. A relay with less than
    half of the median download speed is not selected.
 
@@ -348,9 +352,10 @@ reads the data of the page. A build with `--data <address>` starts no job and
 only reads that address. In
 the bar it shows a small graph of the last 2 hours of the current relay, the
 city code, the newest small test, and the download speed of the newest full
-test. A red bar is a test with no handshake. The speed, or "failed" in red
-after a full test that failed, is dim when that test is more than 6 hours
-old. The menu names the same full test, and after a failed one the test
+tests: the median of the newest 3 with a result, so one slow test alone does
+not change it. A red bar is a test with no handshake. The speed, or "failed"
+in red after a full test that failed, is dim when the newest full test is
+more than 6 hours old. The menu names the same full test, and after a failed one the test
 before it.
 The picture at the top of this page shows it with its menu open.
 
@@ -458,7 +463,12 @@ container tests the Linux form.
   (4xx), it is deleted at once
 - `~/.config/mullvad-relay-picker/key.json.removed`: an old key whose device
   was removed before an add that failed; the key is dead, so the file can be deleted
-- `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests
+- `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests. A
+  test has `load` with what its downloads got, to explain a low speed: the
+  server (`hosts`), the bytes of each download in the timed 5 s
+  (`stream_bytes`), the downloads that the server ended early (`ended`), and,
+  after a slow run that ran again, the speed of the run that was not kept
+  (`other_mbps`)
 - The relay list is the one that the Mullvad app stores on disk.
 
 ## Release
