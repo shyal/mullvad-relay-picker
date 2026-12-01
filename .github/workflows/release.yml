@@ -2,14 +2,19 @@ name: Release
 
 # A pushed tag v<version> builds MullvadRelayPicker.app for Apple silicon and Intel and
 # puts the zip in a GitHub release of that tag. The version in Cargo.toml must
-# be the version of the tag.
+# be the version of the tag. The release also has the SHA-256 of the zip (in a
+# .sha256 file and in its notes), and GitHub keeps a build provenance
+# attestation: `gh attestation verify` shows that this workflow built the zip.
 
 on:
   push:
     tags: ["v*"]
 
+# contents: the release. id-token and attestations: the build provenance attestation.
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   macos:
@@ -30,10 +35,26 @@ jobs:
         run: |
           sh widget/build.sh --universal --zip
           codesign --verify --deep --strict widget/build/MullvadRelayPicker.app
-          shasum -a 256 widget/build/MullvadRelayPicker-*-macos.zip
+          # One zip, and its SHA-256 in the format of `shasum -a 256 -c`.
+          cd widget/build
+          zip=$(ls MullvadRelayPicker-*-macos.zip)
+          test "$(echo "$zip" | wc -l)" -eq 1
+          shasum -a 256 "$zip" | tee "$zip.sha256"
+          echo "ZIP=$zip" >> "$GITHUB_ENV"
+      - name: Attest the build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: widget/build/${{ env.ZIP }}
       - name: Make the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" widget/build/MullvadRelayPicker-*-macos.zip \
-            --title "$GITHUB_REF_NAME" --generate-notes
+          sha=$(cut -d' ' -f1 "widget/build/$ZIP.sha256")
+          notes=$(printf '%s\n\n%s\n%s\n%s\n%s\n' \
+            "SHA-256 of \`$ZIP\`: \`$sha\`" \
+            'Check the download (see the README, "macOS app (download)"):' \
+            '```' \
+            "shasum -a 256 -c $ZIP.sha256 && gh attestation verify $ZIP -R $GITHUB_REPOSITORY" \
+            '```')
+          gh release create "$GITHUB_REF_NAME" "widget/build/$ZIP" "widget/build/$ZIP.sha256" \
+            --title "$GITHUB_REF_NAME" --notes "$notes" --generate-notes

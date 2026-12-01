@@ -25,12 +25,25 @@ setting of Mullvad, when a better relay is found.
 
 ### macOS app (download)
 
-1. Download `MullvadRelayPicker-<version>-macos.zip` from the
+1. Download `MullvadRelayPicker-<version>-macos.zip` and
+   `MullvadRelayPicker-<version>-macos.zip.sha256` from the
    [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest).
    One app for Apple silicon and Intel, macOS 13 or later.
-2. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
+2. Check the download before you open it. Its test program goes in the Mullvad
+   split tunnel list, so a replaced download would go around the VPN too:
+   ```
+   shasum -a 256 -c MullvadRelayPicker-<version>-macos.zip.sha256
+   gh attestation verify MullvadRelayPicker-<version>-macos.zip -R shyal/mullvad-relay-picker
+   ```
+   The first line compares the zip with the SHA-256 of the release (also in
+   its notes). The second needs the GitHub command `gh`: it checks the
+   attestation that GitHub keeps for the build, which shows that the
+   `Release` workflow of this repository built that zip, from which commit.
+   The checksum comes from the same release page as the zip; the attestation
+   does not. Releases up to v0.1.1 have neither.
+3. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
    there: Mullvad knows the test program by its path.
-3. The app is not notarized by Apple, so macOS blocks the first start. Run this
+4. The app is not notarized by Apple, so macOS blocks the first start. Run this
    once, then open the app:
    ```
    xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
@@ -427,7 +440,10 @@ git tag v0.1.1 && git push origin v0.1.1
 ```
 
 The `Release` workflow builds the app for Apple silicon and Intel and puts the
-zip in a GitHub release of that tag.
+zip in a GitHub release of that tag, with a `.sha256` file of the zip and its
+SHA-256 in the notes. It also makes a build provenance attestation of the zip
+(`gh attestation verify`, see [macOS app (download)](#macos-app-download)).
+The app is signed ad hoc and not notarized: that needs an Apple Developer ID.
 
 ## License
 
