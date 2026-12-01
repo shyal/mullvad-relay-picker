@@ -28,6 +28,16 @@ let dataURL: URL = {
     return URL(string: "http://127.0.0.1:8765/data.json")!
 }()
 let pageURL = URL(string: "http://127.0.0.1:8765/")!
+
+/// The request for the data. The server gives the data only with the header
+/// `X-Relay-Picker: 1`: another website cannot send it. A `file://` address works too.
+func dataRequest() -> URLRequest {
+    var request = URLRequest(url: dataURL)
+    request.timeoutInterval = 8
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    request.setValue("1", forHTTPHeaderField: "X-Relay-Picker")
+    return request
+}
 /// Seconds between two reads of the data.
 let refreshSeconds = 60.0
 /// The chart shows the small tests of this many seconds.
@@ -699,10 +709,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func load() {
-        var request = URLRequest(url: dataURL)
-        request.timeoutInterval = 8
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: request) { data, _, error in
+        URLSession.shared.dataTask(with: dataRequest()) { data, _, error in
             let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap { History(json: $0) }
             DispatchQueue.main.async {
                 if let parsed = parsed {
@@ -816,8 +823,17 @@ func countriesTitle(_ h: History, saved: [String]) -> String {
     return "Countries: " + saved.map(name).joined(separator: ", ")
 }
 
+/// The data, read once. It runs before the run loop starts: it waits here for the
+/// reply, which comes on a queue of URLSession.
 func readHistory() -> History {
-    guard let data = try? Data(contentsOf: dataURL), let json = try? JSONSerialization.jsonObject(with: data),
+    var body: Data?
+    let done = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: dataRequest()) { data, _, _ in
+        body = data
+        done.signal()
+    }.resume()
+    done.wait()
+    guard let data = body, let json = try? JSONSerialization.jsonObject(with: data),
           let h = History(json: json) else {
         print("no data from \(dataURL)")
         exit(1)

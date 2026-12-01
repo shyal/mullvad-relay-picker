@@ -405,7 +405,7 @@ function render() {
 
 async function load() {
   try {
-    const reply = await fetch("data.json", { cache: "no-store" });
+    const reply = await fetch("data.json", { cache: "no-store", headers: { "X-Relay-Picker": "1" } });
     state.data = await reply.json(); render();
   } catch (e) {
     $("updated").textContent = "Cannot read the history: the mullvad-relay-picker ui program does not answer.";
