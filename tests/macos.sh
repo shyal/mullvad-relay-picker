@@ -24,7 +24,11 @@
 #   or not, and its relay), and the program's file of the location setting
 #   from before goes back to its first state. Then the internet is checked,
 #   and the check repeats until it passes.
-# The test never sets lockdown mode to on. The log is tests/macos.log.
+# - The restore step can set lockdown mode to off, to get the internet back.
+#   If lockdown mode was on at the start, it is set to on again once the
+#   internet works. If that fails, the test fails, with a notification: the
+#   kill switch of the computer is off.
+# The log is tests/macos.log.
 set -u
 cd "$(dirname "$0")/.."
 VPN=$PWD/target/release/mullvad-relay-picker
@@ -105,16 +109,16 @@ restart_daemon() {
   return 1
 }
 
-# Mullvad back to its first state ($1 connected yes/no, $2 relay), then the
-# internet must work. This does not give up: it repeats until a request and a
-# DNS lookup get an answer.
+# Mullvad back to its first state ($1 connected yes/no, $2 relay, $3 lockdown
+# mode on/off), then the internet must work. This does not give up: it repeats
+# until a request and a DNS lookup get an answer.
 # - Each failed check: disconnect Mullvad.
 # - From check 2: lockdown mode off, if it is on (it blocks all traffic when
-#   the VPN is off). This script never sets it to on.
+#   the VPN is off). After the internet works, `restore_lockdown` sets it back.
 # - If the daemon ignores two commands: restart the daemon, and again later.
 # - Each 8th check: Wi-Fi off and on.
 restore() {
-  say "restore: first state was connected=$1 relay=${2:-none}"
+  say "restore: first state was connected=$1 relay=${2:-none} lockdown=${3:-unknown}"
   pkill -f "$VPN" 2> /dev/null
   if [ -e "$SAVED" ]; then cp -p "$SAVED" "$ORIGIN"; else rm -f "$ORIGIN"; fi
   [ "$1" = no ] && obey disconnect
@@ -170,9 +174,24 @@ restore() {
   done
   [ "$1" = yes ] && [ "$(state)" != Connected ] && say "restore: Mullvad had no internet, so it stays disconnected"
   say "restore: the internet works after $checks failed checks. Mullvad: $(state), relay setting: $(selected_relay), lockdown mode: $(lockdown)"
+  restore_lockdown "${3:-}"
 }
 
-# --- The watchdog: tests/macos.sh --watchdog LIMIT TEST_PID WAS_CONNECTED FIRST_RELAY
+# Lockdown mode back to on, if it was on at the start ($1) and the restore step
+# set it to off. False, with a notification, if it stays off: the kill switch
+# of the computer is off.
+restore_lockdown() {
+  [ "$1" = on ] || return 0
+  [ "$(lockdown)" = on ] && return 0
+  say "restore: lockdown mode was on at the start. Set it to on again"
+  obey lockdown-mode set on
+  if [ "$(lockdown)" = on ]; then say "restore: lockdown mode is on"; return 0; fi
+  say "restore: CANNOT SET LOCKDOWN MODE TO ON. The kill switch is off: run: mullvad lockdown-mode set on"
+  osascript -e 'display notification "Lockdown mode (the kill switch) is off. Run: mullvad lockdown-mode set on" with title "VPN test"' 2> /dev/null
+  return 1
+}
+
+# --- The watchdog: tests/macos.sh --watchdog LIMIT TEST_PID WAS_CONNECTED FIRST_RELAY FIRST_LOCKDOWN
 if [ "${1:-}" = --watchdog ]; then
   trap '' HUP INT TERM
   start=$(date +%s)
@@ -191,7 +210,7 @@ if [ "${1:-}" = --watchdog ]; then
       break
     fi
   done
-  restore "$4" "${5:-}"
+  restore "$4" "${5:-}" "${6:-}"
   exit 1
 fi
 
@@ -205,12 +224,13 @@ rm -f "$SAVED"
 [ ! -e "$ORIGIN" ] || cp -p "$ORIGIN" "$SAVED" || { say "cannot copy $ORIGIN"; exit 1; }
 if [ "$(state)" = Connected ]; then WAS_CONNECTED=yes; else WAS_CONNECTED=no; fi
 FIRST_RELAY=$(selected_relay)
-say "start: part $PART, limit $LIMIT s. Mullvad: connected=$WAS_CONNECTED, relay setting=${FIRST_RELAY:-none}, lockdown mode: $(lockdown)"
-nohup sh "$0" --watchdog "$LIMIT" $$ "$WAS_CONNECTED" "$FIRST_RELAY" > /dev/null 2>&1 &
+FIRST_LOCKDOWN=$(lockdown)
+say "start: part $PART, limit $LIMIT s. Mullvad: connected=$WAS_CONNECTED, relay setting=${FIRST_RELAY:-none}, lockdown mode: ${FIRST_LOCKDOWN:-unknown}"
+nohup sh "$0" --watchdog "$LIMIT" $$ "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" > /dev/null 2>&1 &
 FAILED=0
 finish() {
   trap - EXIT
-  restore "$WAS_CONNECTED" "$FIRST_RELAY" || FAILED=1
+  restore "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" || FAILED=1
   touch "$DONE"
   if [ $FAILED -eq 0 ]; then say "RESULT: PASS"; else say "RESULT: FAIL"; fi
   exit $FAILED
