@@ -88,7 +88,11 @@ pub struct Sample {
     /// - "status 429", or another status that is not 200: the server refused
     ///   a download, even if other downloads got a 200. The run stops at once;
     /// - "TLS error": a TLS error in a download, at any time. The run stops at
-    ///   once too, as its downloads did not all run in the same way;
+    ///   once too, as for a status that is not 200. Only these two stop it: a
+    ///   download that gets no reply (no connect, or a server that sends
+    ///   nothing), or that the server cuts part way, does not; it shows as a
+    ///   small number in `Load::stream_bytes`, and the run has a result if
+    ///   another download got a 200;
     /// - "no reply": no download got the whole head of a reply of 200 by the
     ///   end of the test: no connect, no TLS handshake, or no whole head;
     /// - "no warm-up" or "no probe result": the test ended before the end of

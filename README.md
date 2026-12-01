@@ -513,14 +513,18 @@ container tests the Linux form.
     refused one download, even if the others got a 200. The test of that
     file stops at once.
   - `"TLS error"`: an HTTPS error in one download, at any time. The test of
-    that file stops at once too, as its downloads did not all run in the
-    same way.
+    that file stops at once too, as for a status other than 200. Only these
+    two stop it: a download that gets no reply (no connect, or a server that
+    sends nothing), or that the server cuts part way, does not; it shows as a
+    small number in `stream_bytes`, and the file has a result if another
+    download got a 200.
   - `"no reply"`: no download got the whole head of a reply of 200 by the end
     of the test: no connect, no TLS handshake, or no whole head.
   - `"no warm-up"` or `"no probe result"`: the test ended before the end of
     the first 1 s, or before a round trip of the busy line ended. The test
-    runs its whole 6 s unless it stops at once for one of the two reasons
-    above, so these happen only when the program was paused during the test.
+    runs its whole 6 s unless a status other than 200 or a TLS error stops
+    it at once, so these happen only when the program was paused during the
+    test.
   - `"not a valid host name"`: this cannot happen with the two files of this
     version.
   - `"TLS setup failed"`: this should not happen (only if the system gives no

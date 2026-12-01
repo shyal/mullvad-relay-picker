@@ -252,19 +252,19 @@ fn download_ended(head: &[u8], may_recv: bool) -> bool {
 
 /// Whether the run of the downloads of one file has a result, from what it
 /// got by its end, or else why not, in this order:
-/// - `refusal`: the reason of the first download that stopped the run at
-///   once (see `after_pass`);
+/// - `stop`: the reason of the first download that stopped the run at once,
+///   a status that is not 200 or a TLS error (see `after_pass`);
 /// - "no reply": no download got the whole head of a reply of 200 (`sent`)
 ///   by the end of the test: no connect, no TLS handshake, or no whole head;
 /// - "no warm-up": the test ended before the end of `LOAD_WARMUP`
 ///   (`warm`), so nothing was timed;
 /// - "no probe result": no probe of the busy line ended (`probed`).
 ///
-/// With no refusal the test runs its whole time, `LOAD_WARMUP` plus
+/// With no `stop` the test runs its whole time, `LOAD_WARMUP` plus
 /// `LOAD_TIME`, so the last two happen only when the program did not run for
 /// seconds in the test (it was paused).
-fn run_result(refusal: Option<&str>, sent: bool, warm: bool, probed: bool) -> Result<(), String> {
-    if let Some(why) = refusal {
+fn run_result(stop: Option<&str>, sent: bool, warm: bool, probed: bool) -> Result<(), String> {
+    if let Some(why) = stop {
         return Err(why.to_owned());
     }
     if !sent {
@@ -627,14 +627,14 @@ impl Tunnel {
             times: Vec::new(),
         };
         // The reason of the first download that stopped the run (see `after_pass`).
-        let mut refusal: Option<String> = None;
+        let mut stop: Option<String> = None;
         let mut plain = vec![0u8; 64 * 1024];
 
-        while start.elapsed() < LOAD_WARMUP + LOAD_TIME && refusal.is_none() {
+        while start.elapsed() < LOAD_WARMUP + LOAD_TIME && stop.is_none() {
             self.pump();
             for d in &mut downloads {
                 let (received, tls_error) = self.move_data(d, request.as_bytes(), &mut plain);
-                refusal = refusal.or(after_pass(&mut d.got, received, tls_error).err());
+                stop = stop.or(after_pass(&mut d.got, received, tls_error).err());
             }
             if warm.is_none() && start.elapsed() >= LOAD_WARMUP {
                 warm = Some((Instant::now(), downloads.iter().map(|d| d.got.bytes).collect()));
@@ -648,7 +648,7 @@ impl Tunnel {
             .filter(|d| download_ended(&d.got.head, self.sockets.get::<tcp::Socket>(d.socket).may_recv()))
             .count();
         let sent = downloads.iter().any(|d| replied(&d.got.head));
-        let result = run_result(refusal.as_deref(), sent, warm.is_some(), !probes.times.is_empty());
+        let result = run_result(stop.as_deref(), sent, warm.is_some(), !probes.times.is_empty());
         for socket in downloads.iter().map(|d| d.socket).chain(probes.open.map(|p| p.0)) {
             self.tcp_close(socket);
         }
@@ -661,6 +661,8 @@ impl Tunnel {
             .zip(&warm_bytes)
             .map(|(d, w)| d.got.bytes - w)
             .collect();
+        // The time from the end of the warm-up to the end of the loop, before
+        // the sockets were closed: more exact than the time up to now.
         let mbps = stream_bytes.iter().sum::<u64>() as f64 * 8.0 / 1e6 / (end - warm_at).as_secs_f64();
         let load = Load {
             hosts: vec![host.to_owned()],
@@ -964,7 +966,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_a_refused_download_has_no_result_even_if_others_got_the_file() {
+    fn a_run_stopped_by_one_download_has_no_result_even_if_others_got_the_file() {
         assert_eq!(
             run_result(Some("status 429"), true, true, true),
             Err("status 429".into())
