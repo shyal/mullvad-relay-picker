@@ -319,7 +319,7 @@ final class ChartView: NSView {
             NSColor.systemBlue.setStroke()
             line.stroke()
         }
-        // Each test has a dot, so one test alone is visible too. The newest dot is larger.
+        // Each test with a handshake has a dot, so one test alone is visible too. The newest dot is larger.
         NSColor.systemBlue.setFill()
         for (i, at) in run.enumerated() {
             let r = i == run.count - 1 ? 3.5 : 1.5
