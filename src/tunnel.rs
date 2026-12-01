@@ -29,7 +29,8 @@ const HANDSHAKE_RETRY: Duration = Duration::from_millis(500);
 /// Smaller than the MTU of all usual lines, minus the WireGuard header.
 const MTU: usize = 1280;
 static TUNNEL_INDEX: AtomicU32 = AtomicU32::new(1);
-/// The most time for one HTTPS request through the tunnel, connect included.
+/// The most time for one HTTPS request through the tunnel, from the TCP connect
+/// to the end of the reply. The DNS lookup before it has its own `DNS_TIMEOUT`.
 const HTTPS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The encrypted UDP link to the relay.
@@ -377,10 +378,12 @@ impl Tunnel {
             }
             self.pump();
             let socket = self.sockets.get_mut::<tcp::Socket>(socket);
-            tls_receive(socket, tls)?;
-            if read_plain(tls, &mut reply)? {
+            if tls_receive(socket, tls, &mut reply)? {
                 // The server sent close_notify: the reply is complete.
                 return Ok(reply);
+            }
+            if tls.is_handshaking() && closed_by_server(socket.state()) {
+                return Err("the server closed the connection before the end of the TLS handshake".into());
             }
             if !sent && !tls.is_handshaking() {
                 tls.writer().write_all(request)?;
@@ -518,16 +521,36 @@ impl Tunnel {
     }
 }
 
-/// Give TLS all the bytes that arrived on the socket.
-fn tls_receive(socket: &mut tcp::Socket, tls: &mut ClientConnection) -> Res<()> {
-    while socket.can_recv() {
-        socket.recv(|data| {
-            let n = tls.read_tls(&mut &*data).unwrap_or(0);
-            (n, ())
-        })?;
+/// Give TLS the bytes that arrived on the socket, and add the plain bytes to
+/// `reply` on the way, so the buffer of TLS never fills up. True if the server
+/// ended the TLS session (close_notify). It stops when TLS takes no more bytes,
+/// so the caller can check its timeout.
+fn tls_receive(socket: &mut tcp::Socket, tls: &mut ClientConnection, reply: &mut Vec<u8>) -> Res<bool> {
+    loop {
+        if read_plain(tls, reply)? {
+            return Ok(true);
+        }
+        if !socket.can_recv() {
+            return Ok(false);
+        }
+        let taken = socket.recv(|data| match tls.read_tls(&mut &*data) {
+            Ok(n) => (n, Ok(n)),
+            Err(e) => (0, Err(e)),
+        })??;
+        // No byte taken: for example bytes after close_notify.
+        if taken == 0 {
+            return Ok(false);
+        }
         tls.process_new_packets()?;
     }
-    Ok(())
+}
+
+/// True if the server ended the TCP connection, or it never opened.
+fn closed_by_server(state: tcp::State) -> bool {
+    matches!(
+        state,
+        tcp::State::Closed | tcp::State::CloseWait | tcp::State::LastAck | tcp::State::Closing | tcp::State::TimeWait
+    )
 }
 
 /// Add the plain bytes that TLS has to `reply`. True if the server ended the

@@ -78,7 +78,9 @@ target/release/mullvad-relay-picker test      # test the current relay, or the d
 
 `scan` and `watch` select only relays in the country set in Mullvad, with the
 provider and ownership set in Mullvad. If Mullvad is set to a city or a relay,
-that is its country; if Mullvad is set to any location, all countries. If Mullvad
+that is its country; if Mullvad is set to any location, the 50 relays nearest
+to the relay that Mullvad has, and the relays with a result (with no relay
+in Mullvad, give the countries). If Mullvad
 has a relay that an earlier version of this program set, the setting from before
 is not known: the pool is the country of that relay, also after a change of
 relay. To select from other
@@ -94,7 +96,11 @@ in Mullvad.
 
 - It adds one device (a WireGuard key) to your Mullvad account. The Mullvad
   app does not share its own key. The key is in `~/.config/mullvad-relay-picker/key.json`.
-  An account has five device slots. `setup --new-key` replaces the device.
+  An account has five device slots. `setup --new-key` replaces the device:
+  it adds the new device, then removes the old one. On a full account it
+  removes the old one first; if the new one then fails, the old key file
+  moves to `key.json.removed`, so the next setup makes a new key. During the
+  add, the new private key is in `key.json.new`.
 - It adds this program to the Mullvad split tunnel list. With Mullvad
   connected, the test tunnels must go around the tunnel of the current relay.
 - The calls to the Mullvad API that make the device carry your account
@@ -102,8 +108,10 @@ in Mullvad.
   the program is in the split tunnel list, and after that through a test
   tunnel of the program to the connected relay, with the old key. A program
   in the list with no key stops and says how to remove it from the list.
-  With the VPN off, the calls leave from the address of the computer, as all
-  its traffic does.
+  With the VPN off (and lockdown mode off), the calls leave from the address
+  of the computer, as all its traffic does. While Mullvad connects,
+  disconnects, blocks after an error or is off in lockdown mode, setup makes
+  no call and says what to do (`scan` and `test` too).
 
 ### What goes around the VPN
 
@@ -114,11 +122,16 @@ the computer, not through Mullvad:
   that is tested. What runs inside a test tunnel (DNS lookups, connects to
   1.1.1.1, 8.8.8.8 and 9.9.9.9, and the download of the full test) leaves the
   internet at that relay, as with Mullvad.
-- The ping: a TCP connect to each relay of the pool (the countries of the
-  pool only, not all relays), at most once an hour and when the pool changes.
-- One request to `https://1.1.1.1/cdn-cgi/trace` before the first test, and
-  in `watch` again when the connection of Mullvad changes, to check that the
-  packets of the program really go around the tunnel.
+- The ping: a TCP connect to each relay of the pool (see above: the countries
+  of the pool, or with Mullvad set to any location, the 50 relays nearest to
+  the relay of Mullvad and the relays with a result). `scan` pings once, and
+  up to two times more if less than half answer. `watch` pings at most once
+  an hour and when the pool changes; after a ping that less than half
+  answered, it pings again only after 10 minutes.
+- With Mullvad connected, a request to `https://1.1.1.1/cdn-cgi/trace`, to
+  check where the packets of the program exit: at each `scan` and `test`, in
+  `setup` before the calls to the Mullvad API, and in `watch` at the start,
+  when the connection of Mullvad changes and after each error.
 
 The relay list comes from the cache of the Mullvad app on disk, with no request.
 
@@ -127,7 +140,8 @@ The program sends no account number and no key around the VPN.
 ## How a relay is tested
 
 1. **Ping**: a TCP connect to each relay gives the round trip. No key is used.
-   If less than half of the relays answer, the ping runs again.
+   If less than half of the relays answer, the ping runs again: in `scan`
+   after 10 s, in `watch` after 10 minutes.
 2. **Full test**, in a tunnel to the relay:
    - `handshake`: round trip of the WireGuard handshake
    - `dns`: median lookup time at the resolver of the relay

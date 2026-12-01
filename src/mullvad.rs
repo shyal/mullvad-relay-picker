@@ -28,9 +28,62 @@ pub fn connected_relay() -> Res<Option<String>> {
 
 /// `mullvad status -j`: the relay hostname, only in the state "connected".
 fn parse_connected(status_json: &str) -> Res<Option<String>> {
+    Ok(match parse_state(status_json)? {
+        State::Connected(hostname) => Some(hostname),
+        _ => None,
+    })
+}
+
+/// The state of the Mullvad VPN.
+#[derive(Debug, PartialEq)]
+pub enum State {
+    /// Connected to the relay with this hostname.
+    Connected(String),
+    /// Off, with lockdown mode off: all traffic leaves from the address of the computer.
+    Disconnected,
+    /// Any other state, for example connecting, disconnecting, an error that
+    /// blocks the traffic, or off with lockdown mode on. The text says which.
+    Unsettled(String),
+}
+
+/// The error for a command that needs Mullvad connected or off, in the
+/// `State::Unsettled` with this text. `again`: the command, for example "setup".
+pub fn unsettled(state: &str, again: &str) -> String {
+    if state.contains("lockdown") {
+        format!("Mullvad is {state}: connect it, then run {again} again")
+    } else {
+        format!("Mullvad is {state}: wait until it is connected (or disconnected), then run {again} again")
+    }
+}
+
+/// The relay that Mullvad is connected to, or `None` with Mullvad off. An error
+/// in any other state, so a direct measurement never runs between two states.
+/// `again`: the command, for the advice. See `unsettled`.
+pub fn connected_or_off(again: &str) -> Res<Option<String>> {
+    match state()? {
+        State::Connected(hostname) => Ok(Some(hostname)),
+        State::Disconnected => Ok(None),
+        State::Unsettled(state) => Err(unsettled(&state, again).into()),
+    }
+}
+
+pub fn state() -> Res<State> {
+    parse_state(&run(&["status", "-j"])?)
+}
+
+/// `mullvad status -j`. Off counts as off only with `locked_down` false: a
+/// state that this program does not know is never taken for off.
+fn parse_state(status_json: &str) -> Res<State> {
     let v: serde_json::Value = serde_json::from_str(status_json)?;
-    let hostname = v["details"]["location"]["hostname"].as_str().map(str::to_owned);
-    Ok(hostname.filter(|_| v["state"] == "connected"))
+    let state = v["state"].as_str().unwrap_or("in an unknown state");
+    let hostname = v["details"]["location"]["hostname"].as_str();
+    Ok(match (state, hostname) {
+        ("connected", Some(hostname)) => State::Connected(hostname.to_owned()),
+        ("connected", None) => State::Unsettled("connected, with no relay name yet".into()),
+        ("disconnected", _) if v["details"]["locked_down"] == false => State::Disconnected,
+        ("disconnected", _) => State::Unsettled("disconnected with lockdown mode on".into()),
+        _ => State::Unsettled(state.to_owned()),
+    })
 }
 
 /// Set the relay. If Mullvad is connected, it reconnects to this relay.
@@ -315,9 +368,10 @@ fn parse_location(location: &str) -> Location {
 /// program in the split tunnel list.
 pub fn exits_through_mullvad() -> Res<bool> {
     let status: serde_json::Value = serde_json::from_str(&run(&["status", "-j"])?)?;
-    let Some(exit) = status["details"]["location"]["ipv4"].as_str() else {
-        return Ok(false);
-    };
+    // Right after a connect, Mullvad can have no exit address yet.
+    let exit = status["details"]["location"]["ipv4"]
+        .as_str()
+        .ok_or("Mullvad has no exit address yet: try again in a moment")?;
     let trace = http()
         .get("https://1.1.1.1/cdn-cgi/trace")
         .call()
@@ -341,6 +395,44 @@ mod tests {
         let connecting = r#"{"state":"connecting","details":{"location":{"hostname":"se-got-wg-001"}}}"#;
         assert_eq!(parse_connected(connecting).unwrap(), None);
         assert!(parse_connected("not json").is_err());
+    }
+
+    #[test]
+    fn off_only_when_disconnected_with_no_lockdown() {
+        let connected =
+            r#"{"state":"connected","details":{"location":{"hostname":"ph-mnl-wg-002","ipv4":"203.0.113.9"}}}"#;
+        assert_eq!(
+            parse_state(connected).unwrap(),
+            State::Connected("ph-mnl-wg-002".into())
+        );
+        let off = r#"{"state":"disconnected","details":{"location":{"hostname":null},"locked_down":false}}"#;
+        assert_eq!(parse_state(off).unwrap(), State::Disconnected);
+        let locked = r#"{"state":"disconnected","details":{"location":null,"locked_down":true}}"#;
+        assert_eq!(
+            parse_state(locked).unwrap(),
+            State::Unsettled("disconnected with lockdown mode on".into())
+        );
+        // No "locked_down": not known, so not off.
+        let unknown = r#"{"state":"disconnected","details":{}}"#;
+        assert!(matches!(parse_state(unknown).unwrap(), State::Unsettled(_)));
+        for state in ["connecting", "disconnecting", "error"] {
+            let text = format!(r#"{{"state":"{state}","details":{{"location":{{"hostname":"ph-mnl-wg-002"}}}}}}"#);
+            assert_eq!(parse_state(&text).unwrap(), State::Unsettled(state.into()));
+        }
+        let no_name = r#"{"state":"connected","details":{"location":{}}}"#;
+        assert!(matches!(parse_state(no_name).unwrap(), State::Unsettled(_)));
+        assert!(matches!(parse_state("{}").unwrap(), State::Unsettled(_)));
+        assert!(parse_state("not json").is_err());
+    }
+
+    #[test]
+    fn unsettled_state_says_what_to_do() {
+        assert_eq!(
+            unsettled("connecting", "setup"),
+            "Mullvad is connecting: wait until it is connected (or disconnected), then run setup again"
+        );
+        let locked = unsettled("disconnected with lockdown mode on", "scan");
+        assert!(locked.ends_with("connect it, then run scan again"), "{locked}");
     }
 
     #[test]
