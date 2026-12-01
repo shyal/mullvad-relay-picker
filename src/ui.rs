@@ -35,7 +35,8 @@ pub fn serve(listener: TcpListener, relays: &Relays, countries: &[String]) {
 /// The most bytes read for the request line and the headers.
 const MAX_HEAD: usize = 8192;
 
-/// The most time to read the request line and the headers.
+/// The most time to read the request line and the headers, and the most time
+/// that one write of the reply waits for a client that does not read.
 const HEAD_TIME: Duration = Duration::from_secs(5);
 
 /// What the page may load: its own inline style and script, and data.json.
@@ -57,20 +58,30 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 /// with a `Sec-Fetch-Site` other than `same-origin` or `none`, or with an
 /// `Origin` other than this page. The page itself sends `same-origin`, a URL
 /// typed or opened by the menu bar app sends `none`, and curl and the menu bar
-/// app send neither header.
+/// app send neither header. One request from another site is answered: a link
+/// to the page `/`, opened in a tab (`Sec-Fetch-Mode: navigate` and
+/// `Sec-Fetch-Dest: document`). The page does not run `mullvad`, and its
+/// `frame-ancestors 'none'` keeps it out of the frames of other sites.
 ///
-/// A head that is too long, too slow or cut short also gets no reply.
+/// A browser without these headers (Safari before 16.4) sends no `Origin` on an
+/// image either. So data.json also needs the header `X-Relay-Picker: 1`: an
+/// image or a `no-cors` fetch cannot send it, and a fetch with it from another
+/// site first asks with `OPTIONS`, which gets no reply. The page and the menu
+/// bar app send it.
+///
+/// A head that is too long, too slow or cut short also gets no reply, and a
+/// write of the reply gives up after `HEAD_TIME`.
 fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::io::Result<()> {
     let port = stream.local_addr()?.port();
+    stream.set_write_timeout(Some(HEAD_TIME))?;
     let mut timed = Timed {
         stream: &stream,
         deadline: Instant::now() + HEAD_TIME,
     };
-    let Some(head) = read_head(&mut timed)?.filter(|head| host_ok(head, port) && site_ok(head, port)) else {
+    let Some(head) = read_head(&mut timed)?.filter(|head| allowed(head, port)) else {
         return Ok(());
     };
-    let path = head.split_whitespace().nth(1).unwrap_or("/");
-    let (status, kind, body) = match path.split('?').next().unwrap_or("/") {
+    let (status, kind, body) = match path(&head) {
         "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
         "/data.json" => ("200 OK", "application/json", data(relays, countries).to_string()),
         _ => ("404 Not Found", "text/plain", "not found".to_owned()),
@@ -123,6 +134,29 @@ fn read_head(stream: &mut impl Read) -> std::io::Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// The path of the request line, without the query.
+fn path(head: &str) -> &str {
+    let target = head.split_whitespace().nth(1).unwrap_or("/");
+    target.split('?').next().unwrap_or("/")
+}
+
+/// True if the request gets a reply: see `answer`.
+fn allowed(head: &str, port: u16) -> bool {
+    host_ok(head, port)
+        && match path(head) {
+            "/" => site_ok(head, port) || navigation(head),
+            "/data.json" => site_ok(head, port) && matches!(header(head, "x-relay-picker"), Ok(Some("1"))),
+            _ => site_ok(head, port),
+        }
+}
+
+/// True if the browser opens the request as the page of a tab: a link or a
+/// typed URL, not a frame, an image or a fetch.
+fn navigation(head: &str) -> bool {
+    matches!(header(head, "sec-fetch-mode"), Ok(Some("navigate")))
+        && matches!(header(head, "sec-fetch-dest"), Ok(Some("document")))
 }
 
 /// True if the head has exactly one `Host` header, and it names this computer
@@ -330,6 +364,85 @@ mod tests {
         ));
     }
 
+    fn allow(path: &str, lines: &str) -> bool {
+        allowed(
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n{lines}Accept: */*"),
+            8765,
+        )
+    }
+
+    const NAVIGATE: &str = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+
+    #[test]
+    fn link_from_another_site_opens_the_page() {
+        assert!(allow("/", NAVIGATE));
+        assert!(allow("/?x=1", NAVIGATE));
+        assert!(allow(
+            "/",
+            "Sec-Fetch-Site: same-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n"
+        ));
+        // A form that posts from another site also opens a tab, with an Origin.
+        assert!(allow("/", &format!("{NAVIGATE}Origin: https://evil.example\r\n")));
+        // Not in a frame, not as an image or a fetch.
+        assert!(!allow(
+            "/",
+            "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n"
+        ));
+        assert!(!allow(
+            "/",
+            "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n"
+        ));
+        assert!(!allow(
+            "/",
+            "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n"
+        ));
+        assert!(!allow(
+            "/",
+            "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: document\r\n"
+        ));
+        assert!(!allow("/", &format!("{NAVIGATE}Sec-Fetch-Mode: navigate\r\n")));
+        // A link opens only the page, never data.json or another path.
+        assert!(!allow("/data.json", &format!("{NAVIGATE}X-Relay-Picker: 1\r\n")));
+        assert!(!allow("/other", NAVIGATE));
+        // The Host is checked first.
+        assert!(!allowed(
+            &format!("GET / HTTP/1.1\r\nHost: evil.example:8765\r\n{NAVIGATE}"),
+            8765
+        ));
+    }
+
+    #[test]
+    fn data_needs_the_header_of_the_page() {
+        assert!(allow("/data.json", "X-Relay-Picker: 1\r\n"));
+        assert!(allow(
+            "/data.json?t=1",
+            "x-relay-picker:1\r\nSec-Fetch-Site: same-origin\r\n"
+        ));
+        // An image of a browser without Sec-Fetch-Site: no header, no Origin.
+        assert!(!allow("/data.json", ""));
+        assert!(!allow("/data.json", "X-Relay-Picker: 0\r\n"));
+        assert!(!allow("/data.json", "X-Relay-Picker: 1\r\nX-Relay-Picker: 1\r\n"));
+        assert!(!allow(
+            "/data.json",
+            "X-Relay-Picker: 1\r\nSec-Fetch-Site: cross-site\r\n"
+        ));
+        assert!(!allow(
+            "/data.json",
+            "X-Relay-Picker: 1\r\nOrigin: https://evil.example\r\n"
+        ));
+        // The page and a 404 do not need it.
+        assert!(allow("/", ""));
+        assert!(allow("/other", ""));
+        assert!(!allow("/other", "Sec-Fetch-Site: cross-site\r\n"));
+    }
+
+    #[test]
+    fn path_has_no_query() {
+        assert_eq!(path("GET /data.json?t=1 HTTP/1.1\r\nHost: x"), "/data.json");
+        assert_eq!(path("GET / HTTP/1.1"), "/");
+        assert_eq!(path(""), "/");
+    }
+
     #[test]
     fn timed_gives_up_at_the_deadline() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -415,6 +528,8 @@ mod tests {
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
         assert!(reply.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
         assert!(reply.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+        assert!(reply.contains("\r\nCross-Origin-Resource-Policy: same-origin\r\n"));
+        assert!(reply.contains("\r\nReferrer-Policy: no-referrer\r\n"));
         assert!(reply.ends_with(PAGE));
 
         // DNS rebinding: the connection is closed, with not one byte.
@@ -422,8 +537,22 @@ mod tests {
         assert!(reply.is_empty());
 
         // Another site, with the right Host: no byte either.
+        let host = format!("Host: 127.0.0.1:{port}\r\n");
         let request =
-            format!("GET /data.json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+            format!("GET /data.json HTTP/1.1\r\n{host}X-Relay-Picker: 1\r\nSec-Fetch-Site: cross-site\r\n\r\n");
+        assert!(ask(port, &request).is_empty());
+        let request = format!("GET / HTTP/1.1\r\n{host}Origin: https://evil.example\r\n\r\n");
+        assert!(ask(port, &request).is_empty());
+
+        // data.json without the header of the page, as an image of an old browser.
+        let request = format!("GET /data.json HTTP/1.1\r\n{host}\r\n");
+        assert!(ask(port, &request).is_empty());
+
+        // A link from another site opens the page, and only the page.
+        let navigate = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+        let reply = ask(port, &format!("GET / HTTP/1.1\r\n{host}{navigate}\r\n"));
+        assert!(String::from_utf8(reply).unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
+        let request = format!("GET /data.json HTTP/1.1\r\n{host}X-Relay-Picker: 1\r\n{navigate}\r\n");
         assert!(ask(port, &request).is_empty());
     }
 }

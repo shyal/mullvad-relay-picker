@@ -702,6 +702,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         var request = URLRequest(url: dataURL)
         request.timeoutInterval = 8
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        // The server gives the data only with this header: another website cannot send it.
+        request.setValue("1", forHTTPHeaderField: "X-Relay-Picker")
         URLSession.shared.dataTask(with: request) { data, _, error in
             let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap { History(json: $0) }
             DispatchQueue.main.async {
