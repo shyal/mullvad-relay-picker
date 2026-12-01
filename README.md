@@ -66,13 +66,17 @@ setting of Mullvad, when a better relay is found.
    Releases up to v0.1.1 have none of these files.
 3. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
    there: Mullvad knows the test program by its path.
-4. If the zip came from a browser, macOS blocks the first start, because the
-   app is not notarized by Apple. Run this once, then open the app:
+4. The first line of the release notes says how the app is signed. Signed
+   with a Developer ID and notarized by Apple: open it, macOS checks it.
+   Signed ad hoc and not notarized (v0.1.1, and any release whose notes
+   say so): if the zip came from a browser, macOS blocks the first start. Run this once, then
+   open the app:
    ```
    /usr/bin/xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
-   After a download with `curl` or `gh` this step is not needed (it does
-   nothing): they do not mark the zip as downloaded.
+   This turns off the check of macOS for this app, so do it only after the
+   checks of step 2. After a download with `curl` or `gh` this step is not
+   needed (it does nothing): they do not mark the zip as downloaded.
 
 The Mullvad VPN app must be installed and logged in. At the first start, and
 at any later start with no key that it can read (see
@@ -158,10 +162,11 @@ in Mullvad.
   on its path, or own one of them, any process of yours can put a different
   program there. That
   is the case with `target/release/` and `~/.cargo/bin/`, and with the app in
-  `/Applications` too: the app is signed ad hoc and not notarized, and an
+  `/Applications` too, when the app is signed ad hoc and not notarized: an
   admin user can write to `/Applications`. macOS protects an app there from
-  other apps only if it is signed with a Developer ID and notarized (issue #3
-  tracks that for the release). On the command line, `setup` warns each time
+  other apps only if it is signed with a Developer ID and notarized (see
+  [Release](#release)); `setup` checks only the permissions, so it warns for
+  such an app too. On the command line, `setup` warns each time
   you can write to (or own) the program or a folder above it. The app shows
   the output of `setup` only after an error, so it says this once, in its
   first question, before it adds the device. To lower the risk for the
@@ -470,7 +475,70 @@ SHA-256 in the notes. It also makes a build provenance attestation of the zip
 (`actions/attest`), which GitHub keeps and the release has as the
 `.sigstore.json` file; the notes have the `gh attestation verify` line for the
 tag (see [macOS app (download)](#macos-app-download)).
-The app is signed ad hoc and not notarized: that needs an Apple Developer ID.
+
+It has two jobs, each on a new VM. `build` compiles the Rust program with
+cargo, with no secrets and only read access to the repository, and passes the
+two programs (Apple silicon and Intel) to `release` as an artifact of the run.
+`release` gets the secrets of the environment `release` (below): it runs no
+cargo, only `widget/build.sh --universal --prebuilt`, which compiles the Swift
+app of this repository, signs the app (and notarizes it, with the secrets) and
+zips it; the job then attests and releases the zip. So
+what the build scripts and proc-macros of the dependencies run while
+compiling is never on the VM that has the Developer ID and the notary key.
+
+Without the secrets below, the app is signed ad hoc and not notarized. With
+them, the workflow signs the app and its program with a Developer ID (the
+hardened runtime and a secure timestamp), sends it to Apple for
+notarization, staples the ticket to the app, and checks it with Gatekeeper
+(`spctl`) before the release; a rejection fails the release with Apple's log.
+macOS then opens the app with no `xattr` step, and protects it in
+/Applications from changes by other programs. This needs a membership of the
+Apple Developer Program. Once you have it:
+
+1. In Xcode or on developer.apple.com, make a "Developer ID Application"
+   certificate, and export it with its private key from Keychain Access as a
+   `.p12` file with a password.
+2. In App Store Connect, Users and Access, Integrations, make a team API key
+   with the "Developer" role. The first time, the Account Holder must click
+   "Request Access" there to turn on the App Store Connect API. Download the
+   `.p8` file (only once), and note its key ID and the issuer ID.
+3. Make the environment `release` of the repository, which only tags `v*`
+   can deploy to: on GitHub, Settings, Environments, New environment, name
+   `release` (or open it, if a release run already made it); under
+   "Deployment branches and tags", choose "Selected branches and tags" and
+   add a rule of type Tag with the pattern `v*`. Or:
+   ```
+   echo '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' \
+     | gh api -X PUT repos/{owner}/{repo}/environments/release --input -
+   gh api repos/{owner}/{repo}/environments/release/deployment-branch-policies -f name='v*' -f type=tag
+   ```
+   Do this before the secrets: a run of the workflow makes the environment
+   if it does not exist, with no rule, so any branch could then use it. Do
+   not store the secrets in the repository: those reach every run of every
+   workflow, on any branch.
+
+   The rule limits the tag, not the commit: anyone with write access can
+   push a tag `v*` on a commit with a changed workflow, and its run gets the
+   secrets. If others can write to the repository, also restrict who makes
+   or moves such tags (Settings, Rules, Rulesets, New tag ruleset:
+   Enforcement status "Active", target `v*`, "Restrict creations", "Restrict
+   updates" and "Restrict deletions", with the Repository admin role in the
+   bypass list; a force-push of an existing tag `v*` also starts a release
+   run), or add yourself as a required reviewer of the environment, so each
+   release run waits for your approval. A bypass list holds roles, teams and
+   apps, not single users; on a personal repository, only the owner has the
+   admin role.
+4. Store them as secrets of the environment `release`:
+   ```
+   base64 -i DeveloperID.p12 | gh secret set MACOS_CERTIFICATE_P12 --env release
+   gh secret set MACOS_CERTIFICATE_PASSWORD --env release   # the password of the .p12
+   gh secret set APPLE_API_KEY_P8 --env release < AuthKey_XXXXXXXXXX.p8
+   gh secret set APPLE_API_KEY_ID --env release             # the key ID
+   gh secret set APPLE_API_ISSUER_ID --env release          # the issuer ID
+   ```
+   Then delete the local `.p12` and `.p8`, or keep them somewhere safe.
+
+`sh widget/build.sh --notarize` does the same on your own Mac: see its header.
 
 ## License
 

@@ -11,25 +11,47 @@ name: Release
 # this workflow file of this repository, at that tag, on a GitHub-hosted
 # runner. (--signer-workflow would not: gh matches it as a regex anchored only
 # at the start, so a workflow file release.yml-test.yml passes it too.)
+#
+# With the secrets of a Developer ID in the environment `release` (see the
+# README, "Release"), the app is signed with it and notarized by Apple, so
+# macOS opens it with no xattr step. With no such secrets, it is signed ad hoc,
+# as before. The secrets are those of the environment, which lets only tags v*
+# deploy to it, so a run on another branch or tag does not get them. That rule
+# limits the tag, not the commit: anyone who can push a tag v* can push one on
+# a commit with a changed workflow, unless a tag ruleset or required reviewers
+# of the environment stop it (see the README).
+#
+# Two jobs, each on its own new VM. The job `build` compiles the Rust program
+# with cargo, which runs the build scripts and proc-macros of every
+# dependency; it has no environment, so no secrets, and can only read the
+# repository. It passes the two programs to the job `release` as an artifact
+# of this run. The job `release` gets the secrets: it installs no Rust
+# toolchain and runs no cargo, so what a dependency runs while compiling (a
+# process left running, a changed file or PATH) is never on the VM that has
+# the Developer ID and the notary key. It compiles only the Swift app of this
+# repository, with the swiftc and the macOS tools of the runner image, which
+# it trusts as it trusts the runner. A bad dependency can still change the
+# program that the job `release` signs: the split keeps the secrets from it,
+# not it from the app.
 
 on:
   push:
     tags: ["v*"]
 
-# contents: the release. id-token and attestations: the build provenance attestation.
+# Each job sets its own.
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 jobs:
-  macos:
-    name: MullvadRelayPicker.app
+  build:
+    name: The program (Apple silicon and Intel)
     runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # No git command needs the token: `gh release create` gets GH_TOKEN.
           persist-credentials: false
       - name: The tag agrees with Cargo.toml
         run: |
@@ -40,9 +62,112 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
-      - name: Build the app
+      # The same command and MACOSX_DEPLOYMENT_TARGET as build.sh.
+      - name: Compile the program
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
-          sh widget/build.sh --universal --zip
+          for arch in aarch64 x86_64; do
+            cargo build --release --locked --target "$arch-apple-darwin"
+          done
+      # The artifact keeps the paths below target/ (the common folder of the
+      # two): <triple>/release/mullvad-relay-picker.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: programs
+          path: |
+            target/aarch64-apple-darwin/release/mullvad-relay-picker
+            target/x86_64-apple-darwin/release/mullvad-relay-picker
+          if-no-files-found: error
+          # Long enough for an approval of the release environment, or a re-run
+          # of the release job, some days later.
+          retention-days: 7
+
+  release:
+    name: MullvadRelayPicker.app
+    needs: build
+    runs-on: macos-latest
+    # Notarization waits up to an hour (build.sh); the build takes some minutes.
+    timeout-minutes: 90
+    # The job gets the secrets of this environment. If it does not exist, GitHub
+    # makes it with no rules on the first run: make it first (see the README).
+    environment: release
+    # contents: the release. id-token and attestations: the build provenance attestation.
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      # "true" if the environment (or the repository) has the certificate
+      # secret. A step cannot test a secret in its `if`, but it can test this.
+      DEVELOPER_ID: ${{ secrets.MACOS_CERTIFICATE_P12 != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # No git command needs the token: `gh release create` gets GH_TOKEN.
+          persist-credentials: false
+      # Into the paths where build.sh --prebuilt --universal takes them:
+      # target/<triple>/release/mullvad-relay-picker.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: programs
+          path: target
+      - name: The programs are there
+        run: |
+          # The artifact zip does not keep the permissions of the files.
+          for triple in aarch64-apple-darwin x86_64-apple-darwin; do
+            chmod +x "target/$triple/release/mullvad-relay-picker"
+          done
+          lipo -info target/*/release/mullvad-relay-picker
+      - name: Import the Developer ID
+        if: env.DEVELOPER_ID == 'true'
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          # A keychain of this run only, with a random password; the last step deletes it.
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 24)
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          # If the import fails, the last step deletes the .p12.
+          printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          # -x: the private key cannot be exported from the keychain again.
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" \
+            -x -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          # Exactly one Developer ID Application identity, by its SHA-1 hash:
+          # two certificates of the same name would make the name ambiguous
+          # to codesign. Lines of find-identity: `  1) <SHA-1> "<name>"`.
+          hashes=$(security find-identity -v -p codesigning "$keychain" \
+            | awk '/"Developer ID Application: / { print $2 }')
+          count=$(printf '%s' "$hashes" | grep -c . || true)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::the .p12 has $count valid Developer ID Application identities: export exactly one, with its private key"
+            # Without -v, the invalid ones too, with the reason (an untrusted
+            # chain, an expired or revoked certificate).
+            security find-identity -p codesigning "$keychain"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$hashes" >> "$GITHUB_ENV"
+          printf '%s' "$API_KEY_P8" > "$RUNNER_TEMP/notary.p8"
+          echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8" >> "$GITHUB_ENV"
+      - name: Build the app
+        env:
+          NOTARY_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [ "$DEVELOPER_ID" = true ]; then
+            sh widget/build.sh --universal --prebuilt --notarize --zip
+            # Gatekeeper accepts it: Developer ID signed and notarized.
+            spctl --assess --type execute --verbose widget/build/MullvadRelayPicker.app
+          else
+            sh widget/build.sh --universal --prebuilt --zip
+          fi
           codesign --verify --deep --strict widget/build/MullvadRelayPicker.app
           # One zip, and its SHA-256 in the format of `shasum -a 256 -c`.
           cd widget/build
@@ -68,7 +193,13 @@ jobs:
           # The identity in the certificate of the attestation is the URL of
           # the workflow file at the ref of the run:
           # https://github.com/<owner>/<repo>/.github/workflows/release.yml@refs/tags/v<version>.
-          notes=$(printf '%s\n\n%s\n%s\n%s\n%s\n%s\n' \
+          if [ "$DEVELOPER_ID" = true ]; then
+            signed="The app is signed with a Developer ID and notarized by Apple."
+          else
+            signed='The app is signed ad hoc and not notarized: see the README for its first start.'
+          fi
+          notes=$(printf '%s\n\n%s\n\n%s\n%s\n%s\n%s\n%s\n' \
+            "$signed" \
             "SHA-256 of \`$ZIP\`: \`$sha\`" \
             'Check the download before you unzip it, in the folder with the zip, its .sha256 and its .sigstore.json (see the README, "macOS app (download)"):' \
             '```' \
@@ -78,3 +209,8 @@ jobs:
           gh release create "$GITHUB_REF_NAME" "widget/build/$ZIP" "widget/build/$ZIP.sha256" \
             "widget/build/$ZIP.sigstore.json" \
             --title "$GITHUB_REF_NAME" --notes "$notes" --generate-notes
+      - name: Delete the keychain and the key
+        if: always() && env.DEVELOPER_ID == 'true'
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
