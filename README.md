@@ -69,7 +69,7 @@ setting of Mullvad, when a better relay is found.
 4. If the zip came from a browser, macOS blocks the first start, because the
    app is not notarized by Apple. Run this once, then open the app:
    ```
-   xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
+   /usr/bin/xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
    After a download with `curl` or `gh` this step is not needed (it does
    nothing): they do not mark the zip as downloaded.
