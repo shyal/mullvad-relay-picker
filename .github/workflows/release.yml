@@ -5,9 +5,12 @@ name: Release
 # be the version of the tag. The release also has the SHA-256 of the zip (in a
 # .sha256 file and in its notes) and a build provenance attestation of the zip
 # (a .sigstore.json bundle, which GitHub also keeps). `gh attestation verify`
-# with --signer-workflow, --source-ref and --deny-self-hosted-runners checks
-# that the attestation of that zip was signed in a run of this workflow file of
-# this repository, for that tag, on a GitHub-hosted runner.
+# with --cert-identity (exactly the URL of this workflow file at the tag),
+# --source-ref and --deny-self-hosted-runners checks that the attestation of
+# that zip was signed with a GitHub Actions certificate of a run of exactly
+# this workflow file of this repository, at that tag, on a GitHub-hosted
+# runner. (--signer-workflow would not: gh matches it as a regex anchored only
+# at the start, so a workflow file release.yml-test.yml passes it too.)
 
 on:
   push:
@@ -62,14 +65,15 @@ jobs:
           # needs no GitHub login.
           cp "$BUNDLE" "widget/build/$ZIP.sigstore.json"
           sha=$(cut -d' ' -f1 "widget/build/$ZIP.sha256")
-          # owner/repo/.github/workflows/release.yml, without @<ref>.
-          workflow=${GITHUB_WORKFLOW_REF%@*}
+          # The identity in the certificate of the attestation is the URL of
+          # the workflow file at the ref of the run:
+          # https://github.com/<owner>/<repo>/.github/workflows/release.yml@refs/tags/v<version>.
           notes=$(printf '%s\n\n%s\n%s\n%s\n%s\n%s\n' \
             "SHA-256 of \`$ZIP\`: \`$sha\`" \
             'Check the download before you unzip it, in the folder with the zip, its .sha256 and its .sigstore.json (see the README, "macOS app (download)"):' \
             '```' \
             "shasum -a 256 -c $ZIP.sha256" \
-            "gh attestation verify $ZIP --bundle $ZIP.sigstore.json -R $GITHUB_REPOSITORY --signer-workflow $workflow --source-ref $GITHUB_REF --deny-self-hosted-runners" \
+            "gh attestation verify $ZIP --bundle $ZIP.sigstore.json -R $GITHUB_REPOSITORY --cert-identity https://github.com/$GITHUB_WORKFLOW_REF --source-ref $GITHUB_REF --deny-self-hosted-runners" \
             '```')
           gh release create "$GITHUB_REF_NAME" "widget/build/$ZIP" "widget/build/$ZIP.sha256" \
             "widget/build/$ZIP.sigstore.json" \

@@ -27,8 +27,9 @@ setting of Mullvad, when a better relay is found.
 
 1. Download the zip, its `.sha256` file and its `.sigstore.json` file from the
    [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest)
-   in Terminal, with `v` set to the version of the release. Safari unzips a
-   downloaded zip and moves the zip to the Trash, and the check needs the zip.
+   in Terminal, with `v` set to the version of the release. By default
+   (Open "safe" files after downloading), Safari unzips a downloaded zip and
+   moves the zip to the Trash, and the check needs the zip.
    ```
    v=<version>
    u=https://github.com/shyal/mullvad-relay-picker/releases/download/v$v
@@ -47,7 +48,7 @@ setting of Mullvad, when a better relay is found.
    gh attestation verify MullvadRelayPicker-$v-macos.zip \
      --bundle MullvadRelayPicker-$v-macos.zip.sigstore.json \
      -R shyal/mullvad-relay-picker \
-     --signer-workflow shyal/mullvad-relay-picker/.github/workflows/release.yml \
+     --cert-identity https://github.com/shyal/mullvad-relay-picker/.github/workflows/release.yml@refs/tags/v$v \
      --source-ref refs/tags/v$v --deny-self-hosted-runners
    ```
    The first line compares the zip with the SHA-256 of the release (also in
@@ -56,18 +57,22 @@ setting of Mullvad, when a better relay is found.
    The second line needs the GitHub command `gh` (no login with `--bundle`;
    without `--bundle` it gets the attestation from GitHub, after
    `gh auth login`). It checks the build provenance attestation of the zip:
-   that it is signed with a Sigstore certificate of a run of
-   `.github/workflows/release.yml` of this repository, for the tag `v<version>`,
-   on a GitHub-hosted runner, and that it names the SHA-256 of this zip. A
-   replaced zip, or a bundle made anywhere else, fails it.
+   that it names the SHA-256 of this zip, and that it is signed with a
+   Sigstore certificate that GitHub Actions got for a run of exactly
+   `.github/workflows/release.yml` of this repository at the tag
+   `v<version>` (`--cert-identity`, compared as a whole string, and
+   `--source-ref`), on a GitHub-hosted runner. A replaced zip, or a bundle signed by any
+   other workflow file, repository or tag, fails it.
    Releases up to v0.1.1 have none of these files.
 3. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
    there: Mullvad knows the test program by its path.
-4. The app is not notarized by Apple, so macOS blocks the first start. Run this
-   once, then open the app:
+4. If the zip came from a browser, macOS blocks the first start, because the
+   app is not notarized by Apple. Run this once, then open the app:
    ```
    xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
+   After a download with `curl` or `gh` this step is not needed (it does
+   nothing): they do not mark the zip as downloaded.
 
 The Mullvad VPN app must be installed and logged in. At the first start, and
 at any later start with no key that it can read (see
