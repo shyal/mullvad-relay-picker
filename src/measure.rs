@@ -93,7 +93,10 @@ pub struct Load {
     /// both, as a download asks for the other file after a request that fails.
     pub hosts: Vec<String>,
     /// The bytes of the file that each download got in the timed part, after
-    /// `LOAD_WARMUP`. The head of the HTTP reply is not counted.
+    /// `LOAD_WARMUP`: about `LOAD_TIME`. On the direct line it can be up to
+    /// about 2 s longer, as `direct_loaded` checks the time only between
+    /// probes, and a probe can take `PROBE_TIMEOUT` plus `PROBE_GAP`. The
+    /// speed divides the bytes by the real time. The head of the HTTP reply is not counted.
     pub stream_bytes: Vec<u64>,
     /// The downloads whose file ended before the end of the test, warm-up
     /// included: after a reply of 200, the whole file arrived or the server

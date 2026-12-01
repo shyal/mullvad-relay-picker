@@ -284,7 +284,8 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
      from the bytes of the timed 5 s after it. A run below a quarter of the
      usual speed of the relay (the median of its newest 5 full tests with a
      result of the last 7 days, with 3 at least; of the two in the middle, the
-     faster) is slow: the downloads run again, and the faster run is kept. A
+     faster) is slow: the downloads run again, and the faster run is kept,
+     with its `loaded` (so the Score is from that run too). A
      run can come out too slow (the line busy with something else, a server
      that sends little), not too fast. A relay with fewer than 3 such tests
      has no usual speed, so it keeps its single run.
@@ -488,7 +489,9 @@ container tests the Linux form.
   - `hosts`: the servers that sent the file. One through a relay, one or both
     for the direct line.
   - `stream_bytes`: the bytes of the file that each download got in the timed
-    5 s. The head of the reply is not counted.
+    part: about 5 s, but on the direct line it can be up to about 2 s longer,
+    as the time is checked only between probes. The speed divides the bytes
+    by the real time. The head of the reply is not counted.
   - `ended`: the downloads whose file ended before the end of the test, the
     first 1 s included. The whole file arrived, or the server closed the
     connection. A download that timed out is not counted. Through a relay a
