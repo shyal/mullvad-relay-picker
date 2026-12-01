@@ -71,6 +71,10 @@ enum Cmd {
         /// Replace the key of this program with a new one
         #[arg(long)]
         new_key: bool,
+        /// The menu bar app runs this first: with no key, add no device but exit
+        /// with `ASK_FIRST` (see `key_step`), so that the app can ask the user
+        #[arg(long, hide = true, conflicts_with = "new_key")]
+        no_new_key: bool,
     },
     /// Test the relays with the fastest ping in separate tunnels and select the best
     Scan(ScanArgs),
@@ -147,7 +151,7 @@ fn main() {
 fn run(command: Cmd) -> Res<()> {
     let relays = relays::load()?;
     match command {
-        Cmd::Setup { new_key } => setup(&relays, new_key)?,
+        Cmd::Setup { new_key, no_new_key } => setup(&relays, new_key, no_new_key)?,
         Cmd::Scan(args) => {
             scan(&relays, &args, &args.locations)?;
         }
@@ -194,21 +198,56 @@ fn run(command: Cmd) -> Res<()> {
     Ok(())
 }
 
+/// The exit code of `setup --no-new-key` when setup would add a device to the
+/// Mullvad account (see `KeyStep::AskFirst`). The menu bar app then asks the
+/// user, and after a yes runs plain `setup`. Any other error exits with 1.
+const ASK_FIRST: i32 = 3;
+
+/// What `setup` does with the key, before anything else.
+#[derive(Debug, PartialEq)]
+enum KeyStep {
+    /// Make a new key, and so a new device on the account (see `key::create`).
+    Create,
+    /// Keep the key, and adopt or delete a key in ".new" (see `key::recover`).
+    Recover,
+    /// `--no-new-key` and setup would make a key: no call to the Mullvad API
+    /// and no change, only the exit code `ASK_FIRST`.
+    AskFirst,
+}
+
+/// The `KeyStep` of `setup`. `has_key`: `key::load` gives a key. A new key is
+/// made with `--new-key` or with no key that loads; `--no-new-key` turns that
+/// into `AskFirst`.
+fn key_step(new_key: bool, no_new_key: bool, has_key: bool) -> KeyStep {
+    match (new_key || !has_key, no_new_key) {
+        (true, true) => KeyStep::AskFirst,
+        (true, false) => KeyStep::Create,
+        (false, _) => KeyStep::Recover,
+    }
+}
+
 /// The key and the split tunnel list: see "What setup does" in the README.
 /// With a key and no --new-key, no new key, but a key of an earlier `setup
 /// --new-key` whose reply was lost is adopted or deleted (see `key::recover`).
 /// If that fails, the old key still works: setup goes on, and tries again the
-/// next time.
-fn setup(relays: &Relays, new_key: bool) -> Res<()> {
+/// next time. With `no_new_key` and no key, it stops first: see `KeyStep::AskFirst`.
+fn setup(relays: &Relays, new_key: bool, no_new_key: bool) -> Res<()> {
     let exe = exe()?;
-    let key = if new_key || key::load().is_err() {
-        let command = if new_key { key::NEW_KEY } else { key::SETUP };
-        Some(key::create(relays, &exe, command)?)
-    } else {
-        key::recover(relays, &exe).unwrap_or_else(|e| {
+    let key = match key_step(new_key, no_new_key, key::load().is_ok()) {
+        KeyStep::AskFirst => {
+            println!(
+                "No key: setup would add a device to your Mullvad account, so it made no change. Run setup to add it."
+            );
+            std::process::exit(ASK_FIRST);
+        }
+        KeyStep::Create => {
+            let command = if new_key { key::NEW_KEY } else { key::SETUP };
+            Some(key::create(relays, &exe, command)?)
+        }
+        KeyStep::Recover => key::recover(relays, &exe).unwrap_or_else(|e| {
             eprintln!("The key of an earlier setup --new-key stays in key.json.new ({e}): the next setup tries again.");
             None
-        })
+        }),
     };
     if let Some(key) = key {
         println!(
@@ -1681,6 +1720,18 @@ mod tests {
         }
         // The first item is the most probable one: about half of the picks, with RANK_DECAY 0.5.
         assert!(first > 100, "the first item was picked {first} times of 400");
+    }
+
+    #[test]
+    fn setup_with_no_new_key_asks_first_where_setup_would_make_a_key() {
+        // Plain setup: a key only if none loads.
+        assert_eq!(key_step(false, false, false), KeyStep::Create);
+        assert_eq!(key_step(false, false, true), KeyStep::Recover);
+        assert_eq!(key_step(true, false, true), KeyStep::Create);
+        // The app: no key that loads gives the exit code, a key the normal setup.
+        assert_eq!(key_step(false, true, false), KeyStep::AskFirst);
+        assert_eq!(key_step(false, true, true), KeyStep::Recover);
+        assert_ne!(ASK_FIRST, 1, "1 is any other error");
     }
 
     #[test]

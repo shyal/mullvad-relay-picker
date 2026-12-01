@@ -36,9 +36,11 @@ setting of Mullvad, when a better relay is found.
    xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
 
-The Mullvad VPN app must be installed and logged in. At the first start
-MullvadRelayPicker asks before it adds one device to your Mullvad account (see
-[What setup does](#what-setup-does)). Then it tests relays in the background,
+The Mullvad VPN app must be installed and logged in. At the first start, and
+at any later start with no key that it can read (see
+[What setup does](#what-setup-does)), MullvadRelayPicker asks before it adds
+one device to your Mullvad account. "Add the Device" is a yes for that one
+setup: if it fails, the next try asks again. Then it tests relays in the background,
 as `watch` below, and shows them in the menu bar. Quit stops the tests.
 The menu has "Start at login" and "Show the log" (`~/Library/Logs/MullvadRelayPicker.log`).
 "Countries" in the menu sets where a relay change can go: by default only the
@@ -104,7 +106,7 @@ in Mullvad.
   moves to `key.json.removed`, so the next setup makes a new key. During the
   add, the new private key is in `key.json.new`. If the reply of the add is
   lost, the file stays, and the next `setup`, with or without `--new-key` (the
-  macOS app runs `setup` at each start), looks for the device of that key on
+  macOS app runs a `setup` at each start), looks for the device of that key on
   the account. If it is there, it becomes the device of this program and the
   old device is removed; if not, the file is deleted. So a retry adds no
   second device. A plain `setup` with a key makes no other change to the

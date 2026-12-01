@@ -554,7 +554,8 @@ pub fn remove_device(relays: &Relays, exe: &str, command: &str) -> Res<String> {
 /// `remove_device` with the key file `path`. `choose` gives the way to the
 /// Mullvad API (see `Route::choose`): it runs only if there is a key. A key
 /// file that is there but gives no key is an error, and stays: its device may
-/// be on the account, and only the key shows which device it is.
+/// be on the account, and only the key shows which device it is. An error
+/// after that check gets the advice to run it again: see `may_stay`.
 fn remove_device_at<A: Api>(path: &Path, command: &str, choose: impl FnOnce(&Path) -> Res<A>) -> Res<String> {
     for file in [path.to_path_buf(), with_suffix(path, ".new")] {
         if !matches!(file.try_exists(), Ok(false)) && file_public_key(&file).is_none() {
@@ -572,9 +573,25 @@ fn remove_device_at<A: Api>(path: &Path, command: &str, choose: impl FnOnce(&Pat
         delete_key_files(path);
         return Ok("mullvad-relay-picker has no key on this computer, so it has no device to remove.".to_owned());
     }
-    let mut api = choose(path)?;
-    let token = token(&mut api)?;
-    remove_devices(&mut api, &token, path)
+    let removed = choose(path).and_then(|mut api| {
+        let token = token(&mut api)?;
+        remove_devices(&mut api, &token, path)
+    });
+    removed.map_err(|e| may_stay(&e.to_string(), command).into())
+}
+
+/// The error of a device removal that failed (see `remove_device_at`), with the
+/// advice to run `command` again. A part can have gone before the error (the
+/// device of ".new", or a removal whose reply was lost), so the device "may"
+/// still be there. An error that has this advice already (see `way`,
+/// `tunnel_advice`) stays as it is.
+fn may_stay(error: &str, command: &str) -> String {
+    let again = run_again(command);
+    if error.contains(&again) {
+        error.to_owned()
+    } else {
+        format!("{error}. The device of mullvad-relay-picker may still be on the Mullvad account: {again}")
+    }
 }
 
 /// The public key of the private key in a key file, or in a ".new" file (which
@@ -1529,6 +1546,36 @@ mod tests {
             assert!(bad.exists(), "{file}");
             std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn a_failed_removal_says_to_run_it_again() {
+        // A key, and the list of devices gets no reply: the device may still be there.
+        let path = key_file("uninstall-list-fails", Some(ALICE));
+        let mut api = script(vec![None]);
+        let error = remove_devices(&mut api, "t0k", &path).err().unwrap().to_string();
+        let error = may_stay(&error, UNINSTALL_APP);
+        assert_eq!(
+            error,
+            "no reply. The device of mullvad-relay-picker may still be on the Mullvad account: choose \
+             \"Uninstall…\" in the menu again, with the check box for the device"
+        );
+        assert!(path.exists(), "the key stays for the next run");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        // The error of `choose` (no change yet) gets the advice too.
+        let path = key_file("uninstall-no-route", Some(ALICE));
+        let error = remove_device_at(&path, UNINSTALL, |_| -> Res<Script> { Err("no internet".into()) })
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.ends_with("may still be on the Mullvad account: run uninstall --remove-device again"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        // An error with the advice already gets it once.
+        let unsettled = mullvad::unsettled("connecting", UNINSTALL);
+        assert_eq!(may_stay(&unsettled, UNINSTALL), unsettled);
     }
 
     #[test]

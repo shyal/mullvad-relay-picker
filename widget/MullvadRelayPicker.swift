@@ -485,20 +485,9 @@ let pickerPath: String? = {
     let path = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/mullvad-relay-picker").path
     return FileManager.default.isExecutableFile(atPath: path) ? path : nil
 }()
-let keyPath = NSHomeDirectory() + "/.config/mullvad-relay-picker/key.json"
-
-/// True if key.json holds a key that `setup` loads (see `Key` in src/key.rs): a JSON
-/// object with a "private_key" string, an IPv4 "address" and, if any, a "name" string.
-/// Otherwise `setup` makes a new key, and so a new device on the account.
-func hasKey() -> Bool {
-    guard let data = FileManager.default.contents(atPath: keyPath),
-          let key = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          key["private_key"] is String,
-          key["name"] == nil || key["name"] is String,
-          let address = key["address"] as? String else { return false }
-    var parsed = in_addr()
-    return inet_pton(AF_INET, address, &parsed) == 1
-}
+/// The exit code of `setup --no-new-key` when setup would add a device to the Mullvad
+/// account (`ASK_FIRST` in src/main.rs): it made no change, and the app asks the user.
+let askFirst: Int32 = 3
 let logPath = NSHomeDirectory() + "/Library/Logs/MullvadRelayPicker.log"
 /// An app that Finder starts has a short PATH. The `mullvad` command is in /usr/local/bin.
 let toolPath = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -531,13 +520,11 @@ final class Job {
     private var starting = false
     private var stopping = false
     private var restarting = false
-    /// The user said yes to a new device that no setup has made yet. A setup that
-    /// leaves a key uses it up: with the key gone later (an uninstall of the command
-    /// line program can delete it), the next start asks again.
-    private var agreed = false
     /// The question about a new device is open. Blocks on the main queue still run
     /// then, such as a retry of `fail`: no start runs until the answer.
     private var asking = false
+    /// The question of "Uninstall…" is open: see `confirm`.
+    private(set) var confirming = false
     /// Counts the failures and starts: a retry that `fail` set up runs only if no
     /// later failure, start or failed uninstall came after it.
     private var failures = 0
@@ -555,9 +542,8 @@ final class Job {
         return env
     }
 
-    /// `setup`, then `run`. With no key, the user is asked first. `setup` runs at each
-    /// start because Mullvad excludes a program by its path: if the app was moved, the new
-    /// path must go in the split tunnel list.
+    /// `setup`, then `run`. `setup` runs at each start because Mullvad excludes a program
+    /// by its path: if the app was moved, the new path must go in the split tunnel list.
     func start() {
         guard canStart else { return }
         // A retry that is still to come does not run: this start replaces it.
@@ -566,19 +552,13 @@ final class Job {
         guard hasMullvad else {
             return fail("The mullvad command is not found. Install the Mullvad VPN app and log in to it.")
         }
-        if !agreed && !hasKey() {
-            let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see the README)."
-            asking = true
-            let yes = ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"])
-            asking = false
-            guard yes else {
-                NSApp.terminate(nil)
-                return
-            }
-            // While the question was open, something else can have started.
-            guard canStart else { return }
-        }
-        agreed = true
+        setup(addDevice: false)
+    }
+
+    /// `setup --no-new-key`: with no key that the program can load, it makes no change and
+    /// exits with `askFirst`, and the user is asked. After "Add the Device", plain `setup`
+    /// with `addDevice`: the yes is for that one setup. A retry after it asks again.
+    private func setup(addDevice: Bool) {
         starting = true
         problem = nil
         onChange()
@@ -586,28 +566,66 @@ final class Job {
             let setup = Process()
             let pipe = Pipe()
             setup.executableURL = URL(fileURLWithPath: self.picker)
-            setup.arguments = ["setup"]
+            setup.arguments = addDevice ? ["setup"] : ["setup", "--no-new-key"]
             setup.environment = self.environment
             setup.standardOutput = pipe
             setup.standardError = pipe
             var output = "It did not start."
-            var passed = false
+            var status: Int32? = nil
             if (try? setup.run()) != nil {
                 output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
                 setup.waitUntilExit()
-                passed = setup.terminationReason == .exit && setup.terminationStatus == 0
+                if setup.terminationReason == .exit { status = setup.terminationStatus }
             }
             DispatchQueue.main.async {
                 self.starting = false
-                if hasKey() { self.agreed = false }
-                if passed { self.launch() } else { self.fail("The setup failed. " + lastLine(output)) }
+                if status == 0 {
+                    self.launch()
+                } else if status == askFirst && !addDevice {
+                    self.askForDevice()
+                } else {
+                    self.fail("The setup failed. " + lastLine(output))
+                }
             }
         }
     }
 
+    /// Ask before the setup that adds a device. "Quit" quits the app.
+    private func askForDevice() {
+        // A stop or an uninstall can have begun while `setup --no-new-key` ran.
+        guard canStart else { return }
+        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see the README)."
+        asking = true
+        let yes = ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"])
+        asking = false
+        guard yes else {
+            NSApp.terminate(nil)
+            return
+        }
+        // While the question was open, something else can have begun.
+        guard canStart else { return }
+        setup(addDevice: true)
+    }
+
     /// No setup, test process, stop, uninstall or question runs: a start can begin.
     private var canStart: Bool {
-        process == nil && !starting && !stopping && !uninstalling && !asking
+        process == nil && !starting && !stopping && !uninstalling && !asking && !confirming
+    }
+
+    /// Show the question of "Uninstall…" (`question`, true for yes) with no start under
+    /// it: a retry that comes meanwhile would begin a setup, or ask about a new device
+    /// over it. A retry that is still to come is dropped. After "Cancel", a job that has
+    /// failed gets a new retry, and a start that the question held back (a setup that
+    /// needed to ask about a new device) begins again.
+    func confirm(_ question: () -> Bool) -> Bool {
+        confirming = true
+        failures += 1
+        let yes = question()
+        confirming = false
+        if !yes {
+            if let problem = problem { fail(problem) } else { start() }
+        }
+        return yes
     }
 
     private func launch() {
@@ -662,7 +680,7 @@ final class Job {
     /// if `removeDevice`), once a setup that runs has ended and the test process has
     /// exited. `done` gets true if it passed, and its output. After a failure the job
     /// stays stopped, with the failure as its problem: "Try again" in the menu starts
-    /// it, and asks before a new device, as the key may be gone.
+    /// it, and asks before a new device if the key is gone.
     func uninstall(removeDevice: Bool, done: @escaping (Bool, String) -> Void) {
         guard !uninstalling else { return }
         uninstalling = true
@@ -675,7 +693,6 @@ final class Job {
                     if !passed {
                         self.uninstalling = false
                         self.stopping = false
-                        self.agreed = false
                         // No retry: an earlier one that is still to come does not run either.
                         self.failures += 1
                         self.problem = "The uninstall failed: " + lastLine(output)
@@ -1005,7 +1022,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// tunnel list of Mullvad, and with the check box its device leaves the account.
     /// The user then moves the app to the Trash.
     @objc func uninstall() {
-        guard let job = job, !job.uninstalling else { return }
+        guard let job = job, !job.uninstalling, !job.confirming else { return }
         let alert = NSAlert()
         alert.messageText = "Uninstall MullvadRelayPicker?"
         alert.informativeText = "MullvadRelayPicker stops its tests and removes its test program from the split tunnel list of Mullvad. Then you move MullvadRelayPicker to the Trash."
@@ -1015,7 +1032,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "Uninstall")
         alert.addButton(withTitle: "Cancel")
         NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard job.confirm({ alert.runModal() == .alertFirstButtonReturn }) else { return }
         job.uninstall(removeDevice: removeDevice.state == .on) { passed, output in
             // With --from-app the program words its lines for the app. All of them show:
             // after a failure too, the lines before the error say what was done, and which
