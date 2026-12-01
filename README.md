@@ -97,6 +97,32 @@ in Mullvad.
   An account has five device slots. `setup --new-key` replaces the device.
 - It adds this program to the Mullvad split tunnel list. With Mullvad
   connected, the test tunnels must go around the tunnel of the current relay.
+- The calls to the Mullvad API that make the device carry your account
+  number, so they go through Mullvad when the VPN is on: directly before
+  the program is in the split tunnel list, and after that through a test
+  tunnel of the program to the connected relay, with the old key. A program
+  in the list with no key stops and says how to remove it from the list.
+  With the VPN off, the calls leave from the address of the computer, as all
+  its traffic does.
+
+### What goes around the VPN
+
+The program is in the split tunnel list, so these leave from the address of
+the computer, not through Mullvad:
+
+- The WireGuard handshakes and packets of the test tunnels, to each relay
+  that is tested. What runs inside a test tunnel (DNS lookups, connects to
+  1.1.1.1, 8.8.8.8 and 9.9.9.9, and the download of the full test) leaves the
+  internet at that relay, as with Mullvad.
+- The ping: a TCP connect to each relay of the pool (the countries of the
+  pool only, not all relays), at most once an hour and when the pool changes.
+- One request to `https://1.1.1.1/cdn-cgi/trace` before the first test, and
+  in `watch` again when the connection of Mullvad changes, to check that the
+  packets of the program really go around the tunnel.
+
+The relay list comes from the cache of the Mullvad app on disk, with no request.
+
+The program sends no account number and no key around the VPN.
 
 ## How a relay is tested
 

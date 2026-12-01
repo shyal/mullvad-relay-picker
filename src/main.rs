@@ -123,8 +123,9 @@ fn run(command: Cmd) -> Res<()> {
     let relays = relays::load()?;
     match command {
         Cmd::Setup { new_key } => {
+            let exe = exe()?;
             if new_key || key::load().is_err() {
-                let key = key::create()?;
+                let key = key::create(&relays, &exe)?;
                 println!(
                     "New device \"{}\" on your Mullvad account, tunnel address {}.",
                     key.name, key.address
@@ -133,7 +134,6 @@ fn run(command: Cmd) -> Res<()> {
                     "A new key needs about 2 minutes to reach all relays. Before that, some relays give no handshake."
                 );
             }
-            let exe = exe()?;
             if cfg!(target_os = "macos") && !mullvad::is_excluded(&exe)? {
                 mullvad::exclude(&exe)?;
                 println!("Added {exe} to the Mullvad split tunnel list.");

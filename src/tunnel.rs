@@ -29,6 +29,8 @@ const HANDSHAKE_RETRY: Duration = Duration::from_millis(500);
 /// Smaller than the MTU of all usual lines, minus the WireGuard header.
 const MTU: usize = 1280;
 static TUNNEL_INDEX: AtomicU32 = AtomicU32::new(1);
+/// The most time for one HTTPS request through the tunnel, connect included.
+const HTTPS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The encrypted UDP link to the relay.
 struct Link {
@@ -349,6 +351,50 @@ impl Tunnel {
         Sample::new(relay, self.handshake_ms, dns, idle.ms, loaded)
     }
 
+    /// One HTTPS request through the tunnel. `request` is a whole HTTP/1.0
+    /// request, so the server closes the connection after its reply. Returns
+    /// the whole reply: the status line, the headers and the body.
+    pub fn https(&mut self, tls: &Arc<ClientConfig>, host: &str, request: &[u8]) -> Res<Vec<u8>> {
+        let address = self
+            .lookup(host)
+            .1
+            .ok_or_else(|| format!("no address for {host} at the resolver of the relay"))?;
+        let mut connection = ClientConnection::new(tls.clone(), ServerName::try_from(host.to_owned())?)?;
+        let socket = self.tcp_open(address, 256 * 1024, 64 * 1024);
+        let result = self.exchange(socket, &mut connection, request);
+        self.tcp_close(socket);
+        result
+    }
+
+    /// Send `request` on an open TLS connection and read the reply up to its end.
+    fn exchange(&mut self, socket: SocketHandle, tls: &mut ClientConnection, request: &[u8]) -> Res<Vec<u8>> {
+        let start = Instant::now();
+        let mut sent = false;
+        let mut reply = Vec::new();
+        loop {
+            if start.elapsed() > HTTPS_TIMEOUT {
+                return Err("no complete reply through the tunnel".into());
+            }
+            self.pump();
+            let socket = self.sockets.get_mut::<tcp::Socket>(socket);
+            tls_receive(socket, tls)?;
+            if read_plain(tls, &mut reply)? {
+                // The server sent close_notify: the reply is complete.
+                return Ok(reply);
+            }
+            if !sent && !tls.is_handshaking() {
+                tls.writer().write_all(request)?;
+                sent = true;
+            }
+            tls_send(socket, tls)?;
+            // The server closed the TCP connection with no close_notify. The
+            // reply is used only if it has its whole body: see `key::http_reply`.
+            if sent && !socket.may_recv() && !socket.can_recv() {
+                return Ok(reply);
+            }
+        }
+    }
+
     /// The probes while `LOAD_STREAMS` downloads run, and the download speed in Mbps.
     /// `None` if the server refuses.
     fn loaded(&mut self, tls: &Arc<ClientConfig>, host: &str, path: &str) -> Option<(Vec<(usize, f64)>, f64)> {
@@ -470,6 +516,45 @@ impl Tunnel {
             None => {}
         }
     }
+}
+
+/// Give TLS all the bytes that arrived on the socket.
+fn tls_receive(socket: &mut tcp::Socket, tls: &mut ClientConnection) -> Res<()> {
+    while socket.can_recv() {
+        socket.recv(|data| {
+            let n = tls.read_tls(&mut &*data).unwrap_or(0);
+            (n, ())
+        })?;
+        tls.process_new_packets()?;
+    }
+    Ok(())
+}
+
+/// Add the plain bytes that TLS has to `reply`. True if the server ended the
+/// TLS session (close_notify).
+fn read_plain(tls: &mut ClientConnection, reply: &mut Vec<u8>) -> Res<bool> {
+    let mut plain = [0u8; 16 * 1024];
+    loop {
+        match tls.reader().read(&mut plain) {
+            Ok(0) => return Ok(true),
+            Ok(n) => reply.extend_from_slice(&plain[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Send what TLS has to send. The request is small, so it fits in the send
+/// buffer of the socket.
+fn tls_send(socket: &mut tcp::Socket, tls: &mut ClientConnection) -> Res<()> {
+    while tls.wants_write() && socket.can_send() {
+        let mut record = Vec::new();
+        tls.write_tls(&mut record)?;
+        if socket.send_slice(&record)? < record.len() {
+            return Err("the request does not fit in the send buffer of the tunnel".into());
+        }
+    }
+    Ok(())
 }
 
 /// The probes of one load test: TCP connects, one at a time.
