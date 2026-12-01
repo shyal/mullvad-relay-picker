@@ -12,14 +12,14 @@ name: Release
 # runner. (--signer-workflow would not: gh matches it as a regex anchored only
 # at the start, so a workflow file release.yml-test.yml passes it too.)
 #
-# With the secrets of a Developer ID in the environment `release` (see the
-# README, "Release"), the app is signed with it and notarized by Apple, so
+# With the secrets of a Developer ID in the environment `release` (see
+# docs/development.md, "Releases"), the app is signed with it and notarized by Apple, so
 # macOS opens it with no xattr step. With no such secrets, it is signed ad hoc,
 # as before. The secrets are those of the environment, which lets only tags v*
 # deploy to it, so a run on another branch or tag does not get them. That rule
 # limits the tag, not the commit: anyone who can push a tag v* can push one on
 # a commit with a changed workflow, unless a tag ruleset or required reviewers
-# of the environment stop it (see the README).
+# of the environment stop it (see docs/development.md).
 #
 # Two jobs, each on its own new VM. The job `build` compiles the Rust program
 # with cargo, which runs the build scripts and proc-macros of every
@@ -90,7 +90,7 @@ jobs:
     # Notarization waits up to an hour (build.sh); the build takes some minutes.
     timeout-minutes: 90
     # The job gets the secrets of this environment. If it does not exist, GitHub
-    # makes it with no rules on the first run: make it first (see the README).
+    # makes it with no rules on the first run: make it first (see docs/development.md).
     environment: release
     # contents: the release. id-token and attestations: the build provenance attestation.
     permissions:
@@ -196,12 +196,12 @@ jobs:
           if [ "$DEVELOPER_ID" = true ]; then
             signed="The app is signed with a Developer ID and notarized by Apple."
           else
-            signed='The app is signed ad hoc and not notarized: see the README for its first start.'
+            signed="The app is signed ad hoc and not notarized: for its first start, see https://github.com/$GITHUB_REPOSITORY/blob/main/docs/install.md#macos-app-download."
           fi
           notes=$(printf '%s\n\n%s\n\n%s\n%s\n%s\n%s\n%s\n' \
             "$signed" \
             "SHA-256 of \`$ZIP\`: \`$sha\`" \
-            'Check the download before you unzip it, in the folder with the zip, its .sha256 and its .sigstore.json (see the README, "macOS app (download)"):' \
+            "Check the download before you unzip it, in the folder with the zip, its .sha256 and its .sigstore.json (see https://github.com/$GITHUB_REPOSITORY/blob/main/docs/install.md#macos-app-download):" \
             '```' \
             "shasum -a 256 -c $ZIP.sha256" \
             "gh attestation verify $ZIP --bundle $ZIP.sigstore.json -R $GITHUB_REPOSITORY --cert-identity https://github.com/$GITHUB_WORKFLOW_REF --source-ref $GITHUB_REF --deny-self-hosted-runners" \

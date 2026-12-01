@@ -1,0 +1,83 @@
+# Files
+
+## The key
+
+- `~/.config/mullvad-relay-picker/key.json` holds the program's key.
+- `~/.config/mullvad-relay-picker/key.json.new` holds a new device's private
+  key while `setup` adds it. If Mullvad's reply is lost or it returns a
+  server error (5xx), the file stays until the next `setup`. If Mullvad
+  rejects the device (4xx), it's deleted straight away.
+- `~/.config/mullvad-relay-picker/key.json.removed` is an old key whose
+  device was removed before adding the new one failed. The key no longer
+  works, so you can delete the file.
+
+## Test results
+
+Every full test is saved in
+`~/.local/share/mullvad-relay-picker/samples.jsonl`. The fields are explained
+in [How a relay is tested](how-it-works.md#how-a-relay-is-tested), apart from
+these two, which help explain a low download speed.
+
+### `load`
+
+What the downloads actually got. Tests from older versions don't have it.
+
+- `hosts`: the servers that sent the file. One for a test through a relay,
+  one or both for your direct connection.
+- `stream_bytes`: how many bytes each download got in the timed part of the
+  test. That's about 5 seconds, though on the direct connection it can run
+  up to about 2 seconds over, since the time is only checked between probes.
+  The speed is these bytes divided by the actual time. Response headers
+  aren't counted.
+- `ended`: how many downloads reached the end of the file before the test
+  finished (including the first, untimed second), either because the whole
+  file arrived or because the server closed the connection. Downloads that
+  timed out don't count. Through a relay, each download fetches the file only
+  once, so any download that ended may have made the speed look lower than
+  it is.
+- `other_mbps`: only there when a slow run was repeated and the repeat
+  got a result. It's the speed of the run that wasn't kept.
+
+A test through a relay has no `load` when neither file gave a result. For
+each file, that's because the DNS lookup failed, the server refused a
+download (any status other than 200, even if other downloads got a 200),
+a download hit an HTTPS error, no download got a complete 200 response
+before the test ended (it couldn't connect, the TLS handshake failed, or the
+headers never fully arrived), or the program was paused during the test. A
+test of your direct connection has no `load` when no download got a response
+(anything from 400 up counts as no response).
+
+### `skipped`
+
+Through a relay, the test downloads a second file if the first gives no
+result. When that happens, the test has `skipped`, listing each file that
+gave no result as `"host: reason"`. Only the first run of each file is
+listed, not the repeat of a slow run. The reasons are:
+
+- `"lookup failed"`: the relay's resolver didn't return an address for the
+  server.
+- a status other than 200, such as `"speed.cloudflare.com: status 429"`
+  (that server limits how much one IP address can download): the server
+  refused one of the downloads, even if the others got a 200. Testing that
+  file stops immediately.
+- `"TLS error"`: one of the downloads hit an HTTPS error. Testing that file
+  stops immediately too. These two are the only things that stop it early. A
+  download that gets no response (it can't connect, or the server sends
+  nothing), or that the server cuts off partway, just shows up as a small
+  number in `stream_bytes`, and the file still has a result if another
+  download got a 200.
+- `"no reply"`: no download got a complete 200 response before the test
+  ended. It couldn't connect, the TLS handshake failed, or the headers never
+  fully arrived.
+- `"no warm-up"` or `"no probe result"`: the test ended before the first
+  second was up, or before a round trip finished while the downloads ran.
+  The test always runs its full 6 seconds unless a bad status or a TLS error
+  stops it, so these only happen if the program was paused during the test.
+- `"not a valid host name"`: can't happen with the two files this version
+  uses.
+- `"TLS setup failed"`: shouldn't happen. It would mean the system couldn't
+  provide random bytes.
+
+## The relay list
+
+The program reads the relay list the Mullvad app keeps on disk.
