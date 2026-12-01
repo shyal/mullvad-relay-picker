@@ -2,8 +2,8 @@
 //
 // In the bar: a small graph of the recent small tests of the current relay, one
 // bar for each 6 minutes of the last 2 hours, and next to it the city code of
-// the relay above its newest small-test time. A red bar is a test with no
-// handshake. On a click: the current relay with its newest time, a chart of its
+// the relay above its newest small-test time and the download speed of its
+// newest full test. A red bar is a test with no handshake. On a click: the current relay with its newest time, a chart of its
 // recent small tests, the best relays as bars, the last relay change, and a
 // link to the full history page.
 //
@@ -39,6 +39,9 @@ let bestRows = 8
 /// A relay below this part of the median download speed is not in the list of
 /// best relays. The mullvad-relay-picker program uses the same rule when it selects a relay.
 let minDownRatio = 0.5
+/// The speed in the bar is dim when its full test is older than this many seconds.
+/// A relay gets a full test only when the job compares it with another relay.
+let staleSpeedSeconds = 6.0 * 3600
 
 // MARK: - Data
 
@@ -112,6 +115,11 @@ struct History {
             .map { ($0.at, $0.kind == "light" ? $0.ms : nil) }
     }
 
+    /// The newest full test of one relay, failed or not. `nil` if it has none.
+    func newestFullTest(of relay: String) -> FullTest? {
+        tests.filter { $0.relay == relay }.max { $0.at < $1.at }
+    }
+
     /// The countries of the location set in Mullvad. Empty if it is not known.
     var mullvadCountries: [String] {
         guard let location = mullvadLocation else { return [] }
@@ -175,8 +183,8 @@ func whole(_ value: Double) -> String {
     value.isFinite ? String(Int(value.rounded())) : "-"
 }
 
-func ago(_ at: Double) -> String {
-    let s = Date().timeIntervalSince1970 - at
+func ago(_ at: Double, now: Double = Date().timeIntervalSince1970) -> String {
+    let s = now - at
     if s < 90 { return "now" }
     if s < 5400 { return "\(Int((s / 60).rounded())) min ago" }
     if s < 129600 { return "\(Int((s / 3600).rounded())) h ago" }
@@ -285,13 +293,56 @@ func buckets(_ points: [(at: Double, ms: Double?)], from: Double, to: Double, co
     return out
 }
 
-/// The picture in the menu bar: the graph, then two short lines of text.
-func barImage(graph: [Bucket], top: String, bottom: String) -> NSImage {
-    let barWidth = 2.0, gap = 1.0, graphHeight = 14.0, floorY = 4.0
+/// The download speed in the bar, from the newest full test of the current relay.
+enum Speed: Equatable {
+    /// The relay has no full test.
+    case none
+    /// The newest full test gave this speed. `stale`: it is older than `staleSpeedSeconds`.
+    case mbps(Double, stale: Bool)
+    /// The newest full test failed.
+    case failed
+
+    var text: String {
+        switch self {
+        case .none: return "- Mbps"
+        case .mbps(let v, _): return "\(whole(v)) Mbps"
+        case .failed: return "failed"
+        }
+    }
+
+    /// Resolved when the bar draws, so it agrees with a light or a dark bar.
+    var color: NSColor {
+        switch self {
+        case .none, .mbps(_, stale: true): return .secondaryLabelColor
+        case .mbps: return .labelColor
+        case .failed: return .systemRed
+        }
+    }
+}
+
+/// What the bar shows: the graph, the city code, the newest small test, and the
+/// speed (`nil`: no speed, e.g. with the VPN off). `label` is the same as text,
+/// for the tooltip and VoiceOver.
+struct BarContent {
+    var graph: [Bucket]
+    var top: String
+    var bottom: String
+    var speed: Speed?
+    var label: String
+}
+
+/// The picture in the menu bar: the graph, then two short lines of text. The
+/// speed is on the bottom line, after the small test.
+func barImage(_ content: BarContent) -> NSImage {
+    let graph = content.graph, top = content.top, bottom = content.bottom
+    let barWidth = 2.0, gap = 1.0, graphHeight = 14.0, floorY = 4.0, speedGap = 5.0
     let graphWidth = Double(graph.count) * (barWidth + gap) - gap
     let topInk: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9, weight: .semibold), .foregroundColor: NSColor.labelColor]
-    let bottomInk: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular), .foregroundColor: NSColor.labelColor]
-    let textWidth = ceil(max((top as NSString).size(withAttributes: topInk).width, (bottom as NSString).size(withAttributes: bottomInk).width))
+    let bottomFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+    let bottomInk: [NSAttributedString.Key: Any] = [.font: bottomFont, .foregroundColor: NSColor.labelColor]
+    let bottomWidth = (bottom as NSString).size(withAttributes: bottomInk).width
+    let speedWidth = content.speed.map { speedGap + ($0.text as NSString).size(withAttributes: [.font: bottomFont]).width } ?? 0
+    let textWidth = ceil(max((top as NSString).size(withAttributes: topInk).width, bottomWidth + speedWidth))
     let size = NSSize(width: graphWidth + 5 + textWidth, height: 22)
     // The handler runs when the bar draws the picture, so the colors agree with a light or a dark bar.
     return NSImage(size: size, flipped: false) { _ in
@@ -309,6 +360,10 @@ func barImage(graph: [Bucket], top: String, bottom: String) -> NSImage {
         }
         (top as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 10.5), withAttributes: topInk)
         (bottom as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 0.5), withAttributes: bottomInk)
+        if let speed = content.speed {
+            (speed.text as NSString).draw(at: NSPoint(x: graphWidth + 5 + bottomWidth + speedGap, y: 0.5),
+                                          withAttributes: [.font: bottomFont, .foregroundColor: speed.color])
+        }
         return true
     }
 }
@@ -548,16 +603,28 @@ final class Job {
 
 // MARK: - App
 
-/// The top and the bottom line of the text in the bar, and the graph next to them.
-func barContent(_ history: History?, problem: String?) -> (graph: [Bucket], top: String, bottom: String) {
+/// The text in the bar and the graph next to it.
+func barContent(_ history: History?, problem: String?, now: Double = Date().timeIntervalSince1970) -> BarContent {
     let none = [Bucket](repeating: .empty, count: barBuckets)
-    guard problem == nil, let h = history else { return (none, "VPN", "?") }
-    guard let relay = h.connected else { return (none, "VPN", "off") }
-    let now = Date().timeIntervalSince1970
+    guard problem == nil, let h = history else { return BarContent(graph: none, top: "VPN", bottom: "?", speed: nil, label: "VPN ?") }
+    guard let relay = h.connected else { return BarContent(graph: none, top: "VPN", bottom: "off", speed: nil, label: "VPN off") }
     let graph = buckets(h.smallTests(of: relay, since: now - chartSeconds), from: now - chartSeconds, to: now, count: barBuckets)
     let newest = h.smallTests(of: relay, since: 0).last
-    if let newest = newest, let ms = newest.ms { return (graph, cityCode(relay), "\(whole(ms)) ms") }
-    return (graph, cityCode(relay), newest != nil ? "no answer" : "-")
+    let bottom = newest.map { $0.ms.map { "\(whole($0)) ms" } ?? "no answer" } ?? "-"
+    let full = h.newestFullTest(of: relay)
+    let speed: Speed
+    let said: String
+    if let full = full, full.failed {
+        speed = .failed
+        said = "the full test \(ago(full.at, now: now)) failed"
+    } else if let full = full {
+        speed = .mbps(full.mbps, stale: now - full.at > staleSpeedSeconds)
+        said = "\(speed.text) in the full test \(ago(full.at, now: now))"
+    } else {
+        speed = .none
+        said = "no full test yet"
+    }
+    return BarContent(graph: graph, top: cityCode(relay), bottom: bottom, speed: speed, label: "\(cityCode(relay)) \(bottom), \(said)")
 }
 
 /// The rows of the menu above "Open the full history".
@@ -719,9 +786,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The picture in the bar. VoiceOver and the tooltip get the same data as text.
     func showBar() {
         let content = barContent(history, problem: problem)
-        item.button?.image = barImage(graph: content.graph, top: content.top, bottom: content.bottom)
-        item.button?.toolTip = "\(content.top) \(content.bottom)"
-        item.button?.setAccessibilityLabel("\(content.top) \(content.bottom)")
+        item.button?.image = barImage(content)
+        item.button?.toolTip = content.label
+        item.button?.setAccessibilityLabel(content.label)
     }
 
     @objc func openPage() {
@@ -838,6 +905,7 @@ if CommandLine.arguments.contains("--dump") {
     let h = readHistory()
     let now = Date().timeIntervalSince1970
     print("current: \(h.current ?? "none") | connected: \(h.connected != nil)")
+    print("bar: \(barContent(h, problem: nil, now: now).label)")
     if let relay = h.current {
         let small = h.smallTests(of: relay, since: now - chartSeconds)
         print("small tests, last 2 h: \(small.count), no handshake: \(small.filter { $0.ms == nil }.count), newest: \(small.last?.ms.map(whole) ?? "-") ms")
@@ -906,7 +974,7 @@ if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < Com
         page.cacheDisplay(in: page.bounds, to: pageRep)
 
         let content = barContent(h, problem: nil)
-        let picture = barImage(graph: content.graph, top: content.top, bottom: content.bottom)
+        let picture = barImage(content)
         let barHeight: CGFloat = 24
         let size = NSSize(width: 470, height: barHeight + 6 + page.frame.height + 44)
         let rep = bitmap(size)
