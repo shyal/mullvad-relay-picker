@@ -39,7 +39,8 @@ struct Cli {
 
 #[derive(clap::Args)]
 struct ScanArgs {
-    /// Countries, cities or relays, for example: sg hkg jp-tyo-wg-001. Default: all relays
+    /// Countries, cities or relays, for example: sg hkg jp-tyo-wg-001, or all.
+    /// Default: the country set in Mullvad
     locations: Vec<String>,
     /// Number of relays with the fastest ping that get the full test
     #[arg(long, default_value_t = 10)]
@@ -68,12 +69,21 @@ enum Cmd {
         /// The port on 127.0.0.1
         #[arg(long, default_value_t = 8765)]
         port: u16,
+        /// The --countries of the watch that runs, for the pool in data.json.
+        /// The menu bar app shows the best relays of that pool; the page does not use it.
+        /// Default: the country set in Mullvad
+        #[arg(long, value_delimiter = ',')]
+        countries: Vec<String>,
     },
     /// Continue to test relays, one small test at each interval, and change to a better relay
     Watch {
         /// Seconds between tests. Each test is one WireGuard handshake
         #[arg(long, default_value_t = 120)]
         interval: u64,
+        /// The countries to select relays from, for example se,ch, or all.
+        /// Default: the country set in Mullvad
+        #[arg(long, value_delimiter = ',')]
+        countries: Vec<String>,
         /// Show each decision, but do not change the relay of Mullvad
         #[arg(long)]
         dry_run: bool,
@@ -90,6 +100,10 @@ struct RunArgs {
     /// The port of the history page on 127.0.0.1
     #[arg(long, default_value_t = 8765)]
     port: u16,
+    /// The countries to select relays from, for example se,ch, or all.
+    /// Default: the country set in Mullvad
+    #[arg(long, value_delimiter = ',')]
+    countries: Vec<String>,
     /// Show each decision, but do not change the relay of Mullvad
     #[arg(long)]
     dry_run: bool,
@@ -127,7 +141,7 @@ fn run(command: Cmd) -> Res<()> {
             println!("Setup is complete.");
         }
         Cmd::Scan(args) => {
-            scan(&relays, &args)?;
+            scan(&relays, &args, &args.locations)?;
         }
         Cmd::Test => {
             let sample = match mullvad::connected_relay()? {
@@ -149,8 +163,18 @@ fn run(command: Cmd) -> Res<()> {
             rows.sort_by(|a, b| a.score().total_cmp(&b.score()));
             print_table(&relays, &rows, true);
         }
-        Cmd::Ui { port } => ui::serve(ui::listen(port)?, &relays),
-        Cmd::Watch { interval, dry_run } => watch(&relays, Duration::from_secs(interval), dry_run)?,
+        Cmd::Ui { port, countries } => {
+            let countries = known_locations(&relays, countries);
+            ui::serve(ui::listen(port)?, &relays, &countries)
+        }
+        Cmd::Watch {
+            interval,
+            countries,
+            dry_run,
+        } => {
+            let countries = known_locations(&relays, countries);
+            watch(&relays, Duration::from_secs(interval), countries, dry_run)?
+        }
         Cmd::Run(args) => run_both(&relays, &args)?,
     }
     Ok(())
@@ -163,11 +187,17 @@ fn run_both(relays: &Relays, args: &RunArgs) -> Res<()> {
     }
     // The port is taken first: if a different process has it, this is an error at the start.
     let listener = ui::listen(args.port)?;
+    let countries = known_locations(relays, args.countries.clone());
     std::thread::scope(|scope| {
-        scope.spawn(|| ui::serve(listener, relays));
+        scope.spawn(|| ui::serve(listener, relays, &countries));
         // The loop returns only with an error from its start, for example no key.
         // The page has no end, so the process stops here.
-        if let Err(e) = watch(relays, Duration::from_secs(args.interval), args.dry_run) {
+        if let Err(e) = watch(
+            relays,
+            Duration::from_secs(args.interval),
+            countries.clone(),
+            args.dry_run,
+        ) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
@@ -223,39 +253,115 @@ fn by_ping<'a>(pool: &[&'a Relay]) -> Vec<&'a Relay> {
     reached.into_iter().map(|(relay, _)| relay).collect()
 }
 
-/// Step 1: ping all relays.
+/// The relays that `scan` and `watch` can select, and a name for them. These are
+/// the relays in `locations`, or with no locations, the relays in the country set
+/// in Mullvad, or in the locations given to an earlier `scan`. The provider and ownership settings of Mullvad apply too. Thus a
+/// change of relay never leaves the country of the user without their consent.
+fn pool<'a>(relays: &'a Relays, locations: &[String]) -> Res<(Vec<&'a Relay>, String)> {
+    pool_from(relays, locations, &mullvad::constraints()?)
+}
+
+fn pool_from<'a>(
+    relays: &'a Relays,
+    locations: &[String],
+    constraints: &mullvad::Constraints,
+) -> Res<(Vec<&'a Relay>, String)> {
+    use mullvad::Location;
+    let mullvad_country: Vec<String> = match &constraints.location {
+        Location::Country(country) | Location::Lost(country) => vec![country.clone()],
+        _ => Vec::new(),
+    };
+    let (filters, name) = match &constraints.location {
+        _ if !locations.is_empty() => (locations, locations.join(", ")),
+        Location::Country(country) => (&mullvad_country[..], format!("{country}, the country set in Mullvad")),
+        // An earlier version of this program set a relay, and the setting from
+        // before is not known. The pool is the country of that relay: a change
+        // never goes to a country where the VPN did not exit at the update.
+        Location::Lost(country) => (
+            &mullvad_country[..],
+            format!("{country}, the country of the relay of an earlier version: the location setting from before is not known"),
+        ),
+        Location::Any => (
+            &mullvad_country[..],
+            "all countries: Mullvad is set to any location".to_owned(),
+        ),
+        Location::Chosen(chosen) => (&chosen[..], format!("{}, given to scan", chosen.join(", "))),
+        Location::Unknown(location) => {
+            return Err(format!(
+                "the location \"{location}\" of Mullvad is not known here: give the countries with --countries"
+            )
+            .into())
+        }
+    };
+    let pool: Vec<&Relay> = relays
+        .matching(filters)?
+        .into_iter()
+        .filter(|r| constraints.providers.as_ref().is_none_or(|p| p.contains(&r.provider)))
+        .filter(|r| constraints.owned.is_none_or(|owned| r.owned == owned))
+        .collect();
+    if pool.is_empty() {
+        return Err(format!("no relay in {name} has the provider and ownership set in Mullvad").into());
+    }
+    Ok((pool, name))
+}
+
+/// In pools with fewer relays than this, one answer is enough for the network
+/// check: there, one relay that drops the ping is already half of them.
+const MIN_CHECKED_POOL: usize = 4;
+
+/// The network check of a ping: at least half of the pool answered.
+/// In a small pool, at least one relay. See `MIN_CHECKED_POOL`.
+fn healthy(answered: usize, pool: usize) -> bool {
+    answered > 0 && (pool < MIN_CHECKED_POOL || answered * 2 >= pool)
+}
+
+/// Step 1: ping the relays of the pool. See `pool`.
 /// Step 2: the relays with the fastest ping get the full test, each in its own tunnel.
 /// Step 3: Mullvad gets the relay with the best score.
-/// Returns the hostname of that relay.
-fn scan(relays: &Relays, args: &ScanArgs) -> Res<String> {
+/// Returns the hostname of that relay. `chosen`: the locations that the user gave
+/// `scan`. They stay the pool after this scan: see `mullvad::select`.
+fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
     let key = key::load()?;
     check_path()?;
     let current = mullvad::connected_relay()?;
 
-    let pool = relays.matching(&args.locations)?;
-    println!("Ping {} relays ...", pool.len());
+    let (pool, name) = pool(relays, &args.locations)?;
+    println!("Ping {} relays in {name} ...", pool.len());
     let mut reached = by_ping(&pool);
     println!("{} relays answered.", reached.len());
     if reached.is_empty() {
         return Err("no relay answered the ping: there is no internet".into());
     }
-    // With few answers, the nearest relays are possibly not in the list.
-    for _ in 0..2 {
-        if reached.len() * 2 >= pool.len() {
-            break;
+    let mut candidates: Vec<&Relay> = if pool.len() <= args.relays {
+        // Each relay gets the full test: the ping only gives the order, and a
+        // relay that drops the ping is tested also.
+        let mut all = reached.clone();
+        all.extend(
+            pool.iter()
+                .filter(|r| !reached.iter().any(|a| a.hostname == r.hostname)),
+        );
+        all
+    } else {
+        // With few answers, the nearest relays are possibly not in the list.
+        for _ in 0..2 {
+            if healthy(reached.len(), pool.len()) {
+                break;
+            }
+            println!("Less than half answered. Ping again in 10 s ...");
+            std::thread::sleep(Duration::from_secs(10));
+            reached = by_ping(&pool);
+            println!("{} relays answered.", reached.len());
         }
-        println!("Less than half answered. Ping again in 10 s ...");
-        std::thread::sleep(Duration::from_secs(10));
-        reached = by_ping(&pool);
-        println!("{} relays answered.", reached.len());
-    }
-    if reached.len() * 2 < pool.len() {
-        return Err("less than half of the relays answered the ping; the network is not stable".into());
-    }
-    let mut candidates: Vec<&Relay> = reached.into_iter().take(args.relays).collect();
-    // The current relay is always tested, to compare.
+        if !healthy(reached.len(), pool.len()) {
+            return Err("less than half of the relays answered the ping; the network is not stable".into());
+        }
+        reached.into_iter().take(args.relays).collect()
+    };
+    // The current relay is always tested, to compare, if it is in the pool:
+    // Mullvad gets a relay of the pool only, so a test outside it is of no use.
     if let Some(relay) = current.as_deref().and_then(|h| relays.get(h)) {
-        if !candidates.iter().any(|r| r.hostname == relay.hostname) {
+        if pool.iter().any(|r| r.hostname == relay.hostname) && !candidates.iter().any(|r| r.hostname == relay.hostname)
+        {
             candidates.push(relay);
         }
     }
@@ -283,16 +389,17 @@ fn scan(relays: &Relays, args: &ScanArgs) -> Res<String> {
         }
     }
 
-    let best = best(&samples).ok_or("no relay gave a measurement")?;
+    let best = best(&samples).ok_or("no relay of the pool gave a measurement")?;
 
     let place = format!("{} ({})", best.relay, relays.city(&best.relay));
     if args.dry_run {
         println!("\nFastest: {place}. Mullvad is not changed.");
     } else if mullvad::selected_relay()?.as_deref() == Some(&best.relay) {
+        mullvad::keep(&best.relay, chosen)?;
         println!("\nFastest: {place}. Mullvad uses it already.");
     } else {
         let from = mullvad::selected_relay()?;
-        mullvad::select(&best.relay)?;
+        mullvad::select(&best.relay, chosen)?;
         store::event(
             &best.relay,
             store::Event::Change {
@@ -354,7 +461,9 @@ fn light(key: &key::Key, relay: &Relay, relays: &Relays) -> Option<f64> {
 /// tested relays grows slowly. A relay that is better than the current relay
 /// in the small test gets the full test, together with the current relay.
 /// Mullvad changes to it only if it is better there also.
-fn watch(relays: &Relays, interval: Duration, dry_run: bool) -> Res<()> {
+/// `countries` have an active relay each: see `known_locations`. The pool itself is
+/// read at each test, because the user can change the settings of Mullvad at any time.
+fn watch(relays: &Relays, interval: Duration, countries: Vec<String>, dry_run: bool) -> Res<()> {
     if dry_run && mullvad::connected_relay()?.or(mullvad::selected_relay()?).is_none() {
         return Err("with --dry-run, select a relay first: mullvad relay set location <relay>".into());
     }
@@ -368,12 +477,15 @@ fn watch(relays: &Relays, interval: Duration, dry_run: bool) -> Res<()> {
         key: key::load()?,
         tls: tunnel::tls_config(),
         dry_run,
+        countries,
+        pool: Vec::new(),
         ping_order: Vec::new(),
         pinged_at: None,
         results,
         refused: HashMap::new(),
         test_current: true,
         connected: None,
+        left_alone: None,
     };
     loop {
         // An error, for example no internet, does not stop the loop.
@@ -385,8 +497,52 @@ fn watch(relays: &Relays, interval: Duration, dry_run: bool) -> Res<()> {
     }
 }
 
+/// The locations that have an active relay. The others are left out with a log
+/// line: a country that the menu bar app saved can have no relay later, and the
+/// job must still start. With none left, the pool is the country set in Mullvad.
+fn known_locations(relays: &Relays, locations: Vec<String>) -> Vec<String> {
+    let (known, unknown): (Vec<String>, Vec<String>) = locations
+        .into_iter()
+        .partition(|l| relays.matching(std::slice::from_ref(l)).is_ok());
+    if !unknown.is_empty() {
+        let rest = if known.is_empty() {
+            "the country set in Mullvad".to_owned()
+        } else {
+            known.join(", ")
+        };
+        log(format!("no relay in {}: the pool is {rest}", unknown.join(", ")));
+    }
+    known
+}
+
 fn log(text: String) {
     println!("{} {text}", chrono::Local::now().format("%H:%M:%S"));
+}
+
+/// What `watch` does with a current relay that is not in the pool.
+#[derive(Debug, PartialEq)]
+enum Outside {
+    /// The relay is in the pool, or there is no pool: the normal tests.
+    No,
+    /// The user selected the relay by hand in Mullvad: it stays, untested.
+    LeftAlone,
+    /// Mullvad picked the relay for a country, a city or any location, or this
+    /// program set it: the next relay of the pool that works replaces it, better or not.
+    Replace,
+}
+
+/// A relay is outside the pool, for example, after the user removed its country.
+/// `setting`: the relay set in Mullvad, `None` if the setting is a country, a
+/// city or any location. Then Mullvad picked the relay, not the user. `saved`:
+/// see `mullvad::saved`.
+fn outside_pool(pool: &[&Relay], current: &str, setting: Option<&str>, saved: Option<&(String, String)>) -> Outside {
+    if pool.is_empty() || pool.iter().any(|r| r.hostname == current) {
+        return Outside::No;
+    }
+    match setting {
+        Some(hostname) if !mullvad::set_by_this_program(saved, hostname) => Outside::LeftAlone,
+        _ => Outside::Replace,
+    }
 }
 
 /// The state of the `watch` loop between two tests.
@@ -395,7 +551,11 @@ struct Watch<'a> {
     key: key::Key,
     tls: std::sync::Arc<rustls::ClientConfig>,
     dry_run: bool,
-    /// The relays that answered the last ping, fastest first.
+    /// The countries of `--countries`. Empty: the country set in Mullvad.
+    countries: Vec<String>,
+    /// The relays that `watch` can change to. See `pool`.
+    pool: Vec<&'a Relay>,
+    /// The relays of the pool that answered the last ping, fastest first.
     ping_order: Vec<&'a Relay>,
     pinged_at: Option<Instant>,
     /// The newest small-test result of each tested relay.
@@ -405,6 +565,9 @@ struct Watch<'a> {
     test_current: bool,
     /// The relay that Mullvad was connected to at the last path check.
     connected: Option<Option<String>>,
+    /// A relay outside the pool that `watch` does not change, and has said so in
+    /// the log: one the user selected by hand, or with --dry-run, one it showed a change for.
+    left_alone: Option<String>,
 }
 
 impl<'r> Watch<'r> {
@@ -416,61 +579,116 @@ impl<'r> Watch<'r> {
             check_path()?;
             self.connected = Some(now_connected.clone());
         }
-        self.refresh_ping_order()?;
+        match self.refresh_pool() {
+            Ok(true) => {}
+            // The network is not stable: a test now can make a good relay look bad.
+            Ok(false) => return Ok(()),
+            Err(e) => {
+                // For example Mullvad is set to a custom list. The old pool can be
+                // one the user no longer wants: test the current relay only.
+                log(format!("no pool ({e}): the current relay only is tested"));
+                self.pool.clear();
+                self.ping_order.clear();
+                self.pinged_at = None;
+            }
+        }
 
-        let selected = now_connected.or(mullvad::selected_relay()?);
+        let setting = mullvad::selected_relay()?;
+        let selected = now_connected.or(setting.clone());
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
             // Mullvad is set to a city or a country: start from a scan.
             log("no relay is selected: scan".into());
             scan(
                 relays,
                 &ScanArgs {
-                    locations: vec![],
+                    locations: self.countries.clone(),
                     relays: 10,
                     dry_run: self.dry_run,
                 },
+                &[],
             )?;
             return Ok(());
         };
 
-        let target = if self.test_current {
+        let saved = mullvad::saved();
+        let outside = match outside_pool(&self.pool, &current.hostname, setting.as_deref(), saved.as_ref()) {
+            Outside::No => false,
+            Outside::LeftAlone => {
+                if self.left_alone.as_deref() != Some(&current.hostname) {
+                    log(format!(
+                        "{} is not in the pool, and it was selected by hand in Mullvad: no change while Mullvad has it",
+                        current.hostname
+                    ));
+                    self.left_alone = Some(current.hostname.clone());
+                }
+                return Ok(());
+            }
+            // With --dry-run, the change was in the log already.
+            Outside::Replace if self.dry_run && self.left_alone.as_deref() == Some(&current.hostname) => return Ok(()),
+            Outside::Replace => {
+                log(format!(
+                    "{} is not in the pool: change to a relay of the pool",
+                    current.hostname
+                ));
+                true
+            }
+        };
+        let target = if self.test_current && !outside {
             current
         } else {
             self.other(current).unwrap_or(current)
         };
         self.test_current = !self.test_current;
 
-        let result = self.small_test(target, current);
+        let measured = self.small_test(target, current);
+        let result = measured.unwrap_or(no_answer_ms());
         let current_result = self.results.get(&current.hostname).copied().unwrap_or(no_answer_ms());
         if target.hostname == current.hostname
-            || result >= SWITCH_RATIO * current_result
+            || measured.is_none()
+            || (!outside && result >= SWITCH_RATIO * current_result)
             || self.refused.contains_key(&target.hostname)
         {
             return Ok(());
         }
-        self.full_test_and_change(target, current)
+        self.full_test_and_change(target, current, outside)
     }
 
-    /// Ping all relays again if the last ping is older than `REFRESH`.
-    fn refresh_ping_order(&mut self) -> Res<()> {
-        if self.pinged_at.is_some_and(|at| at.elapsed() <= REFRESH) {
-            return Ok(());
+    /// Read the pool again: the user can change the settings of Mullvad at any
+    /// time. Ping its relays if the pool changed or the last ping is older than `REFRESH`.
+    /// Returns false if that ping showed a network that is not stable.
+    fn refresh_pool(&mut self) -> Res<bool> {
+        let (pool, name) = pool(self.relays, &self.countries)?;
+        let same = |a: &[&Relay], b: &[&Relay]| a.iter().map(|r| &r.hostname).eq(b.iter().map(|r| &r.hostname));
+        if same(&pool, &self.pool) && self.pinged_at.is_some_and(|at| at.elapsed() <= REFRESH) {
+            return Ok(true);
         }
-        let all: Vec<&'r Relay> = self.relays.relays.iter().collect();
-        let order = by_ping(&all);
-        log(format!("ping: {} relays answered", order.len()));
-        if order.len() * 2 < all.len() {
-            return Err("less than half of the relays answered the ping".into());
+        if !same(&pool, &self.pool) {
+            log(format!("pool: {} relays in {name}", pool.len()));
+            self.pool = pool;
+            self.pinged_at = None;
+            // If the ping below fails, the old order is kept: only its relays
+            // that are in the new pool.
+            let pool = &self.pool;
+            self.ping_order
+                .retain(|r| pool.iter().any(|p| p.hostname == r.hostname));
+        }
+        let order = by_ping(&self.pool);
+        log(format!("ping: {} of {} relays answered", order.len(), self.pool.len()));
+        if !healthy(order.len(), self.pool.len()) {
+            // The network is not stable: keep the old order, test nothing, and
+            // ping again at the next step.
+            log("less than half of the relays answered the ping: no test".into());
+            return Ok(false);
         }
         self.ping_order = order;
         self.pinged_at = Some(Instant::now());
         self.refused.clear();
-        Ok(())
+        Ok(true)
     }
 
     /// The small test of `target`. The result goes to the history, to the
-    /// table of results and to the log. Returns the result in ms.
-    fn small_test(&mut self, target: &Relay, current: &Relay) -> f64 {
+    /// table of results and to the log. Returns the result in ms, `None` if there is no handshake.
+    fn small_test(&mut self, target: &Relay, current: &Relay) -> Option<f64> {
         let measured = light(&self.key, target, self.relays);
         store::event(
             &target.hostname,
@@ -483,18 +701,25 @@ impl<'r> Watch<'r> {
         } else {
             "other"
         };
+        let tested = self
+            .pool
+            .iter()
+            .filter(|r| self.results.contains_key(&r.hostname))
+            .count();
         log(format!(
-            "{:<16} {:<14} {result:>5.0} ms  {role}, {} relays tested",
+            "{:<16} {:<14} {result:>5.0} ms  {role}, {tested} of {} relays in the pool tested",
             target.hostname,
             self.relays.city(&target.hostname),
-            self.results.len()
+            self.pool.len()
         ));
-        result
+        measured
     }
 
     /// The full test of `target` and of the current relay decides. Mullvad
-    /// changes to `target` only if it is better there also.
-    fn full_test_and_change(&mut self, target: &Relay, current: &Relay) -> Res<()> {
+    /// changes to `target` only if it is better there also, or, with `outside`
+    /// (the current relay is not in the pool), if the full test of `target` works:
+    /// then the current relay gets no full test.
+    fn full_test_and_change(&mut self, target: &Relay, current: &Relay, outside: bool) -> Res<()> {
         let relays = self.relays;
         let full = |relay: &Relay| {
             let sample = Tunnel::open(&self.key, relay, relays.dns)
@@ -503,7 +728,9 @@ impl<'r> Watch<'r> {
             let _ = store::append(&sample);
             Some(sample)
         };
-        let better = match (full(target), full(current)) {
+        let new = full(target);
+        let better = match (new, if outside { None } else { full(current) }) {
+            (Some(_), _) if outside => true,
             (Some(new), Some(old)) => {
                 log(format!(
                     "full test: {} score {:.0}, {} score {:.0}",
@@ -537,8 +764,13 @@ impl<'r> Watch<'r> {
                 "{} is better. Mullvad is not changed (--dry-run)",
                 target.hostname
             ));
+            if outside {
+                // Each later step would show the same change with one more full test.
+                log(format!("no more tests while Mullvad has {}", current.hostname));
+                self.left_alone = Some(current.hostname.clone());
+            }
         } else {
-            mullvad::select(&target.hostname)?;
+            mullvad::select(&target.hostname, &[])?;
             store::event(
                 &target.hostname,
                 store::Event::Change {
@@ -552,20 +784,20 @@ impl<'r> Watch<'r> {
         Ok(())
     }
 
-    /// A relay other than the current one: the best tested relay if it looks
-    /// better than the current relay. If not, a relay selected at random: one with
-    /// no test yet (fast ping preferred) or one with a test (low result preferred).
+    /// A relay of the pool other than the current one: the best tested relay if it
+    /// looks better than the current relay. If not, a relay selected at random: one
+    /// with no test yet (fast ping preferred) or one with a test (low result preferred).
     fn other(&self, current: &Relay) -> Option<&'r Relay> {
-        let relays: &'r Relays = self.relays;
         let untested: Vec<&'r Relay> = self
             .ping_order
             .iter()
             .copied()
             .filter(|r| !self.results.contains_key(&r.hostname))
             .collect();
-        let mut tested: Vec<&'r Relay> = relays
-            .relays
+        let mut tested: Vec<&'r Relay> = self
+            .pool
             .iter()
+            .copied()
             .filter(|r| r.hostname != current.hostname && self.results.contains_key(&r.hostname))
             .collect();
         tested.sort_by(|a, b| self.results[&a.hostname].total_cmp(&self.results[&b.hostname]));
@@ -674,6 +906,140 @@ mod tests {
     fn best_of_one_relay_is_that_relay() {
         // A scan of one relay: its own speed is the median, so the limit does not remove it.
         assert_eq!(best(&[sample("only", 700.0, 0.5)]).unwrap().relay, "only");
+    }
+
+    fn constraints(country: Option<&str>, providers: Option<&[&str]>, owned: Option<bool>) -> mullvad::Constraints {
+        mullvad::Constraints {
+            location: country.map_or(mullvad::Location::Any, |c| mullvad::Location::Country(c.to_owned())),
+            providers: providers.map(|p| p.iter().map(|s| s.to_string()).collect()),
+            owned,
+        }
+    }
+
+    fn pool_names(locations: &[&str], c: &mullvad::Constraints) -> Res<Vec<String>> {
+        let relays = relays::example();
+        let locations: Vec<String> = locations.iter().map(|s| s.to_string()).collect();
+        let (pool, _) = pool_from(&relays, &locations, c)?;
+        Ok(pool.iter().map(|r| r.hostname.clone()).collect())
+    }
+
+    #[test]
+    fn pool_is_the_country_set_in_mullvad_by_default() {
+        let se = constraints(Some("se"), None, None);
+        assert_eq!(pool_names(&[], &se).unwrap(), ["se-got-wg-001", "se-sto-wg-001"]);
+        // Mullvad set to any location: all relays.
+        assert_eq!(pool_names(&[], &constraints(None, None, None)).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn pool_has_the_countries_that_the_user_gives() {
+        let se = constraints(Some("se"), None, None);
+        assert_eq!(pool_names(&["de"], &se).unwrap(), ["de-fra-wg-001"]);
+        assert_eq!(pool_names(&["se", "de"], &se).unwrap().len(), 3);
+        assert_eq!(pool_names(&["all"], &se).unwrap().len(), 3);
+        assert!(pool_names(&["xx"], &se).is_err());
+    }
+
+    #[test]
+    fn pool_has_the_provider_and_ownership_set_in_mullvad() {
+        let b = constraints(None, Some(&["b"]), None);
+        assert_eq!(pool_names(&[], &b).unwrap(), ["se-sto-wg-001", "de-fra-wg-001"]);
+        let owned = constraints(Some("se"), None, Some(true));
+        assert_eq!(pool_names(&[], &owned).unwrap(), ["se-sto-wg-001"]);
+        let rented = constraints(None, Some(&["b"]), Some(false));
+        assert_eq!(pool_names(&[], &rented).unwrap(), ["de-fra-wg-001"]);
+        // No relay left: an error, not an empty pool.
+        let none = constraints(Some("de"), None, Some(true));
+        assert!(pool_names(&[], &none).is_err());
+    }
+
+    #[test]
+    fn unknown_mullvad_location_needs_the_countries_of_the_user() {
+        let list = mullvad::Constraints {
+            location: mullvad::Location::Unknown("custom list fast".into()),
+            providers: None,
+            owned: None,
+        };
+        assert!(pool_names(&[], &list).is_err());
+        assert_eq!(pool_names(&["de"], &list).unwrap(), ["de-fra-wg-001"]);
+    }
+
+    #[test]
+    fn locations_given_to_scan_are_the_pool_after_it() {
+        let chosen = mullvad::Constraints {
+            location: mullvad::Location::Chosen(vec!["de".into()]),
+            providers: None,
+            owned: None,
+        };
+        assert_eq!(pool_names(&[], &chosen).unwrap(), ["de-fra-wg-001"]);
+        // --countries counts before them.
+        assert_eq!(pool_names(&["se"], &chosen).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn relay_outside_the_pool_stays_only_if_the_user_selected_it() {
+        let relays = relays::example();
+        let de: Vec<&Relay> = relays.matching(&["de".into()]).unwrap();
+        // Mullvad is set to "country se" and picked se-got-wg-001; this program
+        // made no change. The user then made the pool Germany: a relay of the pool replaces it.
+        assert_eq!(outside_pool(&de, "se-got-wg-001", None, None), Outside::Replace);
+        // This program set it, and the setting from before was "country se".
+        let set = ("se-got-wg-001".to_owned(), "country se".to_owned());
+        assert_eq!(
+            outside_pool(&de, "se-got-wg-001", Some("se-got-wg-001"), Some(&set)),
+            Outside::Replace
+        );
+        // The user selected it by hand in Mullvad: it stays.
+        assert_eq!(
+            outside_pool(&de, "se-got-wg-001", Some("se-got-wg-001"), None),
+            Outside::LeftAlone
+        );
+        let other = ("se-sto-wg-001".to_owned(), "country se".to_owned());
+        assert_eq!(
+            outside_pool(&de, "se-got-wg-001", Some("se-got-wg-001"), Some(&other)),
+            Outside::LeftAlone
+        );
+        // In the pool, or no pool: the normal tests.
+        assert_eq!(
+            outside_pool(&de, "de-fra-wg-001", Some("de-fra-wg-001"), None),
+            Outside::No
+        );
+        assert_eq!(
+            outside_pool(&[], "se-got-wg-001", Some("se-got-wg-001"), None),
+            Outside::No
+        );
+    }
+
+    #[test]
+    fn relay_of_an_earlier_version_gives_the_pool_its_country() {
+        let lost = mullvad::Constraints {
+            location: mullvad::Location::Lost("se".into()),
+            providers: None,
+            owned: None,
+        };
+        assert_eq!(pool_names(&[], &lost).unwrap(), ["se-got-wg-001", "se-sto-wg-001"]);
+        assert_eq!(pool_names(&["all"], &lost).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn small_pool_needs_one_answer() {
+        assert!(healthy(1, 1));
+        assert!(healthy(1, 3));
+        // No answer at all is never healthy: the order would be empty for an hour.
+        assert!(!healthy(0, 1));
+        assert!(!healthy(0, 3));
+        assert!(healthy(2, 4));
+        assert!(!healthy(1, 4));
+        assert!(!healthy(0, 10));
+    }
+
+    #[test]
+    fn locations_with_no_relay_are_left_out() {
+        let relays = relays::example();
+        let given = |l: &[&str]| known_locations(&relays, l.iter().map(|s| s.to_string()).collect());
+        assert_eq!(given(&["se", "xx"]), ["se"]);
+        assert!(given(&["xx"]).is_empty());
+        assert_eq!(given(&["all"]), ["all"]);
     }
 
     #[test]

@@ -12,6 +12,9 @@
 // and stops it on Quit. Before the first start it asks, then runs `setup`.
 // The data comes from that job at http://127.0.0.1:8765/data.json.
 //
+// "Countries" in the menu sets the pool of the job: by default the country set in
+// Mullvad, and the user can add countries. The job gets them as `--countries`.
+//
 // `--data <address>` reads the data from a different address and starts no job.
 // `--dry-run` starts the job with `--dry-run`: it tests, and Mullvad is not changed.
 // A build with no program in the bundle starts no job: it only reads.
@@ -64,8 +67,20 @@ struct History {
     var connected: String?
     var selected: String?
     var cities: [String: String] = [:]
+    /// Each country with a relay, by name.
+    var countries: [(code: String, name: String)] = []
     var tests: [FullTest] = []
     var events: [Event] = []
+    /// The relays that the job selects from now, as the job reads them: its
+    /// countries, or Mullvad's location, with Mullvad's provider and ownership.
+    /// `nil`: not known.
+    var poolRelays: Set<String>?
+    /// The location set in Mullvad: a country code, "all" for any location, or
+    /// `nil` if the job does not know it (for example a custom list).
+    var mullvadLocation: String?
+    /// True if `mullvadLocation` is the country of a relay that an earlier version
+    /// of the job set: the location setting from before that is not known.
+    var mullvadLocationLost = false
 
     var current: String? { connected ?? selected }
 
@@ -74,6 +89,12 @@ struct History {
         connected = d["connected"] as? String
         selected = d["selected"] as? String
         cities = d["cities"] as? [String: String] ?? [:]
+        for row in d["countries"] as? [[String: Any]] ?? [] {
+            if let code = row["code"] as? String, let name = row["name"] as? String { countries.append((code, name)) }
+        }
+        if let pool = d["pool"] as? [String: Any], let relays = pool["relays"] as? [String] { poolRelays = Set(relays) }
+        mullvadLocation = d["mullvad_location"] as? String
+        mullvadLocationLost = d["mullvad_location_lost"] as? Bool ?? false
         for row in d["samples"] as? [[String: Any]] ?? [] {
             guard let relay = row["relay"] as? String, let at = row["at"] as? Double,
                   let dns = row["dns_ms"] as? Double, let loaded = row["loaded_ms"] as? Double else { continue }
@@ -91,10 +112,38 @@ struct History {
             .map { ($0.at, $0.kind == "light" ? $0.ms : nil) }
     }
 
-    /// The relays with a full test that gave a result: median score, best first.
-    /// A relay with a download speed that is too low is not in the list.
+    /// The countries of the location set in Mullvad. Empty if it is not known.
+    var mullvadCountries: [String] {
+        guard let location = mullvadLocation else { return [] }
+        return location == "all" ? countries.map { $0.code } : [location]
+    }
+
+    /// The saved countries that have a relay. The job leaves the others out too
+    /// (`known_locations`), and with none left, uses the country set in Mullvad.
+    var knownSavedCountries: [String] {
+        let saved = savedCountries
+        if saved == ["all"] { return saved }
+        return saved.filter { code in countries.contains { $0.code == code } }
+    }
+
+    /// The countries with a check mark in the menu: the countries saved there, or
+    /// with none saved, the countries of the location set in Mullvad.
+    var checkedCountries: [String] {
+        let saved = knownSavedCountries
+        if saved == ["all"] { return countries.map { $0.code } }
+        if saved.isEmpty { return mullvadCountries }
+        return saved
+    }
+
+    /// The relays of the pool with a full test that gave a result: median score, best
+    /// first. A relay with a download speed that is too low is not in the list.
+    /// The current relay is in the list also outside the pool, to compare.
     func ranking() -> [(relay: String, score: Double, mbps: Double, count: Int)] {
-        let good = tests.filter { !$0.failed && $0.relay != "direct" }
+        let pool = poolRelays
+        let current = self.current
+        let good = tests.filter {
+            !$0.failed && $0.relay != "direct" && (pool?.contains($0.relay) != false || $0.relay == current)
+        }
         let all = Dictionary(grouping: good, by: { $0.relay }).map { relay, rows in
             (relay: relay, score: median(rows.map { $0.score }), mbps: median(rows.map { $0.mbps }), count: rows.count)
         }
@@ -112,6 +161,14 @@ func median(_ values: [Double]) -> Double {
 func cityCode(_ relay: String) -> String {
     let parts = relay.split(separator: "-")
     return parts.count > 1 ? parts[1].uppercased() : relay
+}
+
+/// The countries that the job selects relays from, as the user set them in the menu.
+/// Empty: the country set in Mullvad. ["all"]: all countries.
+let countriesKey = "countries"
+var savedCountries: [String] {
+    get { UserDefaults.standard.stringArray(forKey: countriesKey) ?? [] }
+    set { UserDefaults.standard.set(newValue, forKey: countriesKey) }
 }
 
 func whole(_ value: Double) -> String {
@@ -378,6 +435,7 @@ final class Job {
     private var process: Process?
     private var starting = false
     private var stopping = false
+    private var restarting = false
     /// The user said yes to the new device in this run of the app.
     private var agreed = false
 
@@ -443,13 +501,21 @@ final class Job {
         log?.seekToEndOfFile()
         let run = Process()
         run.executableURL = URL(fileURLWithPath: picker)
+        let countries = savedCountries
         run.arguments = ["run", "--with-parent"] + (dryRun ? ["--dry-run"] : [])
+            + (countries.isEmpty ? [] : ["--countries", countries.joined(separator: ",")])
         run.environment = environment
         run.standardOutput = log ?? FileHandle.nullDevice
         run.standardError = log ?? FileHandle.nullDevice
-        run.terminationHandler = { _ in
+        run.terminationHandler = { ended in
             DispatchQueue.main.async {
                 self.process = nil
+                // Only the SIGTERM of `restart` starts the job again. A job that
+                // exited or crashed by itself during a restart is reported.
+                let restart = self.restarting && ended.terminationReason == .uncaughtSignal
+                    && ended.terminationStatus == SIGTERM
+                self.restarting = false
+                if restart { return self.launch() }
                 let text = (try? String(contentsOfFile: logPath, encoding: .utf8)) ?? ""
                 if !self.stopping { self.fail("The test job stopped. " + lastLine(text)) }
             }
@@ -468,6 +534,15 @@ final class Job {
     func stop() {
         stopping = true
         process?.terminate()
+    }
+
+    /// Start the job again, with the countries saved now. A job that does not run
+    /// reads them at its next start. A job that has ended, but whose end is not
+    /// handled yet, is left to its termination handler, which reports it.
+    func restart() {
+        guard let process = process, process.isRunning, !stopping else { return }
+        restarting = true
+        process.terminate()
     }
 }
 
@@ -532,7 +607,7 @@ func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuI
     let ranking = h.ranking()
     if !ranking.isEmpty {
         rows.append(.separator())
-        rows.append(textRow(styled("Best relays: median score of the full tests. A shorter bar is better. Bold is the current relay.", size: 11, dim: true), width: width))
+        rows.append(textRow(styled("Best relays of the countries in the pool: median score of the full tests. A shorter bar is better. Bold is the current relay.", size: 11, dim: true), width: width))
         let shown = ranking.prefix(bestRows)
         let rank = RankView(frame: NSRect(x: 0, y: 0, width: width, height: CGFloat(shown.count) * RankView.rowHeight + 2))
         rank.rows = shown.map { ($0.relay, $0.score, $0.mbps, $0.relay == relay) }
@@ -609,6 +684,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         menuRows(history, problem: problem, width: width).forEach { menu.addItem($0) }
         menu.addItem(.separator())
+        if job != nil, let h = history, !h.countries.isEmpty {
+            menu.addItem(countriesItem(h))
+        }
         menu.addItem(command("Open the full history", #selector(openPage)))
         if job != nil {
             menu.addItem(command("Show the log", #selector(openLog)))
@@ -652,6 +730,76 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openLog() {
         NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+    }
+
+    /// "Countries", with a submenu: the country set in Mullvad, all countries, or the
+    /// countries with a check mark.
+    func countriesItem(_ h: History) -> NSMenuItem {
+        let saved = h.knownSavedCountries
+        let checked = h.checkedCountries
+        let name = { (code: String) in h.countries.first { $0.code == code }?.name ?? code.uppercased() }
+        let title: String
+        if saved.isEmpty {
+            let mullvad = h.mullvadLocation.map { $0 == "all" ? "all" : name($0) }
+            let source = h.mullvadLocationLost ? ", the country of the relay of the earlier version" : ", as set in Mullvad"
+            title = "Countries: " + (mullvad.map { $0 + source } ?? "as set in Mullvad")
+        } else if saved == ["all"] {
+            title = "Countries: all"
+        } else {
+            title = "Countries: " + saved.map(name).joined(separator: ", ")
+        }
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        // The last country with a check mark cannot be removed: the pool is never empty.
+        sub.autoenablesItems = false
+        let choice = { (title: String, action: Selector, on: Bool) -> NSMenuItem in
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            item.state = on ? .on : .off
+            return item
+        }
+        sub.addItem(choice("Only the country set in Mullvad", #selector(followMullvad), saved.isEmpty))
+        sub.addItem(choice("All countries", #selector(allCountries), saved == ["all"]))
+        sub.addItem(.separator())
+        let note = NSMenuItem(title: "A relay change can go to each country with a check mark:", action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        sub.addItem(note)
+        for country in h.countries {
+            let on = checked.contains(country.code)
+            let row = choice(country.name, #selector(toggleCountry(_:)), on)
+            row.representedObject = country.code
+            row.isEnabled = !(on && checked.count == 1)
+            sub.addItem(row)
+        }
+        item.submenu = sub
+        return item
+    }
+
+    func setCountries(_ countries: [String]) {
+        guard countries != savedCountries else { return }
+        savedCountries = countries
+        job?.restart()
+    }
+
+    @objc func followMullvad() {
+        setCountries([])
+    }
+
+    @objc func allCountries() {
+        setCountries(["all"])
+    }
+
+    /// Add or remove one country. The first change from "Only the country set in
+    /// Mullvad" keeps Mullvad's countries; the first change from "All countries"
+    /// keeps the others. The last country is not removed. A list that is again
+    /// Mullvad's countries goes back to "Only the country set in Mullvad".
+    @objc func toggleCountry(_ sender: NSMenuItem) {
+        guard let code = sender.representedObject as? String, let h = history else { return }
+        var countries = h.checkedCountries
+        if let i = countries.firstIndex(of: code) { countries.remove(at: i) } else { countries.append(code) }
+        guard !countries.isEmpty else { return }
+        let mullvad = h.mullvadCountries
+        setCountries(!mullvad.isEmpty && Set(countries) == Set(mullvad) ? [] : countries)
     }
 
     @objc func startJob() {

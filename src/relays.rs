@@ -13,6 +13,7 @@ const CACHE: &str = "/var/cache/mullvad-vpn/relays.json";
 #[derive(Deserialize)]
 pub struct Location {
     pub city: String,
+    pub country: String,
 }
 
 #[derive(Deserialize, Clone)]
@@ -23,6 +24,20 @@ pub struct Relay {
     pub location: String,
     pub public_key: String,
     pub ipv4_addr_in: Ipv4Addr,
+    #[serde(default)]
+    pub provider: String,
+    /// True for a relay that Mullvad owns, false for a rented one.
+    #[serde(default)]
+    pub owned: bool,
+}
+
+impl Relay {
+    /// The country code, for example "se".
+    pub fn country(&self) -> &str {
+        self.location
+            .split_once('-')
+            .map_or(&self.location, |(country, _)| country)
+    }
 }
 
 #[derive(Deserialize)]
@@ -55,10 +70,22 @@ impl Relays {
             .map_or("-", |l| l.city.as_str())
     }
 
+    /// The code and the name of each country with a relay, by name.
+    pub fn countries(&self) -> Vec<(String, String)> {
+        let mut countries: Vec<(String, String)> = self
+            .relays
+            .iter()
+            .filter_map(|r| Some((r.country().to_owned(), self.locations.get(&r.location)?.country.clone())))
+            .collect();
+        countries.sort_by(|a, b| a.1.cmp(&b.1));
+        countries.dedup();
+        countries
+    }
+
     /// The relays that match one of the filters: a hostname, a city code or a
-    /// country code. No filter gives all relays.
+    /// country code. No filter, or the filter "all", gives all relays.
     pub fn matching(&self, filters: &[String]) -> Res<Vec<&Relay>> {
-        if filters.is_empty() {
+        if filters.is_empty() || filters.iter().any(|f| f == "all") {
             return Ok(self.relays.iter().collect());
         }
         let matches = |r: &Relay, f: &String| {
@@ -92,12 +119,19 @@ fn parse(text: &str) -> Res<Relays> {
     })
 }
 
+/// The relay list of the tests: se-got-wg-001 (provider a), se-sto-wg-001
+/// (provider b, owned by Mullvad) and de-fra-wg-001 (provider b).
+#[cfg(test)]
+pub fn example() -> Relays {
+    parse(tests::FILE).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The form of Mullvad's relays.json, with fields that this program does not use.
-    const FILE: &str = r#"{
+    pub(super) const FILE: &str = r#"{
       "etag": "\"x\"",
       "locations": {
         "se-got": {"city": "Gothenburg", "country": "Sweden", "latitude": 57.7, "longitude": 11.9},
@@ -112,7 +146,7 @@ mod tests {
            "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "ipv4_addr_in": "192.0.2.1", "weight": 100},
           {"hostname": "se-got-wg-002", "active": false, "location": "se-got", "provider": "a",
            "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "ipv4_addr_in": "192.0.2.2", "weight": 100},
-          {"hostname": "se-sto-wg-001", "active": true, "location": "se-sto", "provider": "b",
+          {"hostname": "se-sto-wg-001", "active": true, "location": "se-sto", "provider": "b", "owned": true,
            "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "ipv4_addr_in": "192.0.2.3", "weight": 100},
           {"hostname": "de-fra-wg-001", "active": true, "location": "de-fra", "provider": "b",
            "public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "ipv4_addr_in": "192.0.2.4", "weight": 100}
@@ -164,5 +198,22 @@ mod tests {
         assert!(error.contains("\"xx\""), "{error}");
         // A relay that is not active is not found by its hostname.
         assert!(filter(&["se-got-wg-002"]).is_err());
+        assert_eq!(filter(&["all", "se"]).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn country_provider_and_ownership_of_a_relay() {
+        let relays = parse(FILE).unwrap();
+        let sto = relays.get("se-sto-wg-001").unwrap();
+        assert_eq!((sto.country(), sto.provider.as_str(), sto.owned), ("se", "b", true));
+        // A relay with no "owned" field is rented.
+        assert!(!relays.get("de-fra-wg-001").unwrap().owned);
+        assert_eq!(
+            relays.countries(),
+            [
+                ("de".to_owned(), "Germany".to_owned()),
+                ("se".to_owned(), "Sweden".to_owned())
+            ]
+        );
     }
 }
