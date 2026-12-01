@@ -25,22 +25,42 @@ setting of Mullvad, when a better relay is found.
 
 ### macOS app (download)
 
-1. Download `MullvadRelayPicker-<version>-macos.zip` and
-   `MullvadRelayPicker-<version>-macos.zip.sha256` from the
-   [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest).
-   One app for Apple silicon and Intel, macOS 13 or later.
-2. Check the download before you open it. Its test program goes in the Mullvad
-   split tunnel list, so a replaced download would go around the VPN too:
+1. Download the zip, its `.sha256` file and its `.sigstore.json` file from the
+   [latest release](https://github.com/shyal/mullvad-relay-picker/releases/latest)
+   in Terminal, with `v` set to the version of the release. Safari unzips a
+   downloaded zip and moves the zip to the Trash, and the check needs the zip.
    ```
-   shasum -a 256 -c MullvadRelayPicker-<version>-macos.zip.sha256
-   gh attestation verify MullvadRelayPicker-<version>-macos.zip -R shyal/mullvad-relay-picker
+   v=<version>
+   u=https://github.com/shyal/mullvad-relay-picker/releases/download/v$v
+   curl -fLO $u/MullvadRelayPicker-$v-macos.zip
+   curl -fLO $u/MullvadRelayPicker-$v-macos.zip.sha256
+   curl -fLO $u/MullvadRelayPicker-$v-macos.zip.sigstore.json
+   ```
+   With `gh` logged in, one line gets the three files:
+   `gh release download v$v -R shyal/mullvad-relay-picker -p 'MullvadRelayPicker-*-macos.zip*'`.
+   One app for Apple silicon and Intel, macOS 13 or later.
+2. Check the download before you unzip it, in the folder with the three files.
+   Its test program goes in the Mullvad split tunnel list, so a replaced
+   download would go around the VPN too:
+   ```
+   shasum -a 256 -c MullvadRelayPicker-$v-macos.zip.sha256
+   gh attestation verify MullvadRelayPicker-$v-macos.zip \
+     --bundle MullvadRelayPicker-$v-macos.zip.sigstore.json \
+     -R shyal/mullvad-relay-picker \
+     --signer-workflow shyal/mullvad-relay-picker/.github/workflows/release.yml \
+     --source-ref refs/tags/v$v --deny-self-hosted-runners
    ```
    The first line compares the zip with the SHA-256 of the release (also in
-   its notes). The second needs the GitHub command `gh`: it checks the
-   attestation that GitHub keeps for the build, which shows that the
-   `Release` workflow of this repository built that zip, from which commit.
-   The checksum comes from the same release page as the zip; the attestation
-   does not. Releases up to v0.1.1 have neither.
+   its notes). It comes from the same release page as the zip, so it finds a
+   broken download, not a replaced one.
+   The second line needs the GitHub command `gh` (no login with `--bundle`;
+   without `--bundle` it gets the attestation from GitHub, after
+   `gh auth login`). It checks the build provenance attestation of the zip:
+   that it is signed with a Sigstore certificate of a run of
+   `.github/workflows/release.yml` of this repository, for the tag `v<version>`,
+   on a GitHub-hosted runner, and that it names the SHA-256 of this zip. A
+   replaced zip, or a bundle made anywhere else, fails it.
+   Releases up to v0.1.1 have none of these files.
 3. Unzip it and move `MullvadRelayPicker.app` to the Applications folder. It must stay
    there: Mullvad knows the test program by its path.
 4. The app is not notarized by Apple, so macOS blocks the first start. Run this
@@ -442,7 +462,9 @@ git tag v0.1.1 && git push origin v0.1.1
 The `Release` workflow builds the app for Apple silicon and Intel and puts the
 zip in a GitHub release of that tag, with a `.sha256` file of the zip and its
 SHA-256 in the notes. It also makes a build provenance attestation of the zip
-(`gh attestation verify`, see [macOS app (download)](#macos-app-download)).
+(`actions/attest`), which GitHub keeps and the release has as the
+`.sigstore.json` file; the notes have the `gh attestation verify` line for the
+tag (see [macOS app (download)](#macos-app-download)).
 The app is signed ad hoc and not notarized: that needs an Apple Developer ID.
 
 ## License
