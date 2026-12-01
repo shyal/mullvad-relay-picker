@@ -60,14 +60,19 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 /// typed or opened by the menu bar app sends `none`, and curl and the menu bar
 /// app send neither header. One request from another site is answered: a link
 /// to the page `/`, opened in a tab (`Sec-Fetch-Mode: navigate` and
-/// `Sec-Fetch-Dest: document`). The page does not run `mullvad`, and its
-/// `frame-ancestors 'none'` keeps it out of the frames of other sites.
+/// `Sec-Fetch-Dest: document`). The reply to `/` itself runs nothing; the page
+/// then loads data.json, at once and every 60 s, which runs `mullvad`, as when
+/// the user opens it. Its `frame-ancestors 'none'` keeps it out of the frames of
+/// other sites, and `Cross-Origin-Opener-Policy: same-origin` takes from the site
+/// that opened it its handle on the window.
 ///
 /// A browser without these headers (Safari before 16.4) sends no `Origin` on an
 /// image either. So data.json also needs the header `X-Relay-Picker: 1`: an
 /// image or a `no-cors` fetch cannot send it, and a fetch with it from another
 /// site first asks with `OPTIONS`, which gets no reply. The page and the menu
-/// bar app send it.
+/// bar app send it. A request for data.json that passes the other checks but
+/// lacks it, as an old script with curl or the address typed in a tab, gets
+/// `400` and a line that names the header. That runs nothing either.
 ///
 /// A head that is too long, too slow or cut short also gets no reply, and a
 /// write of the reply gives up after `HEAD_TIME`.
@@ -78,19 +83,26 @@ fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::
         stream: &stream,
         deadline: Instant::now() + HEAD_TIME,
     };
-    let Some(head) = read_head(&mut timed)?.filter(|head| allowed(head, port)) else {
+    let Some(head) = read_head(&mut timed)? else {
         return Ok(());
     };
-    let (status, kind, body) = match path(&head) {
-        "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
-        "/data.json" => ("200 OK", "application/json", data(relays, countries).to_string()),
-        _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+    let (status, kind, body) = if allowed(&head, port) {
+        match path(&head) {
+            "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
+            "/data.json" => ("200 OK", "application/json", data(relays, countries).to_string()),
+            _ => ("404 Not Found", "text/plain", "not found".to_owned()),
+        }
+    } else if lacks_header(&head, port) {
+        ("400 Bad Request", "text/plain", NEEDS_HEADER.to_owned())
+    } else {
+        return Ok(());
     };
     write!(
         stream,
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nContent-Security-Policy: {CSP}\r\n\
-         Cross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+         Cross-Origin-Resource-Policy: same-origin\r\nCross-Origin-Opener-Policy: same-origin\r\n\
+         Referrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     stream.write_all(body.as_bytes())
@@ -138,18 +150,33 @@ fn read_head(stream: &mut impl Read) -> std::io::Result<Option<String>> {
 
 /// The path of the request line, without the query.
 fn path(head: &str) -> &str {
-    let target = head.split_whitespace().nth(1).unwrap_or("/");
+    let line = head.split("\r\n").next().unwrap_or("");
+    let target = line.split_whitespace().nth(1).unwrap_or("/");
     target.split('?').next().unwrap_or("/")
 }
+
+/// The reply to a request for data.json without the header of the page.
+const NEEDS_HEADER: &str = "send the header X-Relay-Picker: 1\n";
 
 /// True if the request gets a reply: see `answer`.
 fn allowed(head: &str, port: u16) -> bool {
     host_ok(head, port)
         && match path(head) {
             "/" => site_ok(head, port) || navigation(head),
-            "/data.json" => site_ok(head, port) && matches!(header(head, "x-relay-picker"), Ok(Some("1"))),
+            "/data.json" => site_ok(head, port) && has_header(head),
             _ => site_ok(head, port),
         }
+}
+
+/// True if the head has the header of the page, `X-Relay-Picker: 1`, once.
+fn has_header(head: &str) -> bool {
+    matches!(header(head, "x-relay-picker"), Ok(Some("1")))
+}
+
+/// True if the request is for data.json from this computer and not from another
+/// site, but without the header of the page: it gets `400` and `NEEDS_HEADER`.
+fn lacks_header(head: &str, port: u16) -> bool {
+    host_ok(head, port) && site_ok(head, port) && path(head) == "/data.json" && !has_header(head)
 }
 
 /// True if the browser opens the request as the page of a tab: a link or a
@@ -437,10 +464,33 @@ mod tests {
     }
 
     #[test]
+    fn data_without_the_header_gets_a_hint_only_from_this_computer() {
+        let lacks = |lines: &str| {
+            lacks_header(
+                &format!("GET /data.json HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n{lines}Accept: */*"),
+                8765,
+            )
+        };
+        assert!(lacks(""));
+        assert!(lacks("X-Relay-Picker: 0\r\n"));
+        assert!(lacks("Sec-Fetch-Site: none\r\n"));
+        assert!(!lacks("X-Relay-Picker: 1\r\n"));
+        assert!(!lacks("Sec-Fetch-Site: cross-site\r\n"));
+        assert!(!lacks("Origin: https://evil.example\r\n"));
+        assert!(!lacks_header(
+            "GET /data.json HTTP/1.1\r\nHost: evil.example:8765",
+            8765
+        ));
+        assert!(!lacks_header("GET / HTTP/1.1\r\nHost: 127.0.0.1:8765", 8765));
+    }
+
+    #[test]
     fn path_has_no_query() {
         assert_eq!(path("GET /data.json?t=1 HTTP/1.1\r\nHost: x"), "/data.json");
         assert_eq!(path("GET / HTTP/1.1"), "/");
         assert_eq!(path(""), "/");
+        // Only the request line has the path, not the headers after it.
+        assert_eq!(path("GET\r\nHost: 127.0.0.1:8765"), "/");
     }
 
     #[test]
@@ -516,12 +566,18 @@ mod tests {
         reply
     }
 
-    #[test]
-    fn server_answers_only_this_computer() {
+    /// Starts a server of the example relays, and gives its port.
+    fn start() -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let relays: &'static Relays = Box::leak(Box::new(crate::relays::example()));
         std::thread::spawn(move || serve(listener, relays, &[]));
+        port
+    }
+
+    #[test]
+    fn server_answers_only_this_computer() {
+        let port = start();
 
         let reply = ask(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         let reply = String::from_utf8(reply).unwrap();
@@ -529,6 +585,7 @@ mod tests {
         assert!(reply.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
         assert!(reply.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
         assert!(reply.contains("\r\nCross-Origin-Resource-Policy: same-origin\r\n"));
+        assert!(reply.contains("\r\nCross-Origin-Opener-Policy: same-origin\r\n"));
         assert!(reply.contains("\r\nReferrer-Policy: no-referrer\r\n"));
         assert!(reply.ends_with(PAGE));
 
@@ -544,15 +601,28 @@ mod tests {
         let request = format!("GET / HTTP/1.1\r\n{host}Origin: https://evil.example\r\n\r\n");
         assert!(ask(port, &request).is_empty());
 
-        // data.json without the header of the page, as an image of an old browser.
-        let request = format!("GET /data.json HTTP/1.1\r\n{host}\r\n");
-        assert!(ask(port, &request).is_empty());
-
         // A link from another site opens the page, and only the page.
         let navigate = "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
         let reply = ask(port, &format!("GET / HTTP/1.1\r\n{host}{navigate}\r\n"));
         assert!(String::from_utf8(reply).unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
         let request = format!("GET /data.json HTTP/1.1\r\n{host}X-Relay-Picker: 1\r\n{navigate}\r\n");
+        assert!(ask(port, &request).is_empty());
+    }
+
+    #[test]
+    fn server_names_the_header_to_a_request_without_it() {
+        let port = start();
+        let host = format!("Host: 127.0.0.1:{port}\r\n");
+        // data.json without the header of the page, as an old script with curl:
+        // 400, and a line that names the header.
+        let request = format!("GET /data.json HTTP/1.1\r\n{host}\r\n");
+        let reply = String::from_utf8(ask(port, &request)).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{reply}");
+        assert!(reply.contains("\r\nContent-Type: text/plain\r\n"));
+        assert!(reply.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
+        assert!(reply.ends_with(&format!("\r\n\r\n{NEEDS_HEADER}")));
+        // Without the header from another site: still not one byte.
+        let request = format!("GET /data.json HTTP/1.1\r\n{host}Sec-Fetch-Site: cross-site\r\n\r\n");
         assert!(ask(port, &request).is_empty());
     }
 }
