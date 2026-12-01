@@ -3,11 +3,20 @@ name: CI
 # Unit tests and builds. The tests that open real tunnels (tests/macos.sh and
 # tests/container.sh) are not here: they need a Mullvad account and the
 # Mullvad app.
+#
+# Each job runs only when a file it depends on has changed: the job `changes`
+# works that out with .github/changes.sh. A job that does not run counts as
+# passed. The secrets scan always runs, since a secret can be in any file. A
+# run on a schedule or started by hand runs every job, so a new advisory for a
+# package shows up even when Cargo.lock has not changed.
 
 on:
   push:
     branches: [dev, master]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
 
 # Read the code, and nothing more.
 permissions:
@@ -21,8 +30,53 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.changes.outputs.rust }}
+      widget: ${{ steps.changes.outputs.widget }}
+      scripts: ${{ steps.changes.outputs.scripts }}
+      version: ${{ steps.changes.outputs.version }}
+      packages: ${{ steps.changes.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The commit before a push, which can be far back.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Parts of the repository that changed
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        # A pull request is checked out as its merge commit, whose first
+        # parent is the target branch: the diff is the change of the pull
+        # request. A push compares with the commit the branch was at before.
+        run: |
+          case $EVENT in
+            pull_request) base=HEAD^1 ;;
+            push) base=$BEFORE ;;
+            *) base= ;;
+          esac
+          sh .github/changes.sh "$base" | tee -a "$GITHUB_OUTPUT"
+
+  version:
+    name: Version in the README
+    needs: changes
+    if: needs.changes.outputs.version == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The download commands have the version of Cargo.toml
+        run: sh docs/version.sh --check
+
   rust:
     name: Rust (${{ matrix.os }})
+    needs: changes
+    # The widget bundles the program, so a change to either runs this job. A
+    # change to the widget alone runs only its step, on macOS.
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.widget == 'true'
     # GitHub's own machines only. This repo is public, so no job runs on a
     # self-hosted runner.
     runs-on: ${{ matrix.os }}
@@ -30,22 +84,27 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
+    env:
+      RUST: ${{ needs.changes.outputs.rust }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the Rust toolchain
+        if: env.RUST == 'true' || runner.os == 'macOS'
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
           rustc --version
-      - name: Version in the README
-        run: sh docs/version.sh --check
       - name: Format
+        if: env.RUST == 'true'
         run: cargo fmt --check
       - name: Lint
+        if: env.RUST == 'true'
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Unit tests
+        if: env.RUST == 'true'
         run: cargo test --locked
       - name: Release build
+        if: env.RUST == 'true'
         run: cargo build --release --locked
       # The menu bar widget is a step of this job, not a job of its own: GitHub
       # has few macOS machines, and a second macOS job waited so long for one
@@ -62,12 +121,14 @@ jobs:
 
   scripts:
     name: Shell scripts
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Syntax
         run: |
-          for script in tests/*.sh widget/build.sh install.sh docs/screenshots.sh .github/download.sh; do
+          for script in $(git ls-files '*.sh'); do
             sh -n "$script" && echo "$script: valid"
           done
 
@@ -102,6 +163,8 @@ jobs:
 
   packages:
     name: Known faults in packages
+    needs: changes
+    if: needs.changes.outputs.packages == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,6 +194,8 @@ jobs:
 
   coverage:
     name: Test coverage
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
