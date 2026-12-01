@@ -54,8 +54,8 @@ pub const LOAD_TIME: Duration = Duration::from_secs(5);
 /// `store::usual_mbps`) is slow: the full test downloads again, and keeps the
 /// faster of the two runs. A run can be too slow (the line busy with something
 /// else, a server that sends little), not too fast. Only a relay with at
-/// least 3 recent full tests has a usual speed, so a relay with fewer tests
-/// keeps its single run.
+/// least 3 full tests with a result in the last 7 days has a usual speed, so
+/// a relay with fewer keeps its single run.
 pub const SLOW_RATIO: f64 = 0.25;
 
 #[derive(Serialize, Deserialize, Clone)]
