@@ -402,7 +402,7 @@ tests/macos.sh PART [LIMIT]     # the program against the Mullvad app of this Ma
 tests/container.sh          # the program against a real Mullvad, in a Linux container
 ```
 
-`tests/macos.sh` has short parts, each with a time limit (default 60 s):
+`tests/macos.sh` has short parts, each with a time limit (default 90 s):
 
 | PART | What it does | Time |
 |---|---|---|

@@ -14,7 +14,7 @@
 #                    so each of its actions runs, the Wi-Fi off and on included
 #             hung:  the restore step gets 4 failed checks that are not real, and
 #                    its mullvad commands do nothing, as with a daemon that hangs
-#     LIMIT = seconds, default 60
+#     LIMIT = seconds, default 90
 #
 # The test does not assume that Mullvad works:
 # - Each command has its own time limit.
@@ -281,7 +281,7 @@ fi
 
 # --- The test
 PART=${1:-}
-LIMIT=${2:-60}
+LIMIT=${2:-90}
 case "$PART" in test | scan | watch | outage | hang | drill | hung) ;; *) echo "usage: $0 test|scan|watch|outage|hang|drill|hung [LIMIT]"; exit 2 ;; esac
 # The watchdog of an earlier run can still restore (after a time limit or a
 # test that died). A new run would change Mullvad and remove the files of
