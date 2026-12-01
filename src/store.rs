@@ -5,7 +5,7 @@
 
 use crate::measure::Sample;
 use crate::Res;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,6 +86,31 @@ pub fn last_change() -> Option<String> {
         .map(|r| r.relay)
 }
 
+/// The relays with a full test or a small test at or after `since` (Unix time).
+pub fn tested_since(since: u64) -> HashSet<String> {
+    let read = |file: &str| {
+        dir()
+            .and_then(|d| Ok(std::fs::read_to_string(d.join(file))?))
+            .unwrap_or_default()
+    };
+    tested_in(&read("samples.jsonl"), &read("events.jsonl"), since)
+}
+
+/// See `tested_since`. `samples`, `events`: the text of the two files.
+fn tested_in(samples: &str, events: &str, since: u64) -> HashSet<String> {
+    let full = samples
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Sample>(l).ok())
+        .filter(|s| s.at >= since && s.relay != "direct")
+        .map(|s| s.relay);
+    let small = events
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Record>(l).ok())
+        .filter(|r| r.at >= since && matches!(r.event, Event::Light { .. }))
+        .map(|r| r.relay);
+    full.chain(small).collect()
+}
+
 /// The newest sample of each relay.
 pub fn latest() -> HashMap<String, Sample> {
     let text = path().and_then(|p| Ok(std::fs::read_to_string(p)?)).unwrap_or_default();
@@ -99,6 +124,31 @@ pub fn latest() -> HashMap<String, Sample> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relays_tested_since_a_time() {
+        let samples = concat!(
+            r#"{"relay":"old","at":5,"handshake_ms":1,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":1}"#,
+            "\n",
+            r#"{"relay":"full","at":10,"handshake_ms":1,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":0}"#,
+            "\n",
+            r#"{"relay":"direct","at":10,"handshake_ms":0,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":1}"#,
+            "\nnot json\n"
+        );
+        let events = concat!(
+            r#"{"at":10,"relay":"small","kind":"light","ms":12.5}"#,
+            "\n",
+            r#"{"at":10,"relay":"silent","kind":"no_answer"}"#,
+            "\n",
+            r#"{"at":4,"relay":"old_small","kind":"light","ms":1}"#,
+            "\n"
+        );
+        let mut tested: Vec<String> = tested_in(samples, events, 10).into_iter().collect();
+        tested.sort();
+        // A relay with no handshake has no result, and the direct line is no relay.
+        assert_eq!(tested, ["full", "small"]);
+        assert_eq!(tested_in(samples, events, 0).len(), 4);
+    }
 
     #[test]
     fn event_lines_are_flat_json() {

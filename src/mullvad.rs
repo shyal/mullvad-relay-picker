@@ -364,20 +364,35 @@ fn parse_location(location: &str) -> Location {
 }
 
 /// True if a request from this program leaves through the Mullvad tunnel.
-/// The request uses an IP address, because the system DNS can fail for a
-/// program in the split tunnel list.
-pub fn exits_through_mullvad() -> Res<bool> {
-    let status: serde_json::Value = serde_json::from_str(&run(&["status", "-j"])?)?;
-    // Right after a connect, Mullvad can have no exit address yet.
-    let exit = status["details"]["location"]["ipv4"]
-        .as_str()
-        .ok_or("Mullvad has no exit address yet: try again in a moment")?;
+/// `hostname`: the relay that Mullvad is connected to, as the caller saw it.
+/// False if Mullvad is no longer connected to that relay: then its exit address
+/// is not the one to look for, and while it is off, the address in its status
+/// is the address of the computer. The request uses an IP address, because the
+/// system DNS can fail for a program in the split tunnel list.
+pub fn exits_through_mullvad(hostname: &str) -> Res<bool> {
+    let Some(exit) = exit_address(&run(&["status", "-j"])?, hostname)? else {
+        return Ok(false);
+    };
     let trace = http()
         .get("https://1.1.1.1/cdn-cgi/trace")
         .call()
         .map_err(|e| format!("no internet: {e}"))?
         .into_string()?;
-    Ok(trace.lines().any(|l| l.strip_prefix("ip=") == Some(exit)))
+    Ok(trace.lines().any(|l| l.strip_prefix("ip=") == Some(exit.as_str())))
+}
+
+/// `mullvad status -j`: the exit address of the relay `hostname`, `None` if
+/// Mullvad is not connected to that relay.
+fn exit_address(status_json: &str, hostname: &str) -> Res<Option<String>> {
+    if parse_state(status_json)? != State::Connected(hostname.to_owned()) {
+        return Ok(None);
+    }
+    let status: serde_json::Value = serde_json::from_str(status_json)?;
+    // Right after a connect, Mullvad can have no exit address yet.
+    let exit = status["details"]["location"]["ipv4"]
+        .as_str()
+        .ok_or("Mullvad has no exit address yet: try again in a moment")?;
+    Ok(Some(exit.to_owned()))
 }
 
 #[cfg(test)]
@@ -423,6 +438,22 @@ mod tests {
         assert!(matches!(parse_state(no_name).unwrap(), State::Unsettled(_)));
         assert!(matches!(parse_state("{}").unwrap(), State::Unsettled(_)));
         assert!(parse_state("not json").is_err());
+    }
+
+    #[test]
+    fn exit_address_only_of_the_relay_that_the_caller_saw() {
+        let connected =
+            r#"{"state":"connected","details":{"location":{"hostname":"se-got-wg-001","ipv4":"203.0.113.9"}}}"#;
+        assert_eq!(
+            exit_address(connected, "se-got-wg-001").unwrap().as_deref(),
+            Some("203.0.113.9")
+        );
+        // A different relay, or off: the address in the status is not the exit to look for.
+        assert_eq!(exit_address(connected, "de-fra-wg-001").unwrap(), None);
+        let off = r#"{"state":"disconnected","details":{"location":{"ipv4":"198.51.100.7","hostname":null},"locked_down":false}}"#;
+        assert_eq!(exit_address(off, "se-got-wg-001").unwrap(), None);
+        let no_exit = r#"{"state":"connected","details":{"location":{"hostname":"se-got-wg-001"}}}"#;
+        assert!(exit_address(no_exit, "se-got-wg-001").is_err());
     }
 
     #[test]

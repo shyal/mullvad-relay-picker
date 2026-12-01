@@ -2,7 +2,7 @@
 
 use crate::Res;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 
 #[cfg(target_os = "macos")]
@@ -126,6 +126,19 @@ impl Relays {
             .collect()
     }
 
+    /// One relay of each city of `pool`, for the scout ping: the first by
+    /// hostname of those for which `prefer` is true (a relay with a recent
+    /// result), else the first by hostname. In the order of the city codes.
+    pub fn scouts<'a>(pool: &[&'a Relay], prefer: &dyn Fn(&str) -> bool) -> Vec<&'a Relay> {
+        let mut sorted = pool.to_vec();
+        sorted.sort_by_cached_key(|r| (!prefer(&r.hostname), r.hostname.clone()));
+        let mut by_city: BTreeMap<&str, &'a Relay> = BTreeMap::new();
+        for relay in sorted {
+            by_city.entry(relay.location.as_str()).or_insert(relay);
+        }
+        by_city.into_values().collect()
+    }
+
     /// The relays that match one of the filters: a hostname, a city code or a
     /// country code. No filter, or the filter "all", gives all relays.
     pub fn matching(&self, filters: &[String]) -> Res<Vec<&Relay>> {
@@ -176,6 +189,36 @@ fn parse(text: &str) -> Res<Relays> {
 #[cfg(test)]
 pub fn example() -> Relays {
     parse(tests::FILE).unwrap()
+}
+
+/// A relay list for the tests: for each city (location, latitude, longitude,
+/// count), `count` relays named "<location>-wg-001" and up.
+#[cfg(test)]
+pub fn cities(cities: &[(&str, f64, f64, usize)]) -> Relays {
+    let mut relays = Relays {
+        locations: HashMap::new(),
+        relays: Vec::new(),
+        dns: Ipv4Addr::new(10, 64, 0, 1),
+    };
+    for (i, (location, latitude, longitude, count)) in cities.iter().enumerate() {
+        let place = Location {
+            city: location.to_string(),
+            country: location[..2].to_owned(),
+            latitude: Some(*latitude),
+            longitude: Some(*longitude),
+        };
+        relays.locations.insert(location.to_string(), place);
+        relays.relays.extend((1..=*count).map(|n| Relay {
+            hostname: format!("{location}-wg-{n:03}"),
+            active: true,
+            location: location.to_string(),
+            public_key: String::new(),
+            ipv4_addr_in: Ipv4Addr::new(10, 0, i as u8, n as u8),
+            provider: String::new(),
+            owned: false,
+        }));
+    }
+    relays
 }
 
 #[cfg(test)]
@@ -279,6 +322,23 @@ mod tests {
             names(relays.near(all(), got, 1, &fra)),
             ["se-got-wg-001", "de-fra-wg-001"]
         );
+    }
+
+    #[test]
+    fn one_scout_in_each_city() {
+        let relays = cities(&[("us-nyc", 40.7, -74.0, 3), ("se-got", 57.7, 11.9, 2)]);
+        let mut pool: Vec<&Relay> = relays.matching(&[]).unwrap();
+        // The order of the pool does not count.
+        pool.reverse();
+        let none = |_: &str| false;
+        assert_eq!(names(Relays::scouts(&pool, &none)), ["se-got-wg-001", "us-nyc-wg-001"]);
+        // A relay with a recent result is the scout of its city.
+        let recent = |h: &str| h == "us-nyc-wg-003" || h == "us-nyc-wg-002";
+        assert_eq!(
+            names(Relays::scouts(&pool, &recent)),
+            ["se-got-wg-001", "us-nyc-wg-002"]
+        );
+        assert!(Relays::scouts(&[], &none).is_empty());
     }
 
     #[test]

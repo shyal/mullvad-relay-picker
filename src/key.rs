@@ -28,8 +28,13 @@ pub struct Key {
 
 impl Key {
     fn public(&self) -> Res<String> {
-        Ok(BASE64.encode(PublicKey::from(&StaticSecret::from(decode(&self.private_key)?)).as_bytes()))
+        public_key(&self.private_key)
     }
+}
+
+/// The public key of a private key, both in base64.
+fn public_key(private_key: &str) -> Res<String> {
+    Ok(BASE64.encode(PublicKey::from(&StaticSecret::from(decode(private_key)?)).as_bytes()))
 }
 
 /// `MULLVAD_RELAY_PICKER_KEY` names a different key file.
@@ -41,7 +46,11 @@ fn path() -> Res<PathBuf> {
 }
 
 pub fn load() -> Res<Key> {
-    let text = std::fs::read_to_string(path()?).map_err(|_| "no key; run: mullvad-relay-picker setup")?;
+    load_from(&path()?)
+}
+
+fn load_from(path: &Path) -> Res<Key> {
+    let text = std::fs::read_to_string(path).map_err(|_| "no key; run: mullvad-relay-picker setup")?;
     Ok(serde_json::from_str(&text)?)
 }
 
@@ -77,21 +86,22 @@ enum Way {
 /// connected and the program around it, through a tunnel with the old key. In
 /// any other case, an error: never direct in a state that is not known.
 /// `exits_through_mullvad` makes a request, so it runs only when Mullvad is
-/// connected. `exe`: the path of this program, for the advice in an error.
-fn way(state: &State, exits_through_mullvad: impl FnOnce() -> Res<bool>, has_key: bool, exe: &str) -> Res<Way> {
+/// connected, with the hostname of the relay. `exe`: the path of this program,
+/// for the advice in an error.
+fn way(state: &State, exits_through_mullvad: impl FnOnce(&str) -> Res<bool>, has_key: bool, exe: &str) -> Res<Way> {
     let hostname = match state {
         State::Disconnected => return Ok(Way::Direct),
         State::Unsettled(text) => return Err(mullvad::unsettled(text, "setup").into()),
         State::Connected(hostname) => hostname,
     };
-    if exits_through_mullvad()? {
+    if exits_through_mullvad(hostname)? {
         return Ok(Way::Direct);
     }
     if !has_key {
         return Err(format!(
             "this program goes around Mullvad and has no key, and a new key from here would show \
              the address of this computer to Mullvad. {}",
-            leave_split_tunnel(exe)
+            leave_split_tunnel(exe, "setup")
         )
         .into());
     }
@@ -99,15 +109,16 @@ fn way(state: &State, exits_through_mullvad: impl FnOnce() -> Res<bool>, has_key
 }
 
 /// How to make setup run inside Mullvad, for an error. One line: the menu bar
-/// app shows only the last line of the output.
-fn leave_split_tunnel(exe: &str) -> String {
+/// app shows only the last line of the output. `command`: the command to run
+/// then, for example "setup --new-key".
+fn leave_split_tunnel(exe: &str, command: &str) -> String {
     if cfg!(target_os = "linux") {
         // On Linux the list has processes: setup excludes none, but a shell can.
-        "Run setup from a shell that Mullvad does not exclude (not under mullvad-exclude).".to_owned()
+        format!("Run {command} from a shell that Mullvad does not exclude (not under mullvad-exclude).")
     } else {
         format!(
-            "Remove the program from the Mullvad split tunnel list, then run setup again (it adds \
-             the program back): mullvad split-tunnel app remove {}",
+            "Remove the program from the Mullvad split tunnel list, then run {command} again (it \
+             adds the program back): mullvad split-tunnel app remove {}",
             shell_quote(exe)
         )
     }
@@ -119,9 +130,11 @@ fn shell_quote(text: &str) -> String {
 }
 
 impl Route {
-    /// `exe` is the path of this program, as in the split tunnel list.
-    fn choose(relays: &Relays, exe: &str) -> Res<Route> {
-        let old = load().ok();
+    /// `exe` is the path of this program, as in the split tunnel list. `path`:
+    /// the key file. A tunnel needs the old key, so it runs only for `setup
+    /// --new-key`: with no key, `way` gives an error.
+    fn choose(relays: &Relays, exe: &str, path: &Path) -> Res<Route> {
+        let old = load_from(path).ok();
         let hostname = match way(&mullvad::state()?, mullvad::exits_through_mullvad, old.is_some(), exe)? {
             Way::Direct => return Ok(Route::Direct),
             Way::Tunnel(hostname) => hostname,
@@ -131,17 +144,11 @@ impl Route {
             format!(
                 "the current relay {hostname} is not in the relay list of the Mullvad app, so no \
                  tunnel to it can carry the calls to the Mullvad API. Select a different relay in \
-                 Mullvad and run setup again. {}",
-                leave_split_tunnel(exe)
+                 Mullvad and run setup --new-key again. {}",
+                leave_split_tunnel(exe, "setup --new-key")
             )
         })?;
-        let tunnel = Tunnel::open(&old, relay, relays.dns).map_err(|e| {
-            format!(
-                "no tunnel to {hostname} with the old key ({e}), so the calls to the Mullvad API \
-                 cannot go through Mullvad. {}",
-                leave_split_tunnel(exe)
-            )
-        })?;
+        let tunnel = Tunnel::open(&old, relay, relays.dns).map_err(|e| no_tunnel(&hostname, &e.to_string(), exe))?;
         Ok(Route::Tunnel(Box::new(tunnel)))
     }
 
@@ -160,6 +167,18 @@ impl Route {
         }
         Ok(text)
     }
+}
+
+/// The error when the old key gives no tunnel to the current relay. One line:
+/// see `leave_split_tunnel`.
+fn no_tunnel(hostname: &str, error: &str, exe: &str) -> String {
+    format!(
+        "no tunnel to {hostname} with the old key ({error}): the key is likely blocked or removed \
+         from the Mullvad account, so the calls to the Mullvad API cannot go through Mullvad. Run \
+         setup --new-key with Mullvad disconnected (the calls then leave from the address of this \
+         computer). Or: {}",
+        leave_split_tunnel(exe, "setup --new-key")
+    )
 }
 
 /// The JSON of a reply of the Mullvad API. `what`: the call, for the error.
@@ -322,44 +341,106 @@ fn remove(route: &mut Route, token: &str, id: &str) -> Res<()> {
     Ok(())
 }
 
+/// Remove the old device when the new one is on the account: an old device
+/// that stays is only a used slot.
+fn remove_or_warn(route: &mut Route, token: &str, id: &str) {
+    if let Err(e) = remove(route, token, id) {
+        eprintln!("The old device of this program stays on the Mullvad account ({e}): remove it in the Mullvad app.");
+    }
+}
+
+/// Remove the old device before the add, on a full account. If the reply is
+/// lost, the list of devices shows if the device went: then its key is dead,
+/// and the add must follow.
+fn remove_before_add(route: &mut Route, token: &str, id: &str) -> Res<()> {
+    let Err(e) = remove(route, token, id) else {
+        return Ok(());
+    };
+    match devices(route, token) {
+        Ok(devices) if !has_device(&devices, id) => Ok(()),
+        _ => Err(e),
+    }
+}
+
+fn has_device(devices: &[Value], id: &str) -> bool {
+    devices.iter().any(|d| d["id"] == id)
+}
+
 /// Make a key, add it to the Mullvad account as a device and save it.
 /// The old key of this program, if there is one, is removed from the account.
+/// A new key of an add whose reply was lost comes first: see `take_pending`.
 /// The calls to the Mullvad API go through Mullvad when the VPN is on: see `Route`.
 /// `exe` is the path of this program, for the advice in an error.
 pub fn create(relays: &Relays, exe: &str) -> Res<Key> {
-    let mut route = Route::choose(relays, exe)?;
+    let path = path()?;
+    let mut route = Route::choose(relays, exe, &path)?;
     let token = token(&mut route)?;
-    let old_pubkey = load().and_then(|old| old.public()).ok();
-    match plan(&devices(&mut route, &token)?, old_pubkey.as_deref())? {
-        Plan::Add => add(&mut route, &token),
+    let old_pubkey = load_from(&path).and_then(|old| old.public()).ok();
+    let devices = devices(&mut route, &token)?;
+    if let Some(key) = take_pending(&path, &devices)? {
+        let adopted = key.public()?;
+        let old = old_pubkey.filter(|old| *old != adopted);
+        if let Some(id) = old.and_then(|old| device_id(&devices, &old)) {
+            remove_or_warn(&mut route, &token, &id);
+        }
+        return Ok(key);
+    }
+    match plan(&devices, old_pubkey.as_deref())? {
+        Plan::Add => add(&mut route, &token, &path),
         Plan::AddThenRemove(id) => {
-            let key = add(&mut route, &token)?;
-            // The new key works: an old device that stays is only a used slot.
-            if let Err(e) = remove(&mut route, &token, &id) {
-                eprintln!(
-                    "The old device of this program stays on the Mullvad account ({e}): remove it in the Mullvad app."
-                );
-            }
+            let key = add(&mut route, &token, &path)?;
+            remove_or_warn(&mut route, &token, &id);
             Ok(key)
         }
         // A tunnel with the old key still works for the add: the relays learn
         // of a removed key only some time later.
         Plan::RemoveThenAdd(id) => {
-            remove(&mut route, &token, &id)?;
-            add(&mut route, &token).map_err(set_aside)
+            remove_before_add(&mut route, &token, &id)?;
+            // With the key aside, the next setup has no key for a tunnel.
+            let again = match route {
+                Route::Direct => "Run setup again.".to_owned(),
+                Route::Tunnel(_) => leave_split_tunnel(exe, "setup"),
+            };
+            add(&mut route, &token, &path).map_err(|e| set_aside(&path, e, &again))
         }
     }
 }
 
-/// Add a new key to the account as a device, and save it. During the call its
-/// private key is in a file next to the key file (".new"): if the reply is
-/// lost, the device can be on the account with that key.
-fn add(route: &mut Route, token: &str) -> Res<Key> {
+/// A key in ".new" is from an add whose reply did not come (see `add`). If its
+/// device is on the account, that device is the one of this program now: its
+/// key is saved, so no retry adds one more device. If not, the add did not
+/// happen. Then or now, ".new" goes. `path`: the key file.
+fn take_pending(path: &Path, devices: &[Value]) -> Res<Option<Key>> {
+    let pending = with_suffix(path, ".new");
+    let Ok(text) = std::fs::read_to_string(&pending) else {
+        return Ok(None);
+    };
+    let key = adopt(&text, devices);
+    if let Some(key) = &key {
+        write_private(path, &serde_json::to_string_pretty(key)?)?;
+    }
+    std::fs::remove_file(&pending)?;
+    Ok(key)
+}
+
+/// The key in the text of ".new", if a device in `devices` has its public key.
+fn adopt(pending: &str, devices: &[Value]) -> Option<Key> {
+    let pending: Value = serde_json::from_str(pending).ok()?;
+    let private_key = pending["private_key"].as_str()?;
+    let pubkey = public_key(private_key).ok()?;
+    let device = devices.iter().find(|d| d["pubkey"] == pubkey.as_str())?;
+    key_from_reply(private_key.to_owned(), device).ok()
+}
+
+/// Add a new key to the account as a device, and save it in `path`. During the
+/// call its private key is in a file next to the key file (".new"): if the
+/// reply is lost, the device can be on the account with that key. The next
+/// setup then finds it: see `take_pending`.
+fn add(route: &mut Route, token: &str, path: &Path) -> Res<Key> {
     let secret = StaticSecret::random_from_rng(rand_core::OsRng);
     let private_key = BASE64.encode(secret.to_bytes());
     let public = BASE64.encode(PublicKey::from(&secret).as_bytes());
-    let path = path()?;
-    let pending = with_suffix(&path, ".new");
+    let pending = with_suffix(path, ".new");
     write_private(
         &pending,
         &json!({ "private_key": private_key, "pubkey": public }).to_string(),
@@ -369,7 +450,7 @@ fn add(route: &mut Route, token: &str) -> Res<Key> {
         .api(Some(token), "POST", DEVICES, Some(body))
         .and_then(|text| key_from_reply(private_key, &json_reply(&text, "the new device")?))
         .map_err(|e| format!("{e} (the private key of the new device is in {})", pending.display()))?;
-    write_private(&path, &serde_json::to_string_pretty(&key)?)?;
+    write_private(path, &serde_json::to_string_pretty(&key)?)?;
     let _ = std::fs::remove_file(&pending);
     Ok(key)
 }
@@ -388,23 +469,15 @@ fn key_from_reply(private_key: String, device: &Value) -> Res<Key> {
 }
 
 /// After the old device left the account and the new one did not come: the
-/// old key is dead, so the key file moves aside (".removed"). The next setup
-/// then makes a new key, and does not use a dead one.
-fn set_aside(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    let moved = path().and_then(|path| {
-        let aside = with_suffix(&path, ".removed");
-        std::fs::rename(&path, &aside)?;
-        Ok(aside)
-    });
+/// old key is dead, so the key file (`path`) moves aside (".removed"). The next
+/// setup then makes a new key, and does not use a dead one. `again`: how to run
+/// setup again, see `leave_split_tunnel`.
+fn set_aside(path: &Path, error: Box<dyn std::error::Error>, again: &str) -> Box<dyn std::error::Error> {
+    let aside = with_suffix(path, ".removed");
     let what = "The old device of this program is off the account";
-    match moved {
-        Ok(aside) => format!(
-            "{error}. {what}, so its key is moved to {}: run setup again.",
-            aside.display()
-        ),
-        Err(e) => {
-            format!("{error}. {what}, and its key file did not move aside ({e}): delete it, then run setup again.")
-        }
+    match std::fs::rename(path, &aside) {
+        Ok(()) => format!("{error}. {what}, so its key is moved to {}. {again}", aside.display()),
+        Err(e) => format!("{error}. {what}, and its key file did not move aside ({e}): delete it. {again}"),
     }
     .into()
 }
@@ -415,16 +488,22 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-/// Write a file that only the user can read.
+/// Write a file that only the user can read. Through a temporary file and a
+/// rename, as `mullvad::write_origin`: a stop in the middle leaves the old file
+/// or the new one, never a part.
 fn write_private(path: &Path, text: &str) -> Res<()> {
     std::fs::create_dir_all(path.parent().ok_or("no parent directory")?)?;
+    let temporary = with_suffix(path, &format!(".{}.tmp", std::process::id()));
+    // A file left from a stop has the mode of its time: a new one has 0600.
+    let _ = std::fs::remove_file(&temporary);
     let mut file = std::fs::OpenOptions::new()
-        .create(true)
+        .create_new(true)
         .write(true)
-        .truncate(true)
         .mode(0o600)
-        .open(path)?;
+        .open(&temporary)?;
     file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, path)?;
     Ok(())
 }
 
@@ -478,7 +557,7 @@ mod tests {
         State::Connected("se-got-wg-001".into())
     }
 
-    fn not_asked() -> Res<bool> {
+    fn not_asked(_: &str) -> Res<bool> {
         panic!("the path check makes a request, and is not needed here")
     }
 
@@ -486,16 +565,21 @@ mod tests {
     fn direct_only_when_off_or_through_mullvad() {
         assert_eq!(way(&State::Disconnected, not_asked, false, "/x").unwrap(), Way::Direct);
         // Not in the split tunnel list yet: the calls exit through Mullvad. No key is needed.
-        assert_eq!(way(&connected(), || Ok(true), false, "/x").unwrap(), Way::Direct);
+        assert_eq!(way(&connected(), |_| Ok(true), false, "/x").unwrap(), Way::Direct);
     }
 
     #[test]
     fn around_mullvad_the_calls_take_a_tunnel_with_the_old_key() {
+        // The path check gets the relay that the state showed.
+        let check = |hostname: &str| {
+            assert_eq!(hostname, "se-got-wg-001");
+            Ok(false)
+        };
         assert_eq!(
-            way(&connected(), || Ok(false), true, "/x").unwrap(),
+            way(&connected(), check, true, "/x").unwrap(),
             Way::Tunnel("se-got-wg-001".into())
         );
-        let error = way(&connected(), || Ok(false), false, "/a b/it's")
+        let error = way(&connected(), |_| Ok(false), false, "/a b/it's")
             .err()
             .unwrap()
             .to_string();
@@ -511,7 +595,7 @@ mod tests {
             );
         }
         // No answer from the path check: no call at all.
-        assert!(way(&connected(), || Err("no internet".into()), true, "/x").is_err());
+        assert!(way(&connected(), |_| Err("no internet".into()), true, "/x").is_err());
     }
 
     #[test]
@@ -576,14 +660,123 @@ mod tests {
         assert_eq!(with_suffix(path, ".new"), Path::new("/h/.config/key.json.new"));
     }
 
+    /// The private key of Alice in RFC 7748, section 6.1, and her public key.
+    const ALICE: &str = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=";
+    const ALICE_PUBLIC: &str = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=";
+
+    /// An empty directory for one test. The tests run at the same time, so
+    /// each has its own, and the path goes to the functions as a parameter.
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mullvad-relay-picker-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pending_text() -> String {
+        json!({ "private_key": ALICE, "pubkey": ALICE_PUBLIC }).to_string()
+    }
+
+    #[test]
+    fn a_new_key_of_a_lost_reply_is_adopted_if_its_device_is_there() {
+        let devices = [device("1", "a"), device("2", ALICE_PUBLIC)];
+        let key = adopt(&pending_text(), &devices).unwrap();
+        assert_eq!(
+            (key.private_key.as_str(), key.address, key.name.as_str()),
+            (ALICE, Ipv4Addr::new(10, 64, 0, 2), "quiet otter")
+        );
+        // The add did not happen, or the file is not a key.
+        assert!(adopt(&pending_text(), &[device("1", "a")]).is_none());
+        assert!(adopt("{", &devices).is_none());
+        // The public key counts as the private key gives it, not as the file says.
+        let wrong = json!({ "private_key": BASE64.encode([7u8; 32]), "pubkey": ALICE_PUBLIC }).to_string();
+        assert!(adopt(&wrong, &devices).is_none());
+    }
+
+    #[test]
+    fn the_new_key_file_is_saved_or_removed() {
+        let dir = temp_dir("pending");
+        let path = dir.join("key.json");
+        let pending = with_suffix(&path, ".new");
+        // No file: nothing to do.
+        assert!(take_pending(&path, &[]).unwrap().is_none());
+        // The device is on the account: its key is the key of this program now.
+        std::fs::write(&pending, pending_text()).unwrap();
+        let key = take_pending(&path, &[device("2", ALICE_PUBLIC)]).unwrap().unwrap();
+        assert_eq!(load_from(&path).unwrap().private_key, key.private_key);
+        assert!(!pending.exists());
+        // It is not: the file goes, and the key file stays as it was.
+        std::fs::write(&pending, pending_text()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(take_pending(&path, &[device("1", "a")]).unwrap().is_none());
+        assert!(!pending.exists() && !path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_dead_key_moves_aside() {
+        let dir = temp_dir("aside");
+        let path = dir.join("key.json");
+        write_private(&path, "{}").unwrap();
+        let error = set_aside(&path, "Mullvad refused POST".into(), "Run setup again.").to_string();
+        let aside = with_suffix(&path, ".removed");
+        assert!(aside.exists() && !path.exists());
+        assert!(error.starts_with("Mullvad refused POST. The old device"), "{error}");
+        assert!(
+            error.ends_with(&format!("moved to {}. Run setup again.", aside.display())),
+            "{error}"
+        );
+        // No key file to move: the user gets the advice to delete it.
+        let error = set_aside(&path, "x".into(), "Run setup again.").to_string();
+        assert!(error.contains("did not move aside"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn key_file_is_private_and_whole() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("write");
+        let path = dir.join("sub/key.json");
+        write_private(&path, "one").unwrap();
+        write_private(&path, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // No temporary file stays.
+        assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_removed_device_is_not_in_the_list() {
+        let devices = [device("1", "a"), device("2", "b")];
+        assert!(has_device(&devices, "2"));
+        assert!(!has_device(&devices, "3"));
+    }
+
+    #[test]
+    fn a_dead_old_key_gives_the_way_out() {
+        let error = no_tunnel("se-got-wg-001", "no handshake", "/x");
+        assert!(error.contains("blocked or removed"), "{error}");
+        assert!(error.contains("with Mullvad disconnected"), "{error}");
+        assert!(!error.contains('\n'), "{error}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                error.ends_with(
+                    "run setup --new-key again (it adds the program back): mullvad split-tunnel app remove '/x'"
+                ),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn public_key_of_a_private_key() {
         // RFC 7748, section 6.1: the private key of Alice and her public key.
         let key = Key {
-            private_key: "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo=".into(),
+            private_key: ALICE.into(),
             address: Ipv4Addr::new(10, 64, 0, 2),
             name: String::new(),
         };
-        assert_eq!(key.public().unwrap(), "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo=");
+        assert_eq!(key.public().unwrap(), ALICE_PUBLIC);
     }
 }
