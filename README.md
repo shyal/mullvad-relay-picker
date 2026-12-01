@@ -43,6 +43,8 @@ as `watch` below, and shows them in the menu bar. Quit stops the tests.
 The menu has "Start at login" and "Show the log" (`~/Library/Logs/MullvadRelayPicker.log`).
 "Countries" in the menu sets where a relay change can go: by default only the
 country set in Mullvad. Check other countries to add them, or select "All countries".
+Of a pool of more than 50 relays, `watch` pings and tests only the part near
+you: see [How watch selects relays](#how-watch-selects-relays).
 
 ### macOS app (from source)
 
@@ -78,7 +80,9 @@ target/release/mullvad-relay-picker test      # test the current relay, or the d
 
 `scan` and `watch` select only relays in the country set in Mullvad, with the
 provider and ownership set in Mullvad. If Mullvad is set to a city or a relay,
-that is its country; if Mullvad is set to any location, all countries. If Mullvad
+that is its country; if Mullvad is set to any location, all countries. Of a
+pool of more than 50 relays, only the part near you is pinged and tested: see
+[How watch selects relays](#how-watch-selects-relays). If Mullvad
 has a relay that an earlier version of this program set, the setting from before
 is not known: the pool is the country of that relay, also after a change of
 relay. To select from other
@@ -94,14 +98,76 @@ in Mullvad.
 
 - It adds one device (a WireGuard key) to your Mullvad account. The Mullvad
   app does not share its own key. The key is in `~/.config/mullvad-relay-picker/key.json`.
-  An account has five device slots. `setup --new-key` replaces the device.
+  An account has five device slots. `setup --new-key` replaces the device:
+  it adds the new device, then removes the old one. On a full account it
+  removes the old one first; if the new one then fails, the old key file
+  moves to `key.json.removed`, so the next setup makes a new key. During the
+  add, the new private key is in `key.json.new`. If the reply of the add is
+  lost, the file stays, and the next `setup`, with or without `--new-key` (the
+  macOS app runs `setup` at each start), looks for the device of that key on
+  the account. If it is there, it becomes the device of this program and the
+  old device is removed; if not, the file is deleted. So a retry adds no
+  second device. A plain `setup` with a key makes no other change to the
+  devices.
 - It adds this program to the Mullvad split tunnel list. With Mullvad
   connected, the test tunnels must go around the tunnel of the current relay.
+- The calls to the Mullvad API that make the device carry your account
+  number, so they go through Mullvad when the VPN is on: directly before
+  the program is in the split tunnel list, and after that through a test
+  tunnel of the program to the connected relay, with the old key. A program
+  in the list with no key stops and says how to remove it from the list.
+  With the VPN off (and lockdown mode off), the calls leave from the address
+  of the computer, as all its traffic does. While Mullvad connects,
+  disconnects, blocks after an error or is off in lockdown mode, setup makes
+  no call and says what to do (`scan` and `test` too).
+
+### What goes around the VPN
+
+The program is in the split tunnel list, so these leave from the address of
+the computer, not through Mullvad:
+
+- The WireGuard handshakes and packets of the test tunnels, to each relay
+  that is tested. What runs inside a test tunnel (DNS lookups, connects to
+  1.1.1.1, 8.8.8.8 and 9.9.9.9, and the download of the full test) leaves the
+  internet at that relay, as with Mullvad.
+- The ping: TCP connects to each relay that is pinged, on ports 443 and 5001
+  (two connects), and both again for a relay that answered neither (four). A
+  pool of up to 50 relays is pinged whole. A larger pool (Mullvad set to any
+  location, `all`, or many countries) is pinged in two rounds: the scout ping,
+  one relay in each city of the pool (about 80 for all countries), then a ping
+  of the relays of the cities nearest to the fastest scout (50 or a few more),
+  the relays with a test in the last 7 days, and the current relay (see
+  [How watch selects relays](#how-watch-selects-relays)). If less than half of
+  the scouts, or of the relays, answer a round, `scan` runs that round up to
+  two times more, 10 s apart, and `watch` tests nothing and pings again after
+  10 minutes. With fewer than 4 scouts, or fewer than 4 relays, one answer is
+  enough. When the pinged relays are no more than `scan` tests (`--relays`,
+  10), they all get the full test, so there `scan` pings again only if no
+  relay answered. `watch` pings when the pool changes and once an hour, and every
+  10 minutes while the network is not stable.
+- With Mullvad connected, a request to `https://1.1.1.1/cdn-cgi/trace`, to
+  check where the packets of the program exit: at each `scan` and `test`, in
+  `setup` before the calls to the Mullvad API, and in `watch` at the start,
+  when the connection of Mullvad changes and after each error.
+
+The relay list comes from the cache of the Mullvad app on disk, with no request.
+
+While the VPN is on, no call to the Mullvad API leaves from the address of the
+computer: the API never sees the account number come from it, and an observer
+on the line sees no connection to the API. The test handshakes are different:
+each one carries the public key of the device of this program, which belongs
+to your account, from the address of the computer to the relay that is
+tested. The key is encrypted on the line, but Mullvad's relays see it.
 
 ## How a relay is tested
 
 1. **Ping**: a TCP connect to each relay gives the round trip. No key is used.
-   If less than half of the relays answer, the ping runs again.
+   A large pool is pinged in part: see [How watch selects relays](#how-watch-selects-relays).
+   If less than half of the relays (or of the scouts) answer, the ping runs
+   again: in `scan` after 10 s, in `watch` after 10 minutes. With fewer than
+   4 of them, one answer is enough. When the pinged relays are no more than
+   `scan` tests (`--relays`), `scan` pings again only if no relay answers:
+   see [What goes around the VPN](#what-goes-around-the-vpn).
 2. **Full test**, in a tunnel to the relay:
    - `handshake`: round trip of the WireGuard handshake
    - `dns`: median lookup time at the resolver of the relay
@@ -117,7 +183,24 @@ The small test of `watch` is `dns` + `idle`. It uses almost no data.
 
 Each interval (120 s) has one small test, thus one handshake. The relays are
 those of the pool: the country set in Mullvad, or the countries of
-`--countries` (see [Use](#use)). Only the relays of the pool get a ping. The tests
+`--countries` (see [Use](#use)). Only the relays of the pool get a ping.
+
+A pool of up to 50 relays is pinged whole. A larger pool, for example with
+Mullvad set to any location or with `all`, is pinged in two steps, in `scan`
+too. First the scout ping: one relay in each city of the pool, a relay with a
+recent test if the city has one. All countries have about 80 cities, so about
+80 scouts. The city of the fastest scout is the center. Then the ping of the
+relays of the cities of the pool nearest to that city, whole cities until
+there are 50 or more (the last city can add up to about 20 more), the relays
+with a test in the last 7 days, and the current relay: about 50 to 150
+relays, and only these are tested. The center follows you: on a trip from
+Europe to New York, the next ping puts the center in New York. `watch` does
+this when the pool changes and once an hour (every 10 minutes while the
+network is not stable), not after a relay change. If less than half of the
+scouts answer (with fewer than 4 scouts, none), the network is not stable (see
+below): with few answers, the fastest scout can be far from you.
+
+The tests
 alternate between the current relay and one other relay. The other relay is
 selected at random: a relay with no test yet (fast ping preferred), or a relay
 with a test (low result preferred). The set of tested relays grows slowly.
@@ -130,8 +213,11 @@ If the current relay is not in the pool, for example after you remove its
 country from the menu, `watch` changes to the first relay of the pool that
 passes the full test. This includes a relay that Mullvad picked for a country, a
 city or any location. A relay that you select yourself in Mullvad (the location
-setting is that one relay) stays: while it is outside the pool, `watch` tests nothing. If the network looks unstable
-(less than half of the pool answers the ping), `watch` skips that interval.
+setting is that one relay) stays: while it is outside the pool, `watch` tests nothing.
+
+If the network looks unstable (less than half of the pinged relays, or of the
+scouts, answer the ping; with fewer than 4 of them, none answers), `watch`
+tests nothing and pings again after 10 minutes.
 
 ## History page and menu bar item
 
@@ -172,7 +258,19 @@ macOS, python3, and Chrome, Chromium, Brave or Edge.
 Mullvad stops answering a key that sends handshakes to hundreds of relays in
 some minutes. The device stays on the account, but no relay answers it. For
 that reason step 1 uses no key, a scan makes 10 tunnels, and `watch` makes one
-tunnel for each interval. If no relay answers the handshake, run `setup --new-key`.
+tunnel for each interval. If no relay answers the handshake (`watch`, `scan`
+and `test` say so), the key is likely blocked, or its device was removed from
+the account. Make a new key:
+
+- With the VPN on, the calls to the Mullvad API go through a tunnel with the
+  old key (see [What setup does](#what-setup-does)), and a dead key gives no
+  tunnel. Remove the program from the split tunnel list first, then run
+  `setup --new-key` (it adds the program back). On macOS:
+  `mullvad split-tunnel app remove <path of mullvad-relay-picker>` (the error
+  of setup gives the exact command); on Linux, run setup from a shell that
+  Mullvad does not exclude.
+- Or disconnect Mullvad (with lockdown mode off) and run `setup --new-key`.
+  The calls to the Mullvad API then leave from the address of the computer.
 
 A new key needs about 2 minutes to reach all relays. Before that, some relays
 give no handshake.
@@ -227,7 +325,9 @@ host are not changed.
 
 It needs Docker and one free device slot on the Mullvad account. An account
 has five slots, so remove the device of this program first if the account is
-full, and run `setup --new-key` after the test.
+full. Its key is then dead: after the test, make a new key as in
+[Handshake limit](#handshake-limit) (out of the split tunnel list, or with
+Mullvad disconnected, then `setup --new-key`).
 
 The program runs on macOS and on Linux. The split tunnel of Mullvad is
 different on the two: macOS excludes a program by its path (`setup` adds it),
@@ -237,6 +337,12 @@ container tests the Linux form.
 ## Files
 
 - `~/.config/mullvad-relay-picker/key.json`: the key of this program
+- `~/.config/mullvad-relay-picker/key.json.new`: the private key of a new
+  device while setup adds it; after an add with no reply or a server error
+  (5xx), it stays until the next setup; after an add that Mullvad refused
+  (4xx), it is deleted at once
+- `~/.config/mullvad-relay-picker/key.json.removed`: an old key whose device
+  was removed before an add that failed; the key is dead, so the file can be deleted
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests
 - The relay list is the one that the Mullvad app stores on disk.
 

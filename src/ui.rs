@@ -268,8 +268,10 @@ fn data(relays: &Relays, pool_countries: &[String]) -> Value {
         .into_iter()
         .map(|(code, name)| json!({"code": code, "name": name}))
         .collect();
-    // The relays that the test loop selects from now, and the location set in
-    // Mullvad: a country code, "all" for any location, or null if not known.
+    // The relays that the test loop can select from now (of a large pool, it
+    // pings and tests only the part near the user: see `crate::ping_set`), and
+    // the location set in Mullvad: a country code, "all" for any location, or
+    // null if not known.
     // With "mullvad_location_lost", the code is the country of the relay that an
     // earlier version of this program set: the setting from before is not known.
     // It stays after a change of relay.

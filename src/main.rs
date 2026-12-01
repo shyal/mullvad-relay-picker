@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use measure::{quantile, Sample};
 use rand_core::{OsRng, RngCore};
 use relays::{Relay, Relays};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tunnel::Tunnel;
 
@@ -27,8 +27,21 @@ const EXPLORE: f64 = 0.5;
 /// `watch` selects a relay at random from a list with the best first. Each
 /// position is this many times as probable as the position before it.
 const RANK_DECAY: f64 = 0.5;
-/// `watch` pings all relays again, and can test a refused relay again, after this time.
+/// `watch` pings the relays again (see `ping_set`), and can test a refused relay
+/// again, after this time.
 const REFRESH: Duration = Duration::from_secs(3600);
+/// After a ping that too few relays (or scouts) answered (see `healthy`),
+/// `watch` tests nothing and pings again only after this time: each ping is TCP
+/// connects to each relay that it pings, from the address of the computer.
+const UNSTABLE_WAIT: Duration = Duration::from_secs(600);
+/// A pool with more relays than this is pinged in part: see `ping_set`. All
+/// relays would be hundreds of TCP connects from the address of the computer
+/// at each ping. 50 relays, or a few more for whole cities, cover the cities
+/// around the fastest one.
+const NEAR_RELAYS: usize = 50;
+/// A relay with a small or full test in this time stays in the part of a
+/// large pool that is pinged: see `ping_set`.
+const RECENT: Duration = Duration::from_secs(7 * 86400);
 
 #[derive(Parser)]
 #[command(about = "Find the fastest Mullvad relay and select it")]
@@ -122,35 +135,20 @@ fn main() {
 fn run(command: Cmd) -> Res<()> {
     let relays = relays::load()?;
     match command {
-        Cmd::Setup { new_key } => {
-            if new_key || key::load().is_err() {
-                let key = key::create()?;
-                println!(
-                    "New device \"{}\" on your Mullvad account, tunnel address {}.",
-                    key.name, key.address
-                );
-                println!(
-                    "A new key needs about 2 minutes to reach all relays. Before that, some relays give no handshake."
-                );
-            }
-            let exe = exe()?;
-            if cfg!(target_os = "macos") && !mullvad::is_excluded(&exe)? {
-                mullvad::exclude(&exe)?;
-                println!("Added {exe} to the Mullvad split tunnel list.");
-            }
-            println!("Setup is complete.");
-        }
+        Cmd::Setup { new_key } => setup(&relays, new_key)?,
         Cmd::Scan(args) => {
             scan(&relays, &args, &args.locations)?;
         }
         Cmd::Test => {
-            let sample = match mullvad::connected_relay()? {
+            let sample = match mullvad::connected_or_off("test")? {
                 Some(hostname) => {
                     check_path()?;
                     let relay = relays
                         .get(&hostname)
                         .ok_or("the current relay is not in the relay list")?;
-                    Tunnel::open(&key::load()?, relay, relays.dns)?.sample(&hostname, &tunnel::tls_config())
+                    Tunnel::open(&key::load()?, relay, relays.dns)
+                        .map_err(|e| format!("{e} from {hostname}; {KEY_HINT}"))?
+                        .sample(&hostname, &tunnel::tls_config())
                 }
                 None => measure::direct(),
             };
@@ -177,6 +175,37 @@ fn run(command: Cmd) -> Res<()> {
         }
         Cmd::Run(args) => run_both(&relays, &args)?,
     }
+    Ok(())
+}
+
+/// The key and the split tunnel list: see "What setup does" in the README.
+/// With a key and no --new-key, no new key, but a key of an earlier `setup
+/// --new-key` whose reply was lost is adopted or deleted (see `key::recover`).
+/// If that fails, the old key still works: setup goes on, and tries again the
+/// next time.
+fn setup(relays: &Relays, new_key: bool) -> Res<()> {
+    let exe = exe()?;
+    let key = if new_key || key::load().is_err() {
+        let command = if new_key { key::NEW_KEY } else { key::SETUP };
+        Some(key::create(relays, &exe, command)?)
+    } else {
+        key::recover(relays, &exe).unwrap_or_else(|e| {
+            eprintln!("The key of an earlier setup --new-key stays in key.json.new ({e}): the next setup tries again.");
+            None
+        })
+    };
+    if let Some(key) = key {
+        println!(
+            "New device \"{}\" on your Mullvad account, tunnel address {}.",
+            key.name, key.address
+        );
+        println!("A new key needs about 2 minutes to reach all relays. Before that, some relays give no handshake.");
+    }
+    if cfg!(target_os = "macos") && !mullvad::is_excluded(&exe)? {
+        mullvad::exclude(&exe)?;
+        println!("Added {exe} to the Mullvad split tunnel list.");
+    }
+    println!("Setup is complete.");
     Ok(())
 }
 
@@ -225,9 +254,9 @@ fn exe() -> Res<String> {
 /// With Mullvad connected, the test tunnels must go around it. If not, each
 /// test tunnel is inside the tunnel of the current relay and the result is wrong.
 fn check_path() -> Res<()> {
-    if mullvad::connected_relay()?.is_none() {
+    let Some(hostname) = mullvad::connected_relay()? else {
         return Ok(());
-    }
+    };
     if cfg!(target_os = "linux") {
         mullvad::exclude_process(std::process::id())?;
     } else if !mullvad::is_excluded(&exe()?)? {
@@ -236,7 +265,7 @@ fn check_path() -> Res<()> {
                 .into(),
         );
     }
-    if mullvad::exits_through_mullvad()? {
+    if mullvad::exits_through_mullvad(&hostname)? {
         return Err("this program is in the Mullvad split tunnel list, but its packets go through the tunnel".into());
     }
     Ok(())
@@ -257,9 +286,98 @@ fn by_ping<'a>(pool: &[&'a Relay]) -> Vec<&'a Relay> {
 /// the relays in `locations`, or with no locations, the relays in the country set
 /// in Mullvad, or in the locations given to an earlier `scan`. The provider and ownership settings of Mullvad apply too. Thus a
 /// change of relay never leaves the country of the user without their consent.
+/// A large pool is pinged in part: see `ping_set`.
 fn pool<'a>(relays: &'a Relays, locations: &[String]) -> Res<(Vec<&'a Relay>, String)> {
     pool_from(relays, locations, &mullvad::constraints()?)
 }
+
+/// The relays of `pool` to ping, and to select from. A pool of up to
+/// `NEAR_RELAYS` relays is all of them. A larger pool, for example with Mullvad
+/// set to any location, first gets the scout ping: one relay of each city (see
+/// `Relays::scouts`). The city of the fastest scout is the center, and the
+/// relays are those of the cities nearest to it, at least `NEAR_RELAYS` (see
+/// `Relays::near`), and the relays for which `keep` is true: those with a
+/// recent result (see `RECENT`), and the current relay. Thus the center follows
+/// the user, also to a different continent. Returns the relays and the center
+/// (`None` for a small pool), or `None` if too few of the scouts answered
+/// (see `healthy`): with few answers, the fastest scout can be on a
+/// different continent. `ping`: see `by_ping`.
+fn ping_set<'a>(
+    relays: &Relays,
+    pool: Vec<&'a Relay>,
+    keep: &dyn Fn(&str) -> bool,
+    ping: &dyn Fn(&[&'a Relay]) -> Vec<&'a Relay>,
+) -> Option<(Vec<&'a Relay>, Option<&'a Relay>)> {
+    if pool.len() <= NEAR_RELAYS {
+        return Some((pool, None));
+    }
+    let scouts = Relays::scouts(&pool, keep);
+    let answered = ping(&scouts);
+    if !healthy(answered.len(), scouts.len()) {
+        return None;
+    }
+    let center = *answered.first()?;
+    Some((relays.near(pool, center, NEAR_RELAYS, keep), Some(center)))
+}
+
+/// `scan` waits this long before it pings again, after a ping that too few
+/// answered (see `ping_round`).
+const PING_AGAIN: Duration = Duration::from_secs(10);
+
+/// One round of pings of `scan`: the scouts, or the relays. `try_ping` gives
+/// `None` while too few answer (none, or less than half: see `healthy`); then
+/// the round runs again, see `ping_again`. Both rounds follow this rule.
+/// `few`: what went wrong, for the line before each new try, for example "No
+/// relay answered". `error`: the error after the last try.
+fn ping_round<T>(mut try_ping: impl FnMut() -> Option<T>, few: &str, error: &str) -> Res<T> {
+    try_ping()
+        .or_else(|| ping_again(&mut try_ping, PING_AGAIN, few))
+        .ok_or_else(|| error.into())
+}
+
+/// `scan`, after a ping that too few relays answered: ping again (`try_ping`),
+/// up to two times, each after `wait`. `try_ping` gives `None` while too few
+/// answer; so does this after the last try. `few`: see `ping_round`.
+fn ping_again<T>(mut try_ping: impl FnMut() -> Option<T>, wait: Duration, few: &str) -> Option<T> {
+    for _ in 0..2 {
+        println!("{few}. Ping again in {} s ...", wait.as_secs());
+        std::thread::sleep(wait);
+        if let Some(result) = try_ping() {
+            return Some(result);
+        }
+    }
+    None
+}
+
+/// The relays to keep in the part of a large pool that is pinged: see `ping_set`.
+/// `current`: the relay that Mullvad has.
+fn keep_set(current: Option<&str>) -> HashSet<String> {
+    let since = SystemTime::now()
+        .checked_sub(RECENT)
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let mut keep = store::tested_since(since);
+    keep.extend(current.map(str::to_owned));
+    keep
+}
+
+/// The text of the log for the relays of `ping_set`. `name`: the name of the pool.
+fn ping_set_name(relays: &Relays, center: Option<&Relay>, name: &str) -> String {
+    match center {
+        None => name.to_owned(),
+        Some(center) => format!(
+            "{name}; of these, the relays of the cities nearest to {} (the city of the fastest \
+             scout), {NEAR_RELAYS} or a few more, the relays with a test in the last {} days, and \
+             the current relay",
+            relays.city(&center.hostname),
+            RECENT.as_secs() / 86400
+        ),
+    }
+}
+
+/// The advice after tests with no handshake.
+const KEY_HINT: &str = "if no relay gives a handshake, the key of this program may be blocked or \
+                        removed from the Mullvad account: see \"Handshake limit\" in the README";
 
 fn pool_from<'a>(
     relays: &'a Relays,
@@ -315,6 +433,33 @@ fn healthy(answered: usize, pool: usize) -> bool {
     answered > 0 && (pool < MIN_CHECKED_POOL || answered * 2 >= pool)
 }
 
+/// What failed in a ping that too few answered, in words: none answered when
+/// one answer was the rule (`one_is_enough`, see `healthy`), otherwise less
+/// than half. `what`: "relays" or "scouts".
+fn too_few(one_is_enough: bool, what: &str) -> String {
+    if one_is_enough {
+        format!("none of the {what} answered the ping")
+    } else {
+        format!("less than half of the {what} answered the ping")
+    }
+}
+
+/// The messages of `scan` after a ping that too few answered (see
+/// `too_few`): the line before each new try, and the error after the last.
+fn few_and_error(one_is_enough: bool, what: &str) -> (&'static str, String) {
+    if one_is_enough {
+        (
+            "No relay answered",
+            format!("{}: there is no internet", too_few(true, what)),
+        )
+    } else {
+        (
+            "Less than half answered",
+            format!("{}; the network is not stable", too_few(false, what)),
+        )
+    }
+}
+
 /// Step 1: ping the relays of the pool. See `pool`.
 /// Step 2: the relays with the fastest ping get the full test, each in its own tunnel.
 /// Step 3: Mullvad gets the relay with the best score.
@@ -322,41 +467,12 @@ fn healthy(answered: usize, pool: usize) -> bool {
 /// `scan`. They stay the pool after this scan: see `mullvad::select`.
 fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
     let key = key::load()?;
+    let current = mullvad::connected_or_off("scan")?;
     check_path()?;
-    let current = mullvad::connected_relay()?;
 
     let (pool, name) = pool(relays, &args.locations)?;
-    println!("Ping {} relays in {name} ...", pool.len());
-    let mut reached = by_ping(&pool);
-    println!("{} relays answered.", reached.len());
-    if reached.is_empty() {
-        return Err("no relay answered the ping: there is no internet".into());
-    }
-    let mut candidates: Vec<&Relay> = if pool.len() <= args.relays {
-        // Each relay gets the full test: the ping only gives the order, and a
-        // relay that drops the ping is tested also.
-        let mut all = reached.clone();
-        all.extend(
-            pool.iter()
-                .filter(|r| !reached.iter().any(|a| a.hostname == r.hostname)),
-        );
-        all
-    } else {
-        // With few answers, the nearest relays are possibly not in the list.
-        for _ in 0..2 {
-            if healthy(reached.len(), pool.len()) {
-                break;
-            }
-            println!("Less than half answered. Ping again in 10 s ...");
-            std::thread::sleep(Duration::from_secs(10));
-            reached = by_ping(&pool);
-            println!("{} relays answered.", reached.len());
-        }
-        if !healthy(reached.len(), pool.len()) {
-            return Err("less than half of the relays answered the ping; the network is not stable".into());
-        }
-        reached.into_iter().take(args.relays).collect()
-    };
+    let pool = scan_set(relays, pool, &name, current.as_deref())?;
+    let mut candidates = candidates(&pool, args.relays)?;
     // The current relay is always tested, to compare, if it is in the pool:
     // Mullvad gets a relay of the pool only, so a test outside it is of no use.
     if let Some(relay) = current.as_deref().and_then(|h| relays.get(h)) {
@@ -389,7 +505,7 @@ fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
         }
     }
 
-    let best = best(&samples).ok_or("no relay of the pool gave a measurement")?;
+    let best = best(&samples).ok_or_else(|| format!("no relay of the pool gave a measurement; {KEY_HINT}"))?;
 
     let place = format!("{} ({})", best.relay, relays.city(&best.relay));
     if args.dry_run {
@@ -410,6 +526,76 @@ fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
         println!("\nFastest: {place}. Mullvad uses it now.");
     }
     Ok(best.relay.clone())
+}
+
+/// The relays of `pool` that get the full test of `scan`, the fastest ping
+/// first. A pool of up to `count` relays: all of them, as the ping only gives
+/// the order, and a relay that drops the ping is tested also. A larger pool:
+/// the `count` fastest, after a ping that at least half of them answered (with
+/// few answers, the nearest relays are possibly not in the list). See
+/// `ping_round`.
+fn candidates<'a>(pool: &[&'a Relay], count: usize) -> Res<Vec<&'a Relay>> {
+    let all = pool.len() <= count;
+    let enough = |answered: usize| {
+        if all {
+            answered > 0
+        } else {
+            healthy(answered, pool.len())
+        }
+    };
+    // The rule is one answer: for all of them, and in a small pool (see `healthy`).
+    let (few, error) = few_and_error(all || pool.len() < MIN_CHECKED_POOL, "relays");
+    let ping = || {
+        let reached = by_ping(pool);
+        println!("{} relays answered.", reached.len());
+        Some(reached).filter(|r| enough(r.len()))
+    };
+    let mut reached = ping_round(ping, few, &error)?;
+    if !all {
+        reached.truncate(count);
+        return Ok(reached);
+    }
+    let silent: Vec<&Relay> = pool
+        .iter()
+        .filter(|r| !reached.iter().any(|a| a.hostname == r.hostname))
+        .copied()
+        .collect();
+    reached.extend(silent);
+    Ok(reached)
+}
+
+/// The relays of `pool` that `scan` pings and selects from: see `ping_set`. The
+/// scout ping follows the rule of `ping_round`, as the ping of the relays. The
+/// relay that Mullvad is connected to (`current`) or set to stays in them.
+/// `name`: the name of the pool.
+fn scan_set<'a>(relays: &Relays, pool: Vec<&'a Relay>, name: &str, current: Option<&str>) -> Res<Vec<&'a Relay>> {
+    if pool.len() <= NEAR_RELAYS {
+        // All of them: the relays to keep, and the setting of Mullvad, are not needed.
+        println!("Ping {} relays in {name} ...", pool.len());
+        return Ok(pool);
+    }
+    let current = match current {
+        Some(hostname) => Some(hostname.to_owned()),
+        None => mullvad::selected_relay()?,
+    };
+    let keep = keep_set(current.as_deref());
+    let keep = |h: &str| keep.contains(h);
+    println!("Ping one relay in each city of {name} ...");
+    let ping = |scouts: &[&'a Relay]| -> Vec<&'a Relay> {
+        let answered = by_ping(scouts);
+        println!("{} of {} scouts answered.", answered.len(), scouts.len());
+        answered
+    };
+    // The same scouts as in `ping_set`: with few of them, the rule is one answer.
+    let scouts = Relays::scouts(&pool, &keep).len();
+    let (few, error) = few_and_error(scouts < MIN_CHECKED_POOL, "scouts");
+    let (set, center) = ping_round(|| ping_set(relays, pool.clone(), &keep, &ping), few, &error)?;
+    println!(
+        "Ping {} relays in {} ...",
+        set.len(),
+        ping_set_name(relays, center, name)
+    );
+    Ok(set)
 }
 
 /// The lowest score among the relays with a usable download speed.
@@ -479,13 +665,16 @@ fn watch(relays: &Relays, interval: Duration, countries: Vec<String>, dry_run: b
         dry_run,
         countries,
         pool: Vec::new(),
+        pinged: Vec::new(),
         ping_order: Vec::new(),
         pinged_at: None,
+        unstable_at: None,
         results,
         refused: HashMap::new(),
         test_current: true,
         connected: None,
         left_alone: None,
+        silent: 0,
     };
     loop {
         // An error, for example no internet, does not stop the loop.
@@ -555,9 +744,14 @@ struct Watch<'a> {
     countries: Vec<String>,
     /// The relays that `watch` can change to. See `pool`.
     pool: Vec<&'a Relay>,
-    /// The relays of the pool that answered the last ping, fastest first.
+    /// The relays of the pool that the last ping that worked covered, and that
+    /// `watch` tests: see `ping_set`.
+    pinged: Vec<&'a Relay>,
+    /// The relays of `pinged` that answered the last ping, fastest first.
     ping_order: Vec<&'a Relay>,
     pinged_at: Option<Instant>,
+    /// The time of the last ping that showed a network that is not stable. See `UNSTABLE_WAIT`.
+    unstable_at: Option<Instant>,
     /// The newest small-test result of each tested relay.
     results: HashMap<String, f64>,
     /// Relays that got the full test and were not better.
@@ -568,6 +762,37 @@ struct Watch<'a> {
     /// A relay outside the pool that `watch` does not change, and has said so in
     /// the log: one the user selected by hand, or with --dry-run, one it showed a change for.
     left_alone: Option<String>,
+    /// The small tests with no handshake since the last one with a handshake. See `SILENT_HINT`.
+    silent: usize,
+}
+
+/// After this many small tests in a row with no handshake, `watch` says that
+/// the key can be blocked: see `KEY_HINT`.
+const SILENT_HINT: usize = 6;
+
+/// When `watch` pings, see `ping_due`.
+#[derive(Debug, PartialEq)]
+enum Due {
+    /// Ping now.
+    Now,
+    /// The last ping is new enough.
+    Later,
+    /// A ping showed a network that is not stable a short time ago: no ping and no test.
+    Wait,
+}
+
+/// When `watch` pings. `since_ping`: the time since the last ping that worked,
+/// `None` if there is none, or if the pool changed after it. `since_unstable`: the
+/// time since the last ping that showed a network that is not stable. See
+/// `REFRESH` and `UNSTABLE_WAIT`.
+fn ping_due(since_ping: Option<Duration>, since_unstable: Option<Duration>) -> Due {
+    if since_unstable.is_some_and(|d| d < UNSTABLE_WAIT) {
+        Due::Wait
+    } else if since_ping.is_some_and(|d| d <= REFRESH) {
+        Due::Later
+    } else {
+        Due::Now
+    }
 }
 
 impl<'r> Watch<'r> {
@@ -579,7 +804,9 @@ impl<'r> Watch<'r> {
             check_path()?;
             self.connected = Some(now_connected.clone());
         }
-        match self.refresh_pool() {
+        let setting = mullvad::selected_relay()?;
+        let selected = now_connected.or(setting.clone());
+        match self.refresh_pool(selected.as_deref()) {
             Ok(true) => {}
             // The network is not stable: a test now can make a good relay look bad.
             Ok(false) => return Ok(()),
@@ -588,13 +815,12 @@ impl<'r> Watch<'r> {
                 // one the user no longer wants: test the current relay only.
                 log(format!("no pool ({e}): the current relay only is tested"));
                 self.pool.clear();
+                self.pinged.clear();
                 self.ping_order.clear();
                 self.pinged_at = None;
             }
         }
 
-        let setting = mullvad::selected_relay()?;
-        let selected = now_connected.or(setting.clone());
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
             // Mullvad is set to a city or a country: start from a scan.
             log("no relay is selected: scan".into());
@@ -654,36 +880,74 @@ impl<'r> Watch<'r> {
     }
 
     /// Read the pool again: the user can change the settings of Mullvad at any
-    /// time. Ping its relays if the pool changed or the last ping is older than `REFRESH`.
-    /// Returns false if that ping showed a network that is not stable.
-    fn refresh_pool(&mut self) -> Res<bool> {
+    /// time. Ping its relays (see `ping_set`) if the pool changed or the last
+    /// ping is older than `REFRESH`. A change of relay alone does not change the
+    /// pool. Returns false if that ping, or one less than `UNSTABLE_WAIT` ago,
+    /// showed a network that is not stable. `current`: the relay that Mullvad has.
+    fn refresh_pool(&mut self, current: Option<&str>) -> Res<bool> {
         let (pool, name) = pool(self.relays, &self.countries)?;
         let same = |a: &[&Relay], b: &[&Relay]| a.iter().map(|r| &r.hostname).eq(b.iter().map(|r| &r.hostname));
-        if same(&pool, &self.pool) && self.pinged_at.is_some_and(|at| at.elapsed() <= REFRESH) {
-            return Ok(true);
-        }
         if !same(&pool, &self.pool) {
             log(format!("pool: {} relays in {name}", pool.len()));
             self.pool = pool;
             self.pinged_at = None;
-            // If the ping below fails, the old order is kept: only its relays
+            // If the ping below fails, the old relays are kept: only those
             // that are in the new pool.
             let pool = &self.pool;
-            self.ping_order
-                .retain(|r| pool.iter().any(|p| p.hostname == r.hostname));
+            let inside = |r: &&Relay| pool.iter().any(|p| p.hostname == r.hostname);
+            self.pinged.retain(inside);
+            self.ping_order.retain(inside);
         }
-        let order = by_ping(&self.pool);
-        log(format!("ping: {} of {} relays answered", order.len(), self.pool.len()));
-        if !healthy(order.len(), self.pool.len()) {
-            // The network is not stable: keep the old order, test nothing, and
-            // ping again at the next step.
-            log("less than half of the relays answered the ping: no test".into());
-            return Ok(false);
+        let since = |at: Option<Instant>| at.map(|at| at.elapsed());
+        match ping_due(since(self.pinged_at), since(self.unstable_at)) {
+            Due::Now => Ok(self.ping(current, &name)),
+            Due::Later => Ok(true),
+            Due::Wait => Ok(false),
         }
+    }
+
+    /// Ping the relays of `ping_set`. Returns false if the network is not stable:
+    /// then the old relays and their order stay, and `watch` tests nothing until
+    /// the next ping, after `UNSTABLE_WAIT`. `name`: the name of the pool.
+    fn ping(&mut self, current: Option<&str>, name: &str) -> bool {
+        // Only a large pool has relays to keep: see `ping_set`.
+        let keep = if self.pool.len() > NEAR_RELAYS {
+            keep_set(current)
+        } else {
+            HashSet::new()
+        };
+        let keep = |h: &str| keep.contains(h);
+        let Some((set, center)) = ping_set(self.relays, self.pool.clone(), &keep, &by_ping) else {
+            // The same scouts as in `ping_set`: with few of them, the rule is one answer.
+            let scouts = Relays::scouts(&self.pool, &keep).len();
+            return self.unstable(&too_few(scouts < MIN_CHECKED_POOL, "scouts"));
+        };
+        let order = by_ping(&set);
+        log(format!(
+            "ping: {} of {} relays answered, in {}",
+            order.len(),
+            set.len(),
+            ping_set_name(self.relays, center, name)
+        ));
+        if !healthy(order.len(), set.len()) {
+            return self.unstable(&too_few(set.len() < MIN_CHECKED_POOL, "relays"));
+        }
+        self.unstable_at = None;
+        self.pinged = set;
         self.ping_order = order;
         self.pinged_at = Some(Instant::now());
         self.refused.clear();
-        Ok(true)
+        true
+    }
+
+    /// After a ping that showed a network that is not stable. Returns false.
+    fn unstable(&mut self, what: &str) -> bool {
+        log(format!(
+            "{what}: no test, ping again in {} min",
+            UNSTABLE_WAIT.as_secs() / 60
+        ));
+        self.unstable_at = Some(Instant::now());
+        false
     }
 
     /// The small test of `target`. The result goes to the history, to the
@@ -696,21 +960,25 @@ impl<'r> Watch<'r> {
         );
         let result = measured.unwrap_or(no_answer_ms());
         self.results.insert(target.hostname.clone(), result);
+        self.silent = if measured.is_some() { 0 } else { self.silent + 1 };
+        if self.silent == SILENT_HINT {
+            log(format!("{SILENT_HINT} tests in a row with no handshake: {KEY_HINT}"));
+        }
         let role = if target.hostname == current.hostname {
             "current"
         } else {
             "other"
         };
         let tested = self
-            .pool
+            .pinged
             .iter()
             .filter(|r| self.results.contains_key(&r.hostname))
             .count();
         log(format!(
-            "{:<16} {:<14} {result:>5.0} ms  {role}, {tested} of {} relays in the pool tested",
+            "{:<16} {:<14} {result:>5.0} ms  {role}, {tested} of {} pinged relays tested",
             target.hostname,
             self.relays.city(&target.hostname),
-            self.pool.len()
+            self.pinged.len()
         ));
         measured
     }
@@ -784,7 +1052,7 @@ impl<'r> Watch<'r> {
         Ok(())
     }
 
-    /// A relay of the pool other than the current one: the best tested relay if it
+    /// A pinged relay other than the current one: the best tested relay if it
     /// looks better than the current relay. If not, a relay selected at random: one
     /// with no test yet (fast ping preferred) or one with a test (low result preferred).
     fn other(&self, current: &Relay) -> Option<&'r Relay> {
@@ -795,7 +1063,7 @@ impl<'r> Watch<'r> {
             .filter(|r| !self.results.contains_key(&r.hostname))
             .collect();
         let mut tested: Vec<&'r Relay> = self
-            .pool
+            .pinged
             .iter()
             .copied()
             .filter(|r| r.hostname != current.hostname && self.results.contains_key(&r.hostname))
@@ -1021,6 +1289,154 @@ mod tests {
         assert_eq!(pool_names(&["all"], &lost).unwrap().len(), 3);
     }
 
+    /// 75 relays in four cities: 30 in Gothenburg, 15 in Stockholm, 20 in New
+    /// York and 10 in Chicago.
+    fn far_apart() -> Relays {
+        relays::cities(&[
+            ("se-got", 57.7, 11.9, 30),
+            ("se-sto", 59.3, 18.0, 15),
+            ("us-nyc", 40.7, -74.0, 20),
+            ("us-chi", 41.9, -87.6, 10),
+        ])
+    }
+
+    /// A ping in which the relays of `fast_first` (city codes) answer, in that
+    /// order, and the relays of the other cities do not.
+    fn fake_ping<'a>(fast_first: &'a [&'a str]) -> impl Fn(&[&'a Relay]) -> Vec<&'a Relay> + 'a {
+        move |pool: &[&'a Relay]| {
+            let rank = |r: &Relay| fast_first.iter().position(|c| *c == r.location);
+            let mut reached: Vec<&'a Relay> = pool.iter().copied().filter(|r| rank(r).is_some()).collect();
+            reached.sort_by_key(|r| rank(r));
+            reached
+        }
+    }
+
+    /// A ping in which all relays answer, in the order given. Each list of
+    /// hostnames that it pings goes to `pinged`.
+    fn recording<'a>(pinged: &'a std::cell::RefCell<Vec<Vec<String>>>) -> impl Fn(&[&'a Relay]) -> Vec<&'a Relay> + 'a {
+        move |pool: &[&'a Relay]| {
+            pinged
+                .borrow_mut()
+                .push(pool.iter().map(|r| r.hostname.clone()).collect());
+            pool.to_vec()
+        }
+    }
+
+    /// A ping in which one relay answers the first time, and all relays after
+    /// that. `pings` counts the pings.
+    fn one_then_all<'a>(pings: &'a std::cell::Cell<usize>) -> impl Fn(&[&'a Relay]) -> Vec<&'a Relay> + 'a {
+        move |pool: &[&'a Relay]| {
+            pings.set(pings.get() + 1);
+            let answered = if pings.get() == 1 { 1 } else { pool.len() };
+            pool[..answered].to_vec()
+        }
+    }
+
+    fn count_in(set: &[&Relay], location: &str) -> usize {
+        set.iter().filter(|r| r.location == location).count()
+    }
+
+    #[test]
+    fn a_large_pool_is_pinged_near_the_fastest_scout() {
+        let relays = far_apart();
+        let pool = relays.matching(&[]).unwrap();
+        assert!(pool.len() > NEAR_RELAYS);
+        let keep = |h: &str| h == "se-sto-wg-007" || h == "se-got-wg-030";
+        // The user is in New York: the scout there is the fastest.
+        let ping = fake_ping(&["us-nyc", "us-chi", "se-got"]);
+        let (set, center) = ping_set(&relays, pool.clone(), &keep, &ping).unwrap();
+        assert_eq!(center.unwrap().location, "us-nyc");
+        // New York and Chicago (30), then Gothenburg, the nearest of the rest:
+        // all of it, so 60 relays. Of Stockholm, the relay to keep only.
+        assert_eq!(count_in(&set, "us-nyc"), 20);
+        assert_eq!(count_in(&set, "us-chi"), 10);
+        assert_eq!(count_in(&set, "se-got"), 30);
+        assert_eq!(count_in(&set, "se-sto"), 1);
+        assert_eq!(set.len(), 61);
+
+        // The same user in Gothenburg: the center follows the fastest scout.
+        // Gothenburg and Stockholm (45), then all of New York, the nearer of the two US cities.
+        let ping = fake_ping(&["se-got", "se-sto", "us-nyc"]);
+        let (set, center) = ping_set(&relays, pool, &keep, &ping).unwrap();
+        assert_eq!(center.unwrap().location, "se-got");
+        assert_eq!((count_in(&set, "se-got"), count_in(&set, "se-sto")), (30, 15));
+        assert_eq!((count_in(&set, "us-nyc"), count_in(&set, "us-chi")), (20, 0));
+    }
+
+    #[test]
+    fn the_scout_ping_has_one_relay_of_each_city() {
+        let relays = far_apart();
+        let pool = relays.matching(&[]).unwrap();
+        let pinged = std::cell::RefCell::new(Vec::new());
+        let keep = |h: &str| h == "us-chi-wg-004";
+        ping_set(&relays, pool, &keep, &recording(&pinged)).unwrap();
+        assert_eq!(
+            pinged.borrow()[0],
+            ["se-got-wg-001", "se-sto-wg-001", "us-chi-wg-004", "us-nyc-wg-001"]
+        );
+    }
+
+    #[test]
+    fn less_than_half_of_the_scouts_is_no_set() {
+        let relays = far_apart();
+        let none = |_: &str| false;
+        let pool = || relays.matching(&[]).unwrap();
+        assert!(ping_set(&relays, pool(), &none, &fake_ping(&[])).is_none());
+        // One of four scouts answers, after a drop: its city can be far from the user.
+        assert!(ping_set(&relays, pool(), &none, &fake_ping(&["se-got"])).is_none());
+        let (_, center) = ping_set(&relays, pool(), &none, &fake_ping(&["us-nyc", "se-got"])).unwrap();
+        assert_eq!(center.unwrap().location, "us-nyc");
+    }
+
+    #[test]
+    fn scan_pings_again_two_times_while_less_than_half_answer() {
+        let tries = &std::cell::Cell::new(0);
+        let stable_at = |n: usize| {
+            move || {
+                tries.set(tries.get() + 1);
+                (tries.get() == n).then_some(n)
+            }
+        };
+        assert_eq!(ping_again(stable_at(2), Duration::ZERO, "Few"), Some(2));
+        tries.set(0);
+        assert_eq!(ping_again(stable_at(3), Duration::ZERO, "Few"), None);
+        assert_eq!(tries.get(), 2);
+
+        // The scout ping: one scout answers, then all of them.
+        let relays = far_apart();
+        let pool = relays.matching(&[]).unwrap();
+        let pings = std::cell::Cell::new(0);
+        let flaky = one_then_all(&pings);
+        let scout = || ping_set(&relays, pool.clone(), &|_| false, &flaky);
+        assert!(scout().is_none());
+        assert!(ping_again(scout, Duration::ZERO, "Few").is_some());
+        assert_eq!(pings.get(), 2);
+    }
+
+    #[test]
+    fn a_small_pool_is_pinged_whole_with_no_scout() {
+        let relays = far_apart();
+        let pool = relays.matching(&["us".into()]).unwrap();
+        assert_eq!(pool.len(), 30);
+        let no_scout = |_: &[&Relay]| -> Vec<&Relay> { panic!("a small pool has no scout ping") };
+        let (set, center) = ping_set(&relays, pool, &|_| false, &no_scout).unwrap();
+        assert_eq!((set.len(), center.map(|r| r.hostname.as_str())), (30, None));
+    }
+
+    #[test]
+    fn ping_every_hour_and_wait_after_an_unstable_network() {
+        let min = |m: u64| Some(Duration::from_secs(m * 60));
+        assert_eq!(ping_due(None, None), Due::Now);
+        assert_eq!(ping_due(min(59), None), Due::Later);
+        assert_eq!(ping_due(min(61), None), Due::Now);
+        // A ping that showed an unstable network 5 minutes ago: no ping, no test.
+        assert_eq!(ping_due(None, min(5)), Due::Wait);
+        assert_eq!(ping_due(min(70), min(5)), Due::Wait);
+        // After UNSTABLE_WAIT, the next ping.
+        assert_eq!(ping_due(None, min(10)), Due::Now);
+        assert_eq!(ping_due(min(30), min(11)), Due::Later);
+    }
+
     #[test]
     fn small_pool_needs_one_answer() {
         assert!(healthy(1, 1));
@@ -1031,6 +1447,21 @@ mod tests {
         assert!(healthy(2, 4));
         assert!(!healthy(1, 4));
         assert!(!healthy(0, 10));
+    }
+
+    #[test]
+    fn the_message_follows_the_rule_of_the_ping() {
+        // One answer was the rule: none answered.
+        let (few, error) = few_and_error(true, "scouts");
+        assert_eq!(few, "No relay answered");
+        assert_eq!(error, "none of the scouts answered the ping: there is no internet");
+        let (few, error) = few_and_error(false, "relays");
+        assert_eq!(few, "Less than half answered");
+        assert_eq!(
+            error,
+            "less than half of the relays answered the ping; the network is not stable"
+        );
+        assert_eq!(too_few(true, "relays"), "none of the relays answered the ping");
     }
 
     #[test]

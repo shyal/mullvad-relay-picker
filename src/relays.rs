@@ -2,7 +2,7 @@
 
 use crate::Res;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 
 #[cfg(target_os = "macos")]
@@ -14,6 +14,11 @@ const CACHE: &str = "/var/cache/mullvad-vpn/relays.json";
 pub struct Location {
     pub city: String,
     pub country: String,
+    /// The place of the city, in degrees.
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -82,6 +87,58 @@ impl Relays {
         countries
     }
 
+    /// The place of the city of the relay: (latitude, longitude), in degrees.
+    fn coordinates(&self, relay: &Relay) -> Option<(f64, f64)> {
+        let location = self.locations.get(&relay.location)?;
+        Some((location.latitude?, location.longitude?))
+    }
+
+    /// The relays of the cities of `pool` nearest to `center`, by the
+    /// great-circle distance between the cities, and the relays for which
+    /// `keep` is true, in the order of `pool`. The cities count whole, until
+    /// they have `count` relays or more: the last city can take the number over
+    /// `count`, by less than the relays of that city. Thus no relay of a city is
+    /// always left out of the tests. With no place for the city of `center`,
+    /// the relays of its country take the place of the nearest.
+    pub fn near<'a>(
+        &self,
+        pool: Vec<&'a Relay>,
+        center: &Relay,
+        count: usize,
+        keep: &dyn Fn(&str) -> bool,
+    ) -> Vec<&'a Relay> {
+        let nearest: Vec<&str> = match self.coordinates(center) {
+            Some(from) => {
+                let distance = |r: &Relay| self.coordinates(r).map_or(f64::INFINITY, |to| distance_km(from, to));
+                let mut by_distance: Vec<(&'a Relay, f64)> = pool.iter().map(|r| (*r, distance(r))).collect();
+                // The relays of one city stay together, also next to a city at the same distance.
+                by_distance.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.location.cmp(&b.0.location)));
+                whole_cities(&by_distance, count)
+            }
+            None => pool
+                .iter()
+                .filter(|r| r.country() == center.country())
+                .map(|r| r.hostname.as_str())
+                .collect(),
+        };
+        pool.into_iter()
+            .filter(|r| keep(&r.hostname) || nearest.contains(&r.hostname.as_str()))
+            .collect()
+    }
+
+    /// One relay of each city of `pool`, for the scout ping: the first by
+    /// hostname of those for which `prefer` is true (a relay with a recent
+    /// result), else the first by hostname. In the order of the city codes.
+    pub fn scouts<'a>(pool: &[&'a Relay], prefer: &dyn Fn(&str) -> bool) -> Vec<&'a Relay> {
+        let mut sorted = pool.to_vec();
+        sorted.sort_by_cached_key(|r| (!prefer(&r.hostname), r.hostname.clone()));
+        let mut by_city: BTreeMap<&str, &'a Relay> = BTreeMap::new();
+        for relay in sorted {
+            by_city.entry(relay.location.as_str()).or_insert(relay);
+        }
+        by_city.into_values().collect()
+    }
+
     /// The relays that match one of the filters: a hostname, a city code or a
     /// country code. No filter, or the filter "all", gives all relays.
     pub fn matching(&self, filters: &[String]) -> Res<Vec<&Relay>> {
@@ -101,6 +158,30 @@ impl Relays {
             .filter(|r| filters.iter().any(|f| matches(r, f)))
             .collect())
     }
+}
+
+/// The hostnames of the first relays of `sorted`, with the relays of a city
+/// together, until there are `count` or more: the city that reaches `count`
+/// comes whole.
+fn whole_cities<'a>(sorted: &[(&'a Relay, f64)], count: usize) -> Vec<&'a str> {
+    let mut hostnames = Vec::new();
+    let mut city = "";
+    for (relay, _) in sorted {
+        if hostnames.len() >= count && relay.location != city {
+            break;
+        }
+        city = &relay.location;
+        hostnames.push(relay.hostname.as_str());
+    }
+    hostnames
+}
+
+/// The great-circle distance between two places (latitude, longitude, in
+/// degrees), in km, on a round earth.
+fn distance_km(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (la1, lo1, la2, lo2) = (a.0.to_radians(), a.1.to_radians(), b.0.to_radians(), b.1.to_radians());
+    let h = ((la2 - la1) / 2.0).sin().powi(2) + la1.cos() * la2.cos() * ((lo2 - lo1) / 2.0).sin().powi(2);
+    2.0 * 6371.0 * h.sqrt().asin()
 }
 
 pub fn load() -> Res<Relays> {
@@ -124,6 +205,36 @@ fn parse(text: &str) -> Res<Relays> {
 #[cfg(test)]
 pub fn example() -> Relays {
     parse(tests::FILE).unwrap()
+}
+
+/// A relay list for the tests: for each city (location, latitude, longitude,
+/// count), `count` relays named "<location>-wg-001" and up.
+#[cfg(test)]
+pub fn cities(cities: &[(&str, f64, f64, usize)]) -> Relays {
+    let mut relays = Relays {
+        locations: HashMap::new(),
+        relays: Vec::new(),
+        dns: Ipv4Addr::new(10, 64, 0, 1),
+    };
+    for (i, (location, latitude, longitude, count)) in cities.iter().enumerate() {
+        let place = Location {
+            city: location.to_string(),
+            country: location[..2].to_owned(),
+            latitude: Some(*latitude),
+            longitude: Some(*longitude),
+        };
+        relays.locations.insert(location.to_string(), place);
+        relays.relays.extend((1..=*count).map(|n| Relay {
+            hostname: format!("{location}-wg-{n:03}"),
+            active: true,
+            location: location.to_string(),
+            public_key: String::new(),
+            ipv4_addr_in: Ipv4Addr::new(10, 0, i as u8, n as u8),
+            provider: String::new(),
+            owned: false,
+        }));
+    }
+    relays
 }
 
 #[cfg(test)]
@@ -199,6 +310,114 @@ mod tests {
         // A relay that is not active is not found by its hostname.
         assert!(filter(&["se-got-wg-002"]).is_err());
         assert_eq!(filter(&["all", "se"]).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn distance_between_two_cities() {
+        // Gothenburg to Stockholm is about 400 km, to Frankfurt about 900 km.
+        let got = (57.7, 11.9);
+        assert!((distance_km(got, (59.3, 18.0)) - 397.0).abs() < 10.0);
+        assert!((distance_km(got, (50.1, 8.6)) - 870.0).abs() < 20.0);
+        assert_eq!(distance_km(got, got), 0.0);
+    }
+
+    #[test]
+    fn nearest_relays_and_the_relays_to_keep() {
+        let relays = parse(FILE).unwrap();
+        let all = || relays.matching(&[]).unwrap();
+        let got = relays.get("se-got-wg-001").unwrap();
+        let none = |_: &str| false;
+        assert_eq!(
+            names(relays.near(all(), got, 2, &none)),
+            ["se-got-wg-001", "se-sto-wg-001"]
+        );
+        assert_eq!(names(relays.near(all(), got, 1, &none)), ["se-got-wg-001"]);
+        // A relay with a result stays, however far.
+        let fra = |h: &str| h == "de-fra-wg-001";
+        assert_eq!(
+            names(relays.near(all(), got, 1, &fra)),
+            ["se-got-wg-001", "de-fra-wg-001"]
+        );
+    }
+
+    #[test]
+    fn the_city_that_reaches_the_count_comes_whole() {
+        let relays = cities(&[
+            ("se-got", 57.7, 11.9, 3),
+            ("se-sto", 59.3, 18.0, 4),
+            ("de-fra", 50.1, 8.6, 2),
+        ]);
+        let got = relays.get("se-got-wg-001").unwrap();
+        let near = |count| relays.near(relays.matching(&[]).unwrap(), got, count, &|_| false);
+        // 3 of Gothenburg, then all 4 of Stockholm, not 1 or 2 of them.
+        assert_eq!(near(4).len(), 7);
+        assert_eq!(near(5).len(), 7);
+        assert_eq!(near(3).len(), 3);
+        assert_eq!(near(8).len(), 9);
+        assert!(near(0).is_empty());
+    }
+
+    #[test]
+    fn cities_at_the_same_distance_stay_whole_in_the_order_of_their_codes() {
+        // Berlin and Oslo, here as far north and south of the center.
+        let relays = cities(&[
+            ("se-got", 0.0, 0.0, 1),
+            ("no-osl", 10.0, 0.0, 2),
+            ("de-ber", -10.0, 0.0, 2),
+        ]);
+        let place = |r: &str| relays.coordinates(relays.get(r).unwrap()).unwrap();
+        let from = place("se-got-wg-001");
+        assert_eq!(
+            distance_km(from, place("no-osl-wg-001")),
+            distance_km(from, place("de-ber-wg-001"))
+        );
+        // The relays of the two cities mixed in the pool.
+        let pool: Vec<&Relay> = [
+            "se-got-wg-001",
+            "no-osl-wg-001",
+            "de-ber-wg-001",
+            "no-osl-wg-002",
+            "de-ber-wg-002",
+        ]
+        .iter()
+        .map(|h| relays.get(h).unwrap())
+        .collect();
+        let got = relays.get("se-got-wg-001").unwrap();
+        // Berlin comes before Oslo, de before no, and whole: not one of each.
+        assert_eq!(
+            names(relays.near(pool, got, 2, &|_| false)),
+            ["se-got-wg-001", "de-ber-wg-001", "de-ber-wg-002"]
+        );
+    }
+
+    #[test]
+    fn one_scout_in_each_city() {
+        let relays = cities(&[("us-nyc", 40.7, -74.0, 3), ("se-got", 57.7, 11.9, 2)]);
+        let mut pool: Vec<&Relay> = relays.matching(&[]).unwrap();
+        // The order of the pool does not count.
+        pool.reverse();
+        let none = |_: &str| false;
+        assert_eq!(names(Relays::scouts(&pool, &none)), ["se-got-wg-001", "us-nyc-wg-001"]);
+        // A relay with a recent result is the scout of its city.
+        let recent = |h: &str| h == "us-nyc-wg-003" || h == "us-nyc-wg-002";
+        assert_eq!(
+            names(Relays::scouts(&pool, &recent)),
+            ["se-got-wg-001", "us-nyc-wg-002"]
+        );
+        assert!(Relays::scouts(&[], &none).is_empty());
+    }
+
+    #[test]
+    fn with_no_place_the_country_of_the_center() {
+        let mut relays = parse(FILE).unwrap();
+        relays.locations.get_mut("se-got").unwrap().latitude = None;
+        let all: Vec<Relay> = relays.relays.clone();
+        let pool: Vec<&Relay> = all.iter().collect();
+        let got = relays.get("se-got-wg-001").unwrap();
+        assert_eq!(
+            names(relays.near(pool, got, 1, &|_| false)),
+            ["se-got-wg-001", "se-sto-wg-001"]
+        );
     }
 
     #[test]
