@@ -29,7 +29,9 @@ pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 /// Large HTTPS files (host, path) that make the line busy.
 /// Through a relay, the second is used if the first gives no result: the
 /// lookup of its name fails, or no download gets the whole head of a reply of
-/// 200 (each is refused, or gets no reply; see `Tunnel::loaded`).
+/// 200 (each is refused, or gets no reply; see `Tunnel::loaded`). It is used
+/// too if the server of the first refuses some downloads, and the run with
+/// fewer refused downloads, then the faster, is kept (see `Load::refused`).
 /// On the direct line, each download asks for the other file after a request
 /// that fails (see `direct_download`).
 /// Cloudflare answers 200 to `bytes=99999999` and 403 from 100000000 (seen
@@ -52,7 +54,8 @@ pub const LOAD_WARMUP: Duration = Duration::from_secs(1);
 pub const LOAD_TIME: Duration = Duration::from_secs(5);
 /// A download speed below this part of the usual speed of the relay (see
 /// `store::usual_mbps`) is slow: the full test downloads again, and keeps the
-/// faster of the two runs. A run can be too slow (the line busy with something
+/// faster of the two runs (but first the one with fewer refused downloads, see
+/// `Load::refused`). A run can be too slow (the line busy with something
 /// else, a server that sends little), not too fast. Only a relay with at
 /// least 3 full tests with a result in the last 7 days has a usual speed, so
 /// a relay with fewer keeps its single run.
@@ -82,12 +85,24 @@ pub struct Sample {
     /// a status of 400 or more as no reply; see `direct_download`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
-    /// Each file of `LOAD_FILES` that gave no result through the relay (those
-    /// before the one in `load`, or all of them when there is no `load`), as
-    /// "host: reason": "lookup failed", "status 429" (or
-    /// another status that is not 200), "TLS error", or "no reply" (no
-    /// connect or no TLS handshake in the time of the test). Not there when
-    /// the first file gave a result, nor on the direct line.
+    /// Each file of `LOAD_FILES` that ran through the relay and is not the
+    /// one in `load` (all of them when there is no `load`), as "host:
+    /// reason". The reason is one of:
+    /// - "lookup failed";
+    /// - "status 429", or another status that is not 200, or "TLS error": the
+    ///   reason of the first download, in order, that was refused (see
+    ///   `Load::refused`). "TLS error" is also the reason when a TLS error
+    ///   ended every download within the warm-up, after its reply of 200;
+    /// - "no reply": no connect, or no TLS handshake, in the time of the test;
+    /// - "no probe result": the downloads stopped before a probe of the busy
+    ///   line ended;
+    /// - "3 of 4 downloads refused (status 429)", for example: the run got a
+    ///   result, but a run of another file with fewer refused downloads was
+    ///   kept.
+    ///
+    /// Only the first run of each file is there, not a second run of a slow
+    /// run (see `SLOW_RATIO`). Not there when the first file gave a run with
+    /// no refused download, nor on the direct line.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
 }
@@ -113,13 +128,19 @@ pub struct Load {
     pub ended: usize,
     /// The download ran two times (see `SLOW_RATIO`): the speed of the run
     /// that was not kept. Not there if the second run had no result (the
-    /// server refused or gave no reply, or the lookup failed): then the first
-    /// run is kept.
+    /// server refused every download, or none got a reply, or the lookup
+    /// failed): then the first run is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_mbps: Option<f64>,
-    /// Through a relay: the downloads that the server refused (a status that
-    /// is not 200, or a TLS error). Each stops and gets no bytes, and the
-    /// others go on. Not there when it is 0, and always 0 on the direct line.
+    /// Through a relay: the downloads that the server refused, that is, that
+    /// failed before the whole head of a reply of 200 arrived: a status that
+    /// is not 200, or a TLS error. Each stops with no bytes, and the others go
+    /// on. A TLS error after that head is not a refusal: it only ends its
+    /// download, and the bytes it got count. A kept run with refused
+    /// downloads measured with fewer downloads, so the line was less busy than
+    /// in a full run: it is kept only when no file of `LOAD_FILES` gave a run
+    /// with fewer refused (see `Tunnel::sample`). Not there when it is 0, and
+    /// always 0 on the direct line.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub refused: usize,
 }

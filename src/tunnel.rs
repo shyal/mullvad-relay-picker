@@ -184,14 +184,48 @@ struct Download {
     socket: SocketHandle,
     tls: ClientConnection,
     requested: bool,
+    got: Got,
+}
+
+/// What one download got so far.
+#[derive(Default, Debug, PartialEq)]
+struct Got {
     /// The head of the reply that arrived: the status line and the headers,
     /// up to and with the empty line that ends them. See `body_bytes`.
     head: Vec<u8>,
     /// The bytes of the file that arrived: the body of the reply, not its head.
     bytes: u64,
-    /// Why the server refused this download (see `refusal`). It then stops,
-    /// and the other downloads go on.
+    /// Why the server refused this download (see `after_pass`). It then
+    /// stops with no bytes, and the other downloads go on.
     refused: Option<String>,
+    /// A TLS error after the whole head of a reply of 200 ended this
+    /// download. It stops, and its bytes count.
+    broken: bool,
+}
+
+impl Got {
+    /// True while the download goes on: not refused, and not ended by a TLS error.
+    fn going(&self) -> bool {
+        self.refused.is_none() && !self.broken
+    }
+}
+
+/// Update `got` after one pass of its download (see `move_data`), which got
+/// `received` bytes of the file, and a TLS error if `tls_error`.
+/// A refusal is a failure before the whole head of a reply of 200 arrived: a
+/// status that is not 200, or a TLS error. The download then stops, and the
+/// bytes of this pass do not count (after a status that is not 200 they are
+/// not the file), so it has no bytes. A TLS error after that head only ends
+/// the download: its bytes, of this pass too, count, and it is not refused.
+fn after_pass(got: &mut Got, received: u64, tls_error: bool) {
+    if let Some(why) = refusal(&got.head) {
+        got.refused = Some(why);
+    } else if tls_error && !replied(&got.head) {
+        got.refused = Some("TLS error".into());
+    } else {
+        got.bytes += received;
+        got.broken = tls_error;
+    }
 }
 
 /// The end of the head of an HTTP reply: an empty line.
@@ -225,8 +259,9 @@ fn refusal(head: &[u8]) -> Option<String> {
 
 /// Why a run of the downloads of one file gave no result, or `None` if it has
 /// one: at least one download got the whole head of a reply of 200 (`sent`).
-/// The reason is the first refusal (`refused`), or "no reply" if the server
-/// refused none (no connect, or no TLS handshake, in the time of the test).
+/// The reason is that of the first download, in order, that was refused
+/// (`refused`), or "no reply" if the server refused none (no connect, or no
+/// TLS handshake, in the time of the test).
 fn no_result(sent: bool, refused: &[&str]) -> Option<String> {
     if sent {
         return None;
@@ -255,15 +290,63 @@ struct Busy {
     load: Load,
     /// The file of `LOAD_FILES` that was downloaded.
     file: (&'static str, &'static str),
+    /// The reason of the first download, in order, that was refused, if one was.
+    first_refusal: Option<String>,
+}
+
+/// True if run `a` is better than run `b`: fewer of its downloads were
+/// refused, or as many and it is faster. A run with refused downloads
+/// measured with fewer downloads, so the line was less busy.
+fn better(a: &Busy, b: &Busy) -> bool {
+    a.load.refused < b.load.refused || (a.load.refused == b.load.refused && a.mbps > b.mbps)
+}
+
+/// Why a run that got a result was not kept: some of its downloads were
+/// refused, and a better run was kept (see `better`). For example
+/// "speed.cloudflare.com: 3 of 4 downloads refused (status 429)".
+fn not_kept(run: &Busy) -> String {
+    let why = run.first_refusal.as_deref().unwrap_or("none");
+    format!(
+        "{}: {} of {LOAD_STREAMS} downloads refused ({why})",
+        run.file.0, run.load.refused
+    )
+}
+
+/// The run to keep of the files of `LOAD_FILES`, each run in order by `run`,
+/// and each file that was run and not kept, as "host: reason". A run with no
+/// refused download is kept, and the next files are not run. A run with some
+/// refused downloads measured with fewer downloads, so the next file is run
+/// too, and the better run is kept (see `better`).
+fn pick_file(mut run: impl FnMut((&'static str, &'static str)) -> Result<Busy, String>) -> (Option<Busy>, Vec<String>) {
+    let mut kept: Option<Busy> = None;
+    let mut skipped = Vec::new();
+    for file in LOAD_FILES {
+        if kept.as_ref().is_some_and(|k| k.load.refused == 0) {
+            break;
+        }
+        match run(file) {
+            Err(why) => skipped.push(format!("{}: {why}", file.0)),
+            Ok(new) => {
+                let (keep, other) = match kept.take() {
+                    Some(old) if !better(&new, &old) => (old, Some(new)),
+                    old => (new, old),
+                };
+                skipped.extend(other.as_ref().map(not_kept));
+                kept = Some(keep);
+            }
+        }
+    }
+    (kept, skipped)
 }
 
 /// The run to keep after a slow run `first` ran `again` (`None`: the second
-/// time, the server refused or gave no reply, or the lookup of its name
-/// failed): the faster one, with the speed of the other in `other_mbps`. The
-/// first if the two are the same, or if the second has no result.
-fn keep_faster(first: Busy, again: Option<Busy>) -> Busy {
+/// time, the server refused every download, or none got a reply, or the
+/// lookup of its name failed): the better one (see `better`), with the speed
+/// of the other in `other_mbps`. The first if the two are the same, or if
+/// the second has no result.
+fn keep_better(first: Busy, again: Option<Busy>) -> Busy {
     match again {
-        Some(mut again) if again.mbps > first.mbps => {
+        Some(mut again) if better(&again, &first) => {
             again.load.other_mbps = Some(first.mbps);
             again
         }
@@ -277,8 +360,8 @@ fn keep_faster(first: Busy, again: Option<Busy>) -> Busy {
 }
 
 /// The run to keep of a full test: `first`, or, if it is slow for the usual
-/// speed `usual` (see `SLOW_RATIO`), the faster of it and a second run of the
-/// same file, from `again`.
+/// speed `usual` (see `SLOW_RATIO`), the better of it and a second run of the
+/// same file, from `again` (see `keep_better`).
 fn rerun_if_slow(
     first: Option<Busy>,
     usual: Option<f64>,
@@ -289,7 +372,26 @@ fn rerun_if_slow(
         return Some(first);
     }
     let second = again(first.file);
-    Some(keep_faster(first, second))
+    Some(keep_better(first, second))
+}
+
+/// The local ports of the tunnel: each connect and lookup takes the next.
+const LOW_PORT: u16 = 49152;
+const HIGH_PORT: u16 = 65000;
+
+/// The first local port of a tunnel, from the random number `r`: from
+/// `LOW_PORT` to `HIGH_PORT`.
+fn first_port(r: u32) -> u16 {
+    LOW_PORT + (r % u32::from(HIGH_PORT - LOW_PORT + 1)) as u16
+}
+
+/// The local port after `port`: back to `LOW_PORT` after `HIGH_PORT`.
+fn after(port: u16) -> u16 {
+    if port >= HIGH_PORT {
+        LOW_PORT
+    } else {
+        port + 1
+    }
 }
 
 pub struct Tunnel {
@@ -331,7 +433,7 @@ impl Tunnel {
             // (address and ports) than the test before it, so what the relay
             // or the server still knows of an old connection does not hit a
             // new one.
-            local_port: 49152 + (rand_core::RngCore::next_u32(&mut rand_core::OsRng) % (65000 - 49152)) as u16,
+            local_port: first_port(rand_core::RngCore::next_u32(&mut rand_core::OsRng)),
             dns,
             handshake_ms,
         })
@@ -361,11 +463,7 @@ impl Tunnel {
     }
 
     fn next_port(&mut self) -> u16 {
-        self.local_port = if self.local_port >= 65000 {
-            49152
-        } else {
-            self.local_port + 1
-        };
+        self.local_port = after(self.local_port);
         self.local_port
     }
 
@@ -450,20 +548,14 @@ impl Tunnel {
 
     /// The full measurement. It downloads data for some seconds. `usual`: the
     /// usual download speed of the relay (see `store::usual_mbps`). A run that
-    /// is slow for it runs again, and the faster run is kept: see `SLOW_RATIO`.
-    /// The downloads get the first file of `LOAD_FILES` whose server sends it:
-    /// see `loaded`.
+    /// is slow for it runs again, and the better run is kept: see `SLOW_RATIO`
+    /// and `keep_better`. The downloads get the first file of `LOAD_FILES`
+    /// whose server sends it to all of them, or else the best run of the
+    /// files: see `pick_file` and `loaded`.
     pub fn sample(&mut self, relay: &str, tls: &Arc<ClientConfig>, usual: Option<f64>) -> Sample {
         let dns = self.dns_ms();
         let idle = self.idle();
-        let mut skipped = Vec::new();
-        let first = LOAD_FILES.iter().find_map(|&file| match self.loaded(tls, file) {
-            Ok(busy) => Some(busy),
-            Err(why) => {
-                skipped.push(format!("{}: {why}", file.0));
-                None
-            }
-        });
+        let (first, skipped) = pick_file(|file| self.loaded(tls, file));
         let mut sample = match rerun_if_slow(first, usual, |file| self.loaded(tls, file).ok()) {
             Some(busy) => {
                 let mut sample = Sample::new(
@@ -530,14 +622,17 @@ impl Tunnel {
     }
 
     /// `LOAD_STREAMS` downloads of `file`, and probes while they run. A
-    /// download that the server refuses stops, and the others go on. An
-    /// error, with the reason, if the server is not seen to send the file:
-    /// the lookup of its name failed, or no download got the whole head of a
-    /// reply of 200 by the end (see `no_result`).
+    /// download that the server refuses stops, and the others go on (see
+    /// `after_pass`). An error, with the reason, if the server is not seen to
+    /// send the file: the lookup of its name failed, or no download got the
+    /// whole head of a reply of 200 by the end (see `no_result`).
     fn loaded(&mut self, tls: &Arc<ClientConfig>, file: (&'static str, &'static str)) -> Result<Busy, String> {
         let (host, path) = file;
         let address = self.lookup(host).1.ok_or("lookup failed")?;
-        let name = ServerName::try_from(host.to_owned()).map_err(|_| "bad name")?;
+        // The names of `LOAD_FILES` are valid, and the TLS setup is fixed, so
+        // these two errors do not happen. Each still gets a reason listed in
+        // `Sample::skipped`.
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| "lookup failed")?;
         // `Connection: close`: the server closes the connection after the
         // whole file, so a download whose file ended can be seen.
         let request = format!(
@@ -547,11 +642,9 @@ impl Tunnel {
         for _ in 0..LOAD_STREAMS {
             downloads.push(Download {
                 socket: self.tcp_open(address, 512 * 1024, 64 * 1024),
-                tls: ClientConnection::new(tls.clone(), name.clone()).map_err(|e| e.to_string())?,
+                tls: ClientConnection::new(tls.clone(), name.clone()).map_err(|_| "TLS error")?,
                 requested: false,
-                head: Vec::new(),
-                bytes: 0,
-                refused: None,
+                got: Got::default(),
             });
         }
 
@@ -565,28 +658,26 @@ impl Tunnel {
         };
         let mut plain = vec![0u8; 64 * 1024];
 
-        while start.elapsed() < LOAD_WARMUP + LOAD_TIME && downloads.iter().any(|d| d.refused.is_none()) {
+        while start.elapsed() < LOAD_WARMUP + LOAD_TIME && downloads.iter().any(|d| d.got.going()) {
             self.pump();
-            for d in downloads.iter_mut().filter(|d| d.refused.is_none()) {
-                match self.move_data(d, request.as_bytes(), &mut plain) {
-                    (received, None) => d.bytes += received,
-                    // The bytes of this pass are not the file.
-                    (_, why) => d.refused = why,
-                }
+            for d in downloads.iter_mut().filter(|d| d.got.going()) {
+                let (received, tls_error) = self.move_data(d, request.as_bytes(), &mut plain);
+                after_pass(&mut d.got, received, tls_error);
             }
             if warm.is_none() && start.elapsed() >= LOAD_WARMUP {
-                warm = Some((Instant::now(), downloads.iter().map(|d| d.bytes).collect()));
+                warm = Some((Instant::now(), downloads.iter().map(|d| d.got.bytes).collect()));
             }
             self.probe(&mut probes, warm.is_some());
         }
 
         let ended = downloads
             .iter()
-            .filter(|d| download_ended(&d.head, self.sockets.get::<tcp::Socket>(d.socket).may_recv()))
+            .filter(|d| download_ended(&d.got.head, self.sockets.get::<tcp::Socket>(d.socket).may_recv()))
             .count();
-        let sent = downloads.iter().any(|d| replied(&d.head));
-        let refused: Vec<&str> = downloads.iter().filter_map(|d| d.refused.as_deref()).collect();
+        let sent = downloads.iter().any(|d| replied(&d.got.head));
+        let refused: Vec<&str> = downloads.iter().filter_map(|d| d.got.refused.as_deref()).collect();
         let why = no_result(sent, &refused);
+        let first_refusal = refused.first().map(|r| (*r).to_owned());
         let refused = refused.len();
         for socket in downloads.iter().map(|d| d.socket).chain(probes.open.map(|p| p.0)) {
             self.tcp_close(socket);
@@ -594,12 +685,17 @@ impl Tunnel {
         if let Some(why) = why {
             return Err(why);
         }
-        // The loop ran its whole time, as a download got a reply of 200.
-        let (warm_at, warm_bytes) = warm.ok_or("no reply")?;
+        // `warm` is there unless every download stopped within the warm-up:
+        // each was refused, or a TLS error ended it after its reply of 200.
+        let (warm_at, warm_bytes) = warm.ok_or_else(|| first_refusal.clone().unwrap_or("TLS error".into()))?;
         if probes.times.is_empty() {
             return Err("no probe result".into());
         }
-        let stream_bytes: Vec<u64> = downloads.iter().zip(&warm_bytes).map(|(d, w)| d.bytes - w).collect();
+        let stream_bytes: Vec<u64> = downloads
+            .iter()
+            .zip(&warm_bytes)
+            .map(|(d, w)| d.got.bytes - w)
+            .collect();
         let mbps = stream_bytes.iter().sum::<u64>() as f64 * 8.0 / 1e6 / warm_at.elapsed().as_secs_f64();
         let load = Load {
             hosts: vec![host.to_owned()],
@@ -613,28 +709,29 @@ impl Tunnel {
             mbps,
             load,
             file,
+            first_refusal,
         })
     }
 
     /// One pass for one download: take the data that arrived, send the request
     /// one time, and send what TLS has to send. Returns the bytes of the file
-    /// that arrived (the body of the reply, not its head), and why the server
-    /// refused, if it did: a TLS error, or an HTTP status that is not 200.
-    fn move_data(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> (u64, Option<String>) {
+    /// that arrived (the body of the reply, not its head), and true if TLS
+    /// failed. `after_pass` then updates what the download got.
+    fn move_data(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> (u64, bool) {
         let socket = self.sockets.get_mut::<tcp::Socket>(d.socket);
         let mut bytes = 0u64;
-        let mut refused = false;
+        let mut tls_error = false;
         while socket.can_recv() {
             let tls = &mut d.tls;
             let taken = socket.recv(|data| {
                 let n = tls.read_tls(&mut &*data).unwrap_or(0);
                 (n, n)
             });
-            refused |= d.tls.process_new_packets().is_err();
+            tls_error |= d.tls.process_new_packets().is_err();
             while let Ok(n @ 1..) = d.tls.reader().read(plain) {
-                bytes += body_bytes(&mut d.head, &plain[..n]);
+                bytes += body_bytes(&mut d.got.head, &plain[..n]);
             }
-            if refused || taken.unwrap_or(0) == 0 {
+            if tls_error || taken.unwrap_or(0) == 0 {
                 break;
             }
         }
@@ -648,10 +745,7 @@ impl Tunnel {
                 break;
             }
         }
-        if refused {
-            return (bytes, Some("TLS error".into()));
-        }
-        (bytes, refusal(&d.head))
+        (bytes, tls_error)
     }
 
     /// The result of an open probe, in ms: the time of the connect, or the
@@ -768,19 +862,29 @@ mod tests {
             mbps,
             load: Load::default(),
             file: LOAD_FILES[0],
+            first_refusal: None,
         }
+    }
+
+    /// A run of `file` at `mbps` with `refused` downloads refused with a status 429.
+    fn run_of(file: (&'static str, &'static str), mbps: f64, refused: usize) -> Busy {
+        let mut busy = run(mbps);
+        busy.file = file;
+        busy.load.refused = refused;
+        busy.first_refusal = (refused > 0).then(|| "status 429".into());
+        busy
     }
 
     #[test]
     fn a_faster_second_run_is_kept() {
-        let kept = keep_faster(run(1.0), Some(run(90.0)));
+        let kept = keep_better(run(1.0), Some(run(90.0)));
         assert_eq!(kept.mbps, 90.0);
         assert_eq!(kept.load.other_mbps, Some(1.0));
     }
 
     #[test]
     fn a_slower_second_run_is_not_kept() {
-        let kept = keep_faster(run(2.0), Some(run(1.0)));
+        let kept = keep_better(run(2.0), Some(run(1.0)));
         assert_eq!(kept.mbps, 2.0);
         assert_eq!(kept.load.other_mbps, Some(1.0));
     }
@@ -789,14 +893,14 @@ mod tests {
     fn of_two_runs_with_the_same_speed_the_first_is_kept() {
         let mut first = run(2.0);
         first.load.ended = 1;
-        let kept = keep_faster(first, Some(run(2.0)));
+        let kept = keep_better(first, Some(run(2.0)));
         assert_eq!(kept.load.ended, 1);
         assert_eq!(kept.load.other_mbps, Some(2.0));
     }
 
     #[test]
     fn a_second_run_with_no_result_keeps_the_first_with_no_other_speed() {
-        let kept = keep_faster(run(2.0), None);
+        let kept = keep_better(run(2.0), None);
         assert_eq!(kept.mbps, 2.0);
         assert_eq!(kept.load.other_mbps, None);
     }
@@ -878,5 +982,139 @@ mod tests {
             Some("status 403".into())
         );
         assert_eq!(no_result(false, &[]), Some("no reply".into()));
+    }
+
+    #[test]
+    fn a_refused_download_stops_with_no_bytes_and_the_others_go_on() {
+        let mut downloads: Vec<Got> = (0..3).map(|_| Got::default()).collect();
+        // A status that is not 200: the body of this pass is not the file.
+        downloads[0].head = b"HTTP/1.1 429 Too Many Requests\r\n\r\n".to_vec();
+        after_pass(&mut downloads[0], 50, false);
+        // A TLS error before the whole head of a reply of 200.
+        downloads[1].head = b"HTTP/1.1 200 OK\r\n".to_vec();
+        after_pass(&mut downloads[1], 0, true);
+        // A reply of 200 that goes on.
+        downloads[2].head = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        after_pass(&mut downloads[2], 70, false);
+        assert_eq!(downloads[0].refused.as_deref(), Some("status 429"));
+        assert_eq!(downloads[1].refused.as_deref(), Some("TLS error"));
+        assert_eq!((downloads[0].bytes, downloads[1].bytes), (0, 0));
+        assert_eq!(downloads[2].bytes, 70);
+        assert!(downloads.iter().any(Got::going));
+    }
+
+    #[test]
+    fn a_tls_error_after_a_reply_of_200_ends_the_download_and_its_bytes_count() {
+        let mut got = Got {
+            head: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+            ..Got::default()
+        };
+        after_pass(&mut got, 100, false);
+        after_pass(&mut got, 20, true);
+        assert_eq!(got.bytes, 120);
+        assert_eq!(got.refused, None);
+        assert!(got.broken && !got.going());
+    }
+
+    #[test]
+    fn the_downloads_stop_when_each_is_refused_or_ended_by_a_tls_error() {
+        let mut refused = Got {
+            head: b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec(),
+            ..Got::default()
+        };
+        let mut broken = Got {
+            head: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+            ..Got::default()
+        };
+        after_pass(&mut refused, 0, false);
+        after_pass(&mut broken, 10, true);
+        assert!(![refused, broken].iter().any(Got::going));
+    }
+
+    #[test]
+    fn a_run_with_no_refused_download_is_kept_and_the_next_file_is_not_run() {
+        let mut asked = Vec::new();
+        let (kept, skipped) = pick_file(|file| {
+            asked.push(file);
+            Ok(run_of(file, 50.0, 0))
+        });
+        assert_eq!(asked, [LOAD_FILES[0]]);
+        assert_eq!(kept.map(|k| k.file), Some(LOAD_FILES[0]));
+        assert!(skipped.is_empty());
+    }
+
+    #[test]
+    fn a_run_with_refused_downloads_runs_the_next_file_and_the_one_with_fewer_refused_is_kept() {
+        let (kept, skipped) = pick_file(|file| {
+            if file == LOAD_FILES[0] {
+                Ok(run_of(file, 90.0, 3))
+            } else {
+                Ok(run_of(file, 40.0, 0))
+            }
+        });
+        let kept = kept.unwrap();
+        assert_eq!((kept.file, kept.load.refused), (LOAD_FILES[1], 0));
+        assert_eq!(skipped, ["speed.cloudflare.com: 3 of 4 downloads refused (status 429)"]);
+    }
+
+    #[test]
+    fn a_run_with_refused_downloads_is_kept_when_no_file_does_better() {
+        let (kept, skipped) = pick_file(|file| {
+            if file == LOAD_FILES[0] {
+                Ok(run_of(file, 20.0, 3))
+            } else {
+                Err("lookup failed".into())
+            }
+        });
+        let kept = kept.unwrap();
+        assert_eq!((kept.file, kept.load.refused), (LOAD_FILES[0], 3));
+        assert_eq!(skipped, ["mensura.cdn-apple.com: lookup failed"]);
+        // Two runs with as many refused downloads: the faster is kept.
+        let (kept, skipped) = pick_file(|file| {
+            if file == LOAD_FILES[0] {
+                Ok(run_of(file, 20.0, 2))
+            } else {
+                Ok(run_of(file, 10.0, 2))
+            }
+        });
+        assert_eq!(kept.map(|k| k.file), Some(LOAD_FILES[0]));
+        assert_eq!(
+            skipped,
+            ["mensura.cdn-apple.com: 2 of 4 downloads refused (status 429)"]
+        );
+    }
+
+    #[test]
+    fn files_with_no_result_are_skipped_with_the_reason() {
+        let (kept, skipped) = pick_file(|file| Err(format!("no reply from {}", file.0)));
+        assert!(kept.is_none());
+        assert_eq!(
+            skipped,
+            [
+                "speed.cloudflare.com: no reply from speed.cloudflare.com",
+                "mensura.cdn-apple.com: no reply from mensura.cdn-apple.com"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_run_with_fewer_refused_downloads_is_kept_even_if_slower() {
+        let kept = keep_better(run_of(LOAD_FILES[0], 9.0, 3), Some(run_of(LOAD_FILES[0], 5.0, 0)));
+        assert_eq!((kept.mbps, kept.load.refused), (5.0, 0));
+        assert_eq!(kept.load.other_mbps, Some(9.0));
+    }
+
+    #[test]
+    fn the_first_port_is_from_49152_to_65000() {
+        assert_eq!(first_port(0), 49152);
+        assert!((49152..=65000).contains(&first_port(u32::MAX)));
+        assert_eq!(first_port(65000 - 49152), 65000);
+    }
+
+    #[test]
+    fn the_port_after_65000_is_49152() {
+        assert_eq!(after(49152), 49153);
+        assert_eq!(after(64999), 65000);
+        assert_eq!(after(65000), 49152);
     }
 }

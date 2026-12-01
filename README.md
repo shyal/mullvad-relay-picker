@@ -284,8 +284,9 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
      from the bytes of the timed 5 s after it. A run below a quarter of the
      usual speed of the relay (the median of its newest 5 full tests with a
      result of the last 7 days, with 3 at least; of the two in the middle, the
-     faster) is slow: the downloads run again, and the faster run is kept,
-     with its `loaded` (so the Score is from that run too). A
+     faster) is slow: the downloads run again, and the faster run is kept
+     (but first the one with fewer refused downloads: see `refused` in
+     [Files](#files)), with its `loaded` (so the Score is from that run too). A
      run can come out too slow (the line busy with something else, a server
      that sends little), not too fast. A relay with fewer than 3 such tests
      has no usual speed, so it keeps its single run.
@@ -498,15 +499,24 @@ container tests the Linux form.
     speed may be too low.
   - `other_mbps`: only after a slow run that ran again and got a result. The
     speed of the run that was not kept.
-  - `refused`: through a relay, the downloads that the server refused (an
-    HTTPS error or a status other than 200). Each stops with no bytes, and
-    the others go on. Not there when it is 0.
+  - `refused`: through a relay, the downloads that the server refused: they
+    failed before the whole head of a reply of 200 arrived (a status other
+    than 200, or an HTTPS error). Each stops with no bytes, and the others go
+    on. An HTTPS error after that head is not a refusal: it only ends its
+    download, and the bytes it got count. When the server of the first file
+    refuses some downloads, the second file runs too, and the run with fewer
+    refused downloads is kept (of two with as many, the faster). A kept run
+    with refused downloads measured with fewer downloads, so its `down` and
+    `loaded` are from a line less busy. Not there when it is 0.
 
-  A test through a relay also has `skipped` when the first file gave no
-  result: each file before the one in `load` (all of them when there is no
-  `load`), with the reason, for example
+  A test through a relay also has `skipped` when the first file did not give
+  a run with no refused download: each file that ran and is not the one in
+  `load` (all of them when there is no `load`), with the reason, for example
   `"speed.cloudflare.com: status 429"` (the server limits how much one
-  address downloads), `"lookup failed"`, `"TLS error"` or `"no reply"`.
+  address downloads), `"lookup failed"`, `"TLS error"`, `"no reply"`,
+  `"no probe result"`, or `"speed.cloudflare.com: 3 of 4 downloads refused
+  (status 429)"` (a run with a result, but the other file gave a run with
+  fewer refused downloads).
 - The relay list is the one that the Mullvad app stores on disk.
 
 ## Release
