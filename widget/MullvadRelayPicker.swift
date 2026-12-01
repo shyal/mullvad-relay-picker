@@ -713,8 +713,9 @@ final class Job {
             DispatchQueue.global().async {
                 let (passed, output) = self.runUninstall(removeDevice: removeDevice)
                 DispatchQueue.main.async {
+                    // Cleared before `done`, which can quit the app (see `applicationShouldTerminate`).
+                    self.uninstalling = false
                     if !passed {
-                        self.uninstalling = false
                         self.stopping = false
                         self.stayStopped("The uninstall failed: " + lastLine(output))
                     }
@@ -903,6 +904,12 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// No quit while an uninstall runs: its output pipe would close, the uninstall
+    /// would stop part way, and the device and the login item could stay.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        job?.uninstalling == true ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ note: Notification) {
         job?.stop()
     }
@@ -940,7 +947,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 menu.addItem(command("Uninstall…", #selector(uninstall)))
             }
         }
-        menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        if !uninstalling {
+            menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        }
         load()
     }
 
