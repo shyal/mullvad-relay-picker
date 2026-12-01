@@ -295,8 +295,8 @@ while pgrep -f "$WATCHDOG_PATTERN" > /dev/null && [ $i -lt 5 ]; do
 done
 if pids=$(pgrep -f "$WATCHDOG_PATTERN"); then
   pids=$(echo $pids)
-  echo "the watchdog of an earlier run still runs (PID $pids). It restores Mullvad: see tests/macos.log. Wait for it to end."
-  echo "If it never ends (for example, the restore gets no internet), stop it with: kill -9 $pids (it ignores other signals)."
+  echo "an earlier run (its test or its restore) still runs: watchdog PID $pids. See tests/macos.log. Wait for it to end."
+  echo "If it never ends (for example, the restore gets no internet), stop it with: kill -9 $pids (a watchdog ignores other signals)."
   echo "Then the restore is not finished: check Mullvad (mullvad status) and lockdown mode (mullvad lockdown-mode get) by hand."
   exit 1
 fi
@@ -335,7 +335,9 @@ finish() {
   restore "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" || FAILED=1
   touch "$DONE"
   # The watchdog sees $DONE within 1 s and ends. Wait for it, so that a run
-  # right after this one does not find it.
+  # right after this one does not find it. Mullvad is restored now, so a stop
+  # signal in this second does not change the result.
+  trap '' INT TERM HUP
   wait "$WATCHDOG" 2> /dev/null
   if [ $FAILED -eq 0 ]; then say "RESULT: PASS"; else say "RESULT: FAIL"; fi
   exit $FAILED
