@@ -10,6 +10,11 @@
 #   sh widget/build.sh --notarize   send the signed app to Apple, and staple the ticket
 #                                   to it (before --zip). Needs SIGN_IDENTITY and
 #                                   NOTARY_KEY, NOTARY_KEY_ID, NOTARY_ISSUER (below)
+#   sh widget/build.sh --prebuilt   run no cargo: take the programs that an earlier
+#                                   `cargo build --release --locked` (with --target
+#                                   aarch64-apple-darwin and x86_64-apple-darwin for
+#                                   --universal) left in target/, with
+#                                   MACOSX_DEPLOYMENT_TARGET=13.0 as below
 #
 # With no SIGN_IDENTITY, the app is signed with no identity ("ad hoc") and is not
 # notarized. SIGN_IDENTITY is a Developer ID Application identity in a keychain,
@@ -21,12 +26,13 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-universal=0 zip=0 notarize=0
+universal=0 zip=0 notarize=0 prebuilt=0
 for arg in "$@"; do
   case "$arg" in
     --universal) universal=1 ;;
     --zip) zip=1 ;;
     --notarize) notarize=1 ;;
+    --prebuilt) prebuilt=1 ;;
     --icon)
       work=$(mktemp -d)
       swiftc -O -o "$work/icon" widget/icon.swift
@@ -56,9 +62,11 @@ rm -rf "$app"
 mkdir -p "$bin" "$app/Contents/Resources"
 
 if [ "$universal" = 1 ]; then
-  for arch in aarch64 x86_64; do
-    cargo build --release --locked --target "$arch-apple-darwin"
-  done
+  if [ "$prebuilt" = 0 ]; then
+    for arch in aarch64 x86_64; do
+      cargo build --release --locked --target "$arch-apple-darwin"
+    done
+  fi
   lipo -create -output "$bin/mullvad-relay-picker" \
     target/aarch64-apple-darwin/release/mullvad-relay-picker \
     target/x86_64-apple-darwin/release/mullvad-relay-picker
@@ -68,7 +76,7 @@ if [ "$universal" = 1 ]; then
   lipo -create -output "$bin/MullvadRelayPicker" widget/build/MullvadRelayPicker-arm64 widget/build/MullvadRelayPicker-x86_64
   rm widget/build/MullvadRelayPicker-arm64 widget/build/MullvadRelayPicker-x86_64
 else
-  cargo build --release --locked
+  [ "$prebuilt" = 1 ] || cargo build --release --locked
   cp target/release/mullvad-relay-picker "$bin/mullvad-relay-picker"
   swiftc -O -target "$(uname -m)-apple-macos$MACOSX_DEPLOYMENT_TARGET" -o "$bin/MullvadRelayPicker" widget/MullvadRelayPicker.swift
 fi
@@ -109,7 +117,14 @@ if [ "$notarize" = 1 ]; then
     exit 1
   fi
   rm -rf "$work"
-  xcrun stapler staple "$app"
+  # Right after Accepted, the ticket is sometimes not yet on Apple's servers
+  # for stapler: try 3 times, 20 s apart.
+  tries=0
+  until xcrun stapler staple "$app"; do
+    tries=$((tries + 1))
+    [ "$tries" -lt 3 ] || { echo "notarization: stapler could not staple the ticket" >&2; exit 1; }
+    sleep 20
+  done
   xcrun stapler validate "$app"
   echo "notarized: $(pwd)/$app"
 fi

@@ -16,7 +16,10 @@ name: Release
 # README, "Release"), the app is signed with it and notarized by Apple, so
 # macOS opens it with no xattr step. With no such secrets, it is signed ad hoc,
 # as before. The secrets are those of the environment, which lets only tags v*
-# deploy to it, so a run on another branch or tag does not get them.
+# deploy to it, so a run on another branch or tag does not get them. That rule
+# limits the tag, not the commit: anyone who can push a tag v* can push one on
+# a commit with a changed workflow, unless a tag ruleset or required reviewers
+# of the environment stop it (see the README).
 
 on:
   push:
@@ -55,6 +58,22 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      # Before the Developer ID is in a keychain: cargo runs the build scripts
+      # and proc-macros of every dependency, which must not get to sign or
+      # notarize anything. The build step then runs build.sh with --prebuilt,
+      # which runs no cargo. (Only skipping cargo there is safe: a build
+      # script can make itself run again, e.g. with rerun-if-env-changed on a
+      # variable that only the build step has.) The same command and
+      # MACOSX_DEPLOYMENT_TARGET as build.sh. This keeps the keychain and the
+      # key from them, not the runner: a separate job, with no secrets, would
+      # also keep what they leave on it (a process, a changed file) away.
+      - name: Compile the program
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          for arch in aarch64 x86_64; do
+            cargo build --release --locked --target "$arch-apple-darwin"
+          done
       - name: Import the Developer ID
         if: env.DEVELOPER_ID == 'true'
         env:
@@ -70,8 +89,9 @@ jobs:
           security unlock-keychain -p "$password" "$keychain"
           # If the import fails, the last step deletes the .p12.
           printf '%s' "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          # -x: the private key cannot be exported from the keychain again.
           security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" \
-            -T /usr/bin/codesign
+            -x -T /usr/bin/codesign
           rm "$RUNNER_TEMP/certificate.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
@@ -82,7 +102,10 @@ jobs:
             | awk '/"Developer ID Application: / { print $2 }')
           count=$(printf '%s' "$hashes" | grep -c . || true)
           if [ "$count" -ne 1 ]; then
-            echo "::error::the .p12 has $count Developer ID Application identities: export exactly one, with its private key"
+            echo "::error::the .p12 has $count valid Developer ID Application identities: export exactly one, with its private key"
+            # Without -v, the invalid ones too, with the reason (an untrusted
+            # chain, an expired or revoked certificate).
+            security find-identity -p codesigning "$keychain"
             exit 1
           fi
           echo "SIGN_IDENTITY=$hashes" >> "$GITHUB_ENV"
@@ -94,11 +117,11 @@ jobs:
           NOTARY_ISSUER: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
           if [ "$DEVELOPER_ID" = true ]; then
-            sh widget/build.sh --universal --notarize --zip
+            sh widget/build.sh --universal --prebuilt --notarize --zip
             # Gatekeeper accepts it: Developer ID signed and notarized.
             spctl --assess --type execute --verbose widget/build/MullvadRelayPicker.app
           else
-            sh widget/build.sh --universal --zip
+            sh widget/build.sh --universal --prebuilt --zip
           fi
           codesign --verify --deep --strict widget/build/MullvadRelayPicker.app
           # One zip, and its SHA-256 in the format of `shasum -a 256 -c`.

@@ -494,8 +494,9 @@ Apple Developer Program. Once you have it:
    `.p8` file (only once), and note its key ID and the issuer ID.
 3. Make the environment `release` of the repository, which only tags `v*`
    can deploy to: on GitHub, Settings, Environments, New environment, name
-   `release`; under "Deployment branches and tags", choose "Selected branches
-   and tags" and add a rule of type Tag with the pattern `v*`. Or:
+   `release` (or open it, if a release run already made it); under
+   "Deployment branches and tags", choose "Selected branches and tags" and
+   add a rule of type Tag with the pattern `v*`. Or:
    ```
    echo '{"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}' \
      | gh api -X PUT repos/{owner}/{repo}/environments/release --input -
@@ -505,6 +506,14 @@ Apple Developer Program. Once you have it:
    if it does not exist, with no rule, so any branch could then use it. Do
    not store the secrets in the repository: those reach every run of every
    workflow, on any branch.
+
+   The rule limits the tag, not the commit: anyone with write access can
+   push a tag `v*` on a commit with a changed workflow, and its run gets the
+   secrets. If others can write to the repository, also restrict who makes
+   such tags (Settings, Rules, Rulesets, New tag ruleset: target `v*`,
+   "Restrict creations", with only you in the bypass list), or add yourself
+   as a required reviewer of the environment, so each release run waits for
+   your approval.
 4. Store them as secrets of the environment `release`:
    ```
    base64 -i DeveloperID.p12 | gh secret set MACOS_CERTIFICATE_P12 --env release
