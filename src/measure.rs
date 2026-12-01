@@ -115,9 +115,12 @@ pub struct Sample {
 /// What the downloads of a full test got.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Load {
-    /// The servers of `LOAD_FILES` that sent the file: they replied 200 to at
-    /// least one download. In the tunnel there is one; a direct test can have
-    /// both, as a download asks for the other file after a request that fails.
+    /// The servers of `LOAD_FILES` that sent the file: they replied to at
+    /// least one download. Through a relay the reply had the status 200; on
+    /// the direct line it could have any status below 400, after redirects
+    /// (see `direct_download`). In the tunnel there is one; a direct test can
+    /// have both, as a download asks for the other file after a request that
+    /// fails.
     pub hosts: Vec<String>,
     /// The bytes of the file that each download got in the timed part, after
     /// `LOAD_WARMUP`: about `LOAD_TIME`. On the direct line it can be up to
