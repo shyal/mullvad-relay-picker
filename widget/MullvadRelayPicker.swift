@@ -648,7 +648,7 @@ final class Job {
     private func askForDevice() {
         // A stop or an uninstall can have begun while `setup --no-new-key` ran.
         guard canStart else { return }
-        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see the README)."
+        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see docs/setup.md)."
         asking = true
         let yes = ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"])
         asking = false

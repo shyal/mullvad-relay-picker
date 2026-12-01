@@ -226,7 +226,7 @@ fn key_step(new_key: bool, no_new_key: bool, has_key: bool) -> KeyStep {
     }
 }
 
-/// The key and the split tunnel list: see "What setup does" in the README.
+/// The key and the split tunnel list: see docs/setup.md.
 /// With a key and no --new-key, no new key, but a key of an earlier `setup
 /// --new-key` whose reply was lost is adopted or deleted (see `key::recover`).
 /// If that fails, the old key still works: setup goes on, and tries again the
@@ -340,7 +340,7 @@ fn writable_warning(exe: &str) -> String {
          with a Developer ID and notarized."
     } else {
         "Install it in a folder that root owns, with no folder above it that you can write to: \
-         see \"What setup does\" in the README."
+         see \"The split tunnelling list\" in docs/setup.md."
     };
     format!(
         "Warning: you can write to {exe} or a folder above it, so any program of yours can put a \
@@ -611,7 +611,7 @@ fn ping_set_name(relays: &Relays, center: Option<&Relay>, name: &str) -> String 
 
 /// The advice after tests with no handshake.
 const KEY_HINT: &str = "if no relay gives a handshake, the key of this program may be blocked or \
-                        removed from the Mullvad account: see \"Handshake limit\" in the README";
+                        removed from the Mullvad account: see \"When no relay answers your key\" in docs/setup.md";
 
 fn pool_from<'a>(
     relays: &'a Relays,

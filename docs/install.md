@@ -1,0 +1,169 @@
+# Install
+
+## macOS app (download)
+
+The app needs macOS 13 or later, and one build runs on both Apple silicon and
+Intel.
+
+### 1. Download
+
+Download from Terminal rather than Safari. By default Safari unzips downloads
+and moves the zip to the Trash, and you need the zip itself for the checks. Set
+`v` to the version you want:
+
+```
+v=0.1.1
+u=https://github.com/shyal/mullvad-relay-picker/releases/download/v$v
+curl -fLO $u/MullvadRelayPicker-$v-macos.zip
+curl -fLO $u/MullvadRelayPicker-$v-macos.zip.sha256
+curl -fLO $u/MullvadRelayPicker-$v-macos.zip.sigstore.json
+```
+
+If you're logged in to `gh`, this one line gets all three files:
+
+```
+gh release download v$v -R shyal/mullvad-relay-picker -p 'MullvadRelayPicker-*-macos.zip*'
+```
+
+### 2. Check it
+
+Do this before you unzip anything. The app's test program goes on Mullvad's
+split tunnelling list, which means it bypasses the VPN, so a tampered copy
+would bypass it too. From the folder with the three files:
+
+```
+shasum -a 256 -c MullvadRelayPicker-$v-macos.zip.sha256
+gh attestation verify MullvadRelayPicker-$v-macos.zip \
+  --bundle MullvadRelayPicker-$v-macos.zip.sigstore.json \
+  -R shyal/mullvad-relay-picker \
+  --cert-identity https://github.com/shyal/mullvad-relay-picker/.github/workflows/release.yml@refs/tags/v$v \
+  --source-ref refs/tags/v$v --deny-self-hosted-runners
+```
+
+The `shasum` line compares the zip against the SHA-256 published with the
+release (it's also in the release notes). Since that hash comes from the same
+place as the zip, it only tells you the download isn't corrupted, not that
+nobody swapped both.
+
+The `gh attestation verify` line is the one that catches tampering. When the
+release workflow builds the zip, GitHub Actions signs a statement saying "this
+workflow, in this repo, at this tag, produced a file with this hash", using a
+short-lived Sigstore certificate. The command checks that the statement
+matches your zip, and that it was signed for exactly
+`.github/workflows/release.yml` in this repo, at tag `v<version>`, on one of
+GitHub's own runners. A swapped zip, or a statement signed by any other
+workflow, repo or tag, fails. With `--bundle` it reads the statement from the
+`.sigstore.json` file, so you don't need to be logged in. Without `--bundle`
+it fetches it from GitHub, which needs `gh auth login`.
+
+Releases up to v0.1.1 don't have these files.
+
+### 3. Install
+
+Unzip it and move `MullvadRelayPicker.app` to Applications. Keep it there,
+since Mullvad recognises the test program by its location.
+
+### 4. First launch
+
+The first line of the release notes says how the app is signed.
+
+If it's signed with a Developer ID and notarized by Apple, just open it.
+
+If it's signed ad hoc and not notarized (v0.1.1 is, and the notes say so for
+any later release that is), macOS will refuse to open it the first time if
+you downloaded the zip with a browser. Once you've done the checks in step 2,
+clear the quarantine flag and then open it:
+
+```
+/usr/bin/xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
+```
+
+This switches off macOS's own check for this app, which is why the checks in
+step 2 matter. If you downloaded with `curl` or `gh`, you can skip it, as
+neither marks the file as downloaded.
+
+## What happens on first launch
+
+You need the Mullvad app installed and logged in.
+
+When MullvadRelayPicker starts without a key it can use (always the case on
+first launch), it asks before adding a device to your Mullvad account (see
+[What setup does](setup.md)). Clicking "Add the Device" agrees to that one
+setup. If setup fails, the menu shows the error, and testing stays paused
+until you click "Try again" (which asks again) or restart the app.
+
+After that it tests relays in the background, the same way `watch` does, and
+shows the results in the menu bar. Quitting the app stops the tests.
+
+The menu also has:
+
+- **Start at login**
+- **Show the log**, which opens `~/Library/Logs/MullvadRelayPicker.log`
+- **Countries**, which sets where it's allowed to switch to. By default
+  that's only the country you've picked in Mullvad. Tick more countries to
+  add them, or choose "All countries". With a lot of relays to choose from
+  (more than 50), it only tests the ones near you: see
+  [How watch picks relays](how-it-works.md#how-watch-picks-relays).
+
+## Building the macOS app yourself
+
+```
+sh install.sh
+```
+
+This builds the app, copies it to `/Applications` and opens it. You'll need
+Rust (`cargo`) and the Xcode command line tools (`swiftc`). An app you've
+built on your own Mac doesn't need the `xattr` step. If you only want to
+build it, `sh widget/build.sh` puts the app in
+`widget/build/MullvadRelayPicker.app`.
+
+## Linux, or the command line
+
+```
+cargo install --git https://github.com/shyal/mullvad-relay-picker
+mullvad-relay-picker setup
+mullvad-relay-picker run       # watch and the history page, in one process
+```
+
+On macOS, `setup` adds the program to Mullvad's split tunnelling list by its
+file path, so install it somewhere only root can write to first.
+[The split tunnelling list](setup.md#the-split-tunnelling-list) shows how. On
+Linux this doesn't apply.
+
+## Uninstall
+
+```
+mullvad-relay-picker uninstall                  # take it off the split tunnelling list
+mullvad-relay-picker uninstall --remove-device  # and remove its device from your account
+```
+
+`uninstall` first takes the program off Mullvad's split tunnelling list,
+along with any old copies whose files no longer exist. If other copies are
+still on the list, it names them, since they still bypass the VPN.
+
+With `--remove-device`, it then removes the program's device from your
+Mullvad account and deletes its key files. All copies on this computer share
+that one device (the key lives in `~/.config/mullvad-relay-picker/key.json`).
+By then the program is off the split tunnelling list, so if the VPN is on,
+the calls to Mullvad go through the VPN like any other traffic. That also
+means it works even if the device is already gone from your account. If
+Mullvad still lets the running program bypass the VPN, the calls go through
+one of its test tunnels instead, as in `setup`.
+
+If removing the device fails, run `uninstall --remove-device` again. If the
+key file exists but it can't read a key from it, it leaves the file alone and
+removes nothing: remove the device in the Mullvad app, delete the file, and
+run it again.
+
+Without `--remove-device`, the device stays on your account. You can remove
+it in the Mullvad app, or run `uninstall --remove-device` later.
+
+Afterwards, delete the program yourself. On macOS, running `setup` again
+would put it back on the list. On Linux, `setup` never adds a path to the
+list, so `uninstall` only matters for removing the device.
+
+In the macOS app, "Uninstall…" in the menu does the same thing, after asking
+you (with a tick box for removing the device). Then move the app to the Trash.
+If uninstalling fails, testing stays paused until you click "Try again" or
+the app restarts (with "Start at login" on, that's your next login), and
+restarting puts the app back on the list.
