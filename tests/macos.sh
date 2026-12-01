@@ -333,10 +333,15 @@ FAILED=0
 finish() {
   trap - EXIT
   restore "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" || FAILED=1
-  # Mullvad is restored now, so a stop signal from here on does not change the
-  # result.
+  # The restore step is over (it passed, or it failed and sent its
+  # notification), so a stop signal from here on does not change the result.
   trap '' INT TERM HUP
-  touch "$DONE"
+  if ! touch "$DONE"; then
+    # The watchdog would wait for $DONE until the time limit, then restore again.
+    say "cannot write $DONE: stop the watchdog"
+    kill -KILL "$WATCHDOG" 2> /dev/null
+    FAILED=1
+  fi
   # The watchdog sees $DONE within 1 s and ends. Wait for it, so that a run
   # right after this one does not find it.
   wait "$WATCHDOG" 2> /dev/null
