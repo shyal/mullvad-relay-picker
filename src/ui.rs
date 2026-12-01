@@ -8,7 +8,7 @@ use crate::{mullvad, store, Res};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PAGE: &str = include_str!("ui.html");
 
@@ -35,6 +35,9 @@ pub fn serve(listener: TcpListener, relays: &Relays, countries: &[String]) {
 /// The most bytes read for the request line and the headers.
 const MAX_HEAD: usize = 8192;
 
+/// The most time to read the request line and the headers.
+const HEAD_TIME: Duration = Duration::from_secs(5);
+
 /// What the page may load: its own inline style and script, and data.json.
 /// Nothing from another site, and no other site can put the page in a frame.
 const CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
@@ -44,22 +47,23 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 ///
 /// The reply is only for a `Host` of `127.0.0.1:<port>` or `localhost:<port>`.
 /// A website can point its own name at 127.0.0.1 (DNS rebinding): the browser
-/// then sends that name as the `Host`, and gets 403, so the page of that
-/// website cannot read the history.
+/// then sends that name as the `Host`. The connection is closed with no reply,
+/// so the page of that website cannot read the history, nor see what answered.
+/// A head that is too long, too slow or cut short also gets no reply.
 fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let port = stream.local_addr()?.port();
-    let (status, kind, body) = match read_head(&mut stream)? {
-        None => ("400 Bad Request", "text/plain", "bad request".to_owned()),
-        Some(head) if !host_ok(&head, port) => ("403 Forbidden", "text/plain", "forbidden".to_owned()),
-        Some(head) => {
-            let path = head.split_whitespace().nth(1).unwrap_or("/");
-            match path.split('?').next().unwrap_or("/") {
-                "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
-                "/data.json" => ("200 OK", "application/json", data(relays, countries).to_string()),
-                _ => ("404 Not Found", "text/plain", "not found".to_owned()),
-            }
-        }
+    let mut timed = Timed {
+        stream: &stream,
+        deadline: Instant::now() + HEAD_TIME,
+    };
+    let Some(head) = read_head(&mut timed)?.filter(|head| host_ok(head, port)) else {
+        return Ok(());
+    };
+    let path = head.split_whitespace().nth(1).unwrap_or("/");
+    let (status, kind, body) = match path.split('?').next().unwrap_or("/") {
+        "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
+        "/data.json" => ("200 OK", "application/json", data(relays, countries).to_string()),
+        _ => ("404 Not Found", "text/plain", "not found".to_owned()),
     };
     write!(
         stream,
@@ -71,25 +75,44 @@ fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::
     stream.write_all(body.as_bytes())
 }
 
+/// A connection that gives up at `deadline`: each read waits only for the time
+/// that is left. So a client that sends one byte at a time cannot keep it open.
+struct Timed<'a> {
+    stream: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
 /// The request line and the headers, up to the empty line. `None` if the
-/// connection ends first, or the head is longer than `MAX_HEAD`.
+/// connection ends first, or the head with its empty line is longer than `MAX_HEAD`.
 fn read_head(stream: &mut impl Read) -> std::io::Result<Option<String>> {
     let mut head = Vec::new();
     let mut chunk = [0u8; 1024];
-    loop {
-        if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
-            head.truncate(end);
-            return Ok(Some(String::from_utf8_lossy(&head).into_owned()));
-        }
-        if head.len() >= MAX_HEAD {
-            return Ok(None);
-        }
-        let n = stream.read(&mut chunk)?;
+    while head.len() < MAX_HEAD {
+        let room = chunk.len().min(MAX_HEAD - head.len());
+        let n = stream.read(&mut chunk[..room])?;
         if n == 0 {
             return Ok(None);
         }
+        // The end can start in the last 3 bytes of the chunks before.
+        let from = head.len().saturating_sub(3);
         head.extend_from_slice(&chunk[..n]);
+        if let Some(end) = head[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            head.truncate(from + end);
+            return Ok(Some(String::from_utf8_lossy(&head).into_owned()));
+        }
     }
+    Ok(None)
 }
 
 /// True if the head has exactly one `Host` header, and it names this computer
@@ -105,10 +128,21 @@ fn host_ok(head: &str, port: u16) -> bool {
         return false;
     };
     let (name, host_port) = match host.rsplit_once(':') {
-        Some((name, p)) => (name, p.parse::<u16>().ok()),
+        Some((name, p)) => (name, port_number(p)),
         None => (host, Some(80)),
     };
     host_port == Some(port) && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost"))
+}
+
+/// The port in a `Host`: only ASCII digits, and no 0 in front. `+8765` and
+/// `08765` are not a port here, though Rust would read them as 8765.
+fn port_number(p: &str) -> Option<u16> {
+    let digits = !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    if digits && !p.starts_with('0') {
+        p.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// Each line of a history file that is valid JSON. A bad line is skipped.
@@ -207,15 +241,30 @@ mod tests {
             &head("Host: 127.0.0.1:8765\r\nHost: evil.example:8765\r\n"),
             8765
         ));
-        // A Host in the request line is not a header.
+        // Only the header named Host counts, not one that ends in Host.
         assert!(!host_ok("GET / HTTP/1.1\r\nX-Host: 127.0.0.1:8765", 8765));
+        // A host in the request line is not a Host header.
+        assert!(!host_ok("GET http://127.0.0.1:8765/ HTTP/1.1\r\nAccept: */*", 8765));
     }
 
-    /// Gives the bytes a few at a time, as a socket can.
-    struct Slow<'a>(&'a [u8]);
+    #[test]
+    fn port_is_digits_only_with_no_zero_in_front() {
+        assert!(!host_ok(&head("Host: 127.0.0.1:+8765\r\n"), 8765));
+        assert!(!host_ok(&head("Host: 127.0.0.1:08765\r\n"), 8765));
+        assert!(!host_ok(&head("Host: 127.0.0.1:\r\n"), 8765));
+        assert_eq!(port_number("8765"), Some(8765));
+        assert_eq!(port_number("+8765"), None);
+        assert_eq!(port_number("08765"), None);
+        assert_eq!(port_number("0"), None);
+        assert_eq!(port_number(" 8765"), None);
+        assert_eq!(port_number("65536"), None);
+    }
+
+    /// Gives the bytes `step` at a time, as a socket can.
+    struct Slow<'a>(&'a [u8], usize);
     impl Read for Slow<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.0.len().min(buf.len()).min(7);
+            let n = self.0.len().min(buf.len()).min(self.1);
             buf[..n].copy_from_slice(&self.0[..n]);
             self.0 = &self.0[n..];
             Ok(n)
@@ -225,14 +274,52 @@ mod tests {
     #[test]
     fn head_is_read_over_several_reads() {
         let request = b"GET / HTTP/1.1\r\nHost: 127.0.0.1:8765\r\n\r\nbody";
-        let got = read_head(&mut Slow(request)).unwrap();
-        assert_eq!(got.as_deref(), Some("GET / HTTP/1.1\r\nHost: 127.0.0.1:8765"));
+        // With 1 or 2 bytes a read, the empty line comes in more than one read.
+        for step in [1, 2, 7, 1024] {
+            let got = read_head(&mut Slow(request, step)).unwrap();
+            assert_eq!(got.as_deref(), Some("GET / HTTP/1.1\r\nHost: 127.0.0.1:8765"));
+        }
     }
 
     #[test]
     fn head_without_end_or_too_long_is_none() {
-        assert_eq!(read_head(&mut Slow(b"GET / HTTP/1.1\r\nHost: x")).unwrap(), None);
+        assert_eq!(read_head(&mut Slow(b"GET / HTTP/1.1\r\nHost: x", 7)).unwrap(), None);
         let long = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD));
-        assert_eq!(read_head(&mut Slow(long.as_bytes())).unwrap(), None);
+        assert_eq!(read_head(&mut Slow(long.as_bytes(), 7)).unwrap(), None);
+        // The head with its empty line fits in MAX_HEAD exactly, or not at all.
+        let line = "GET / HTTP/1.1\r\nX: ";
+        let fits = format!("{line}{}\r\n\r\n", "a".repeat(MAX_HEAD - line.len() - 4));
+        assert!(read_head(&mut Slow(fits.as_bytes(), 1024)).unwrap().is_some());
+        let over = format!("{line}{}\r\n\r\n", "a".repeat(MAX_HEAD - line.len() - 3));
+        assert_eq!(read_head(&mut Slow(over.as_bytes(), 1024)).unwrap(), None);
+    }
+
+    /// The whole reply of the server at `port` to `request`.
+    fn ask(port: u16, request: &str) -> Vec<u8> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).unwrap();
+        reply
+    }
+
+    #[test]
+    fn server_answers_only_this_computer() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relays: &'static Relays = Box::leak(Box::new(crate::relays::example()));
+        std::thread::spawn(move || serve(listener, relays, &[]));
+
+        let reply = ask(port, &format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+        let reply = String::from_utf8(reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
+        assert!(reply.contains("\r\nX-Content-Type-Options: nosniff\r\n"));
+        assert!(reply.contains(&format!("\r\nContent-Security-Policy: {CSP}\r\n")));
+        assert!(reply.ends_with(PAGE));
+
+        // DNS rebinding: the connection is closed, with not one byte.
+        let reply = ask(port, &format!("GET / HTTP/1.1\r\nHost: evil.example:{port}\r\n\r\n"));
+        assert!(reply.is_empty());
     }
 }
