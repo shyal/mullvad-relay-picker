@@ -11,7 +11,7 @@ browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it cou
 be disruptive. So I decided to write a little app that regularly pings and
 benchmarks nearby relays for transfer speeds, and picks the fastest one.
 
-<img src="docs/screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 10 ms. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays of the pool as bars, the last relay change, and the countries of the pool: Singapore, Malaysia, Indonesia.">
+<img src="docs/screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 10 ms and 455 Mbps. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays of the pool as bars, the last relay change, and the countries of the pool: Singapore, Malaysia, Indonesia.">
 
 *The menu bar item, with synthetic data for a user in Singapore. See [History page and menu bar item](#history-page-and-menu-bar-item).*
 
@@ -155,7 +155,11 @@ The app runs `mullvad-relay-picker run` itself, from inside its bundle, and
 reads the data of the page. A build with `--data <address>` starts no job and
 only reads that address. In
 the bar it shows a small graph of the last 2 hours of the current relay, the
-city code, and the newest small test. A red bar is a test with no handshake.
+city code, the newest small test, and the download speed of the newest full
+test. A red bar is a test with no handshake. The speed, or "failed" in red
+after a full test that failed, is dim when that test is more than 6 hours
+old. The menu names the same full test, and after a failed one the test
+before it.
 The picture at the top of this page shows it with its menu open.
 
 The pictures show synthetic data for a user in Singapore, not a real history.
