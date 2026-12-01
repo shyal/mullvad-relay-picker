@@ -58,8 +58,8 @@ let staleSpeedSeconds = 6.0 * 3600
 /// relay with a result, so one slow test alone does not change it.
 let barSpeedTests = 3
 /// Of these, only the tests that are at most this many seconds older than the
-/// newest one count. The mullvad-relay-picker program uses the same age for
-/// the usual speed of a relay (`USUAL_AGE`).
+/// newest one count. The mullvad-relay-picker program also takes the same 7
+/// days for the usual speed of a relay (`USUAL_AGE`), but counts them from now.
 let barSpeedAgeSeconds = 7.0 * 24 * 3600
 
 // MARK: - Data
@@ -139,19 +139,23 @@ struct History {
         tests.filter { $0.relay == relay }.max { $0.at < $1.at }
     }
 
-    /// The speed in the bar for `relay`: the median of its newest
+    /// The full tests that the speed in the bar takes for `relay`: its newest
     /// `barSpeedTests` full tests with a result, of the `barSpeedAgeSeconds`
-    /// before the newest of them. With an even count, the higher of the two in
-    /// the middle: a test can measure a speed that is too low (the line busy
-    /// with something else, a server that sends little), not one that is too
-    /// high. The program takes the usual speed of a relay the same way. `nil`
-    /// if it has none.
-    func barSpeed(of relay: String) -> Double? {
+    /// before the newest of them. Empty if it has none.
+    func barTests(of relay: String) -> [FullTest] {
         let all = tests.filter { $0.relay == relay && !$0.failed }.sorted { $0.at > $1.at }
-        guard let newest = all.first else { return nil }
-        let recent = all.prefix(barSpeedTests).filter { newest.at - $0.at <= barSpeedAgeSeconds }
-        let speeds = recent.map { $0.mbps }.sorted()
-        return speeds[speeds.count / 2]
+        guard let newest = all.first else { return [] }
+        return all.prefix(barSpeedTests).filter { newest.at - $0.at <= barSpeedAgeSeconds }
+    }
+
+    /// The speed in the bar for `relay`: the median of `barTests`. With an
+    /// even count, the higher of the two in the middle: a test can measure a
+    /// speed that is too low (the line busy with something else, a server that
+    /// sends little), not one that is too high. The program takes the usual
+    /// speed of a relay the same way. `nil` if it has none.
+    func barSpeed(of relay: String) -> Double? {
+        let speeds = barTests(of: relay).map { $0.mbps }.sorted()
+        return speeds.isEmpty ? nil : speeds[speeds.count / 2]
     }
 
     /// The countries of the location set in Mullvad. Empty if it is not known.
@@ -815,11 +819,19 @@ func barContent(_ history: History?, problem: String?, now: Double = Date().time
 
 /// The newest full test of a relay as text, failed or not, as the bar shows it.
 /// After a failed test, the line under it is the newest test before it with a
-/// result. Empty if the relay has no full test.
+/// result. When the bar shows the relay with a speed that is not the speed of
+/// that test, the line under it says where the speed in the bar comes from.
+/// Empty if the relay has no full test.
 func fullTestLines(_ h: History, of relay: String, now: Double) -> [String] {
     guard let newest = h.newestFullTest(of: relay) else { return [] }
     let result = { (t: FullTest) in "score \(whole(t.score)) ms, \(mbpsText(t.mbps)), \(ago(t.at, now: now))" }
-    if !newest.failed { return ["Last full test: " + result(newest)] }
+    if !newest.failed {
+        let last = "Last full test: " + result(newest)
+        guard relay == h.connected, let bar = h.barSpeed(of: relay), mbpsText(bar) != mbpsText(newest.mbps) else { return [last] }
+        let count = h.barTests(of: relay).count
+        let which = count == 2 ? "the faster of the newest 2 full tests" : "the median of the newest \(count) full tests"
+        return [last, "In the bar: \(mbpsText(bar)), \(which)"]
+    }
     let failed = "Last full test failed, \(ago(newest.at, now: now))"
     guard let before = h.tests.filter({ $0.relay == relay && !$0.failed }).max(by: { $0.at < $1.at }) else { return [failed] }
     return [failed, "Before: " + result(before)]

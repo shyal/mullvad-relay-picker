@@ -59,7 +59,9 @@ pub struct Sample {
     pub loaded_ms: f64,
     pub down_mbps: f64,
     /// What the downloads got, to explain `down_mbps`. Not in samples of
-    /// earlier versions, nor when no server answered.
+    /// earlier versions, nor when no download got a reply of 200 from a
+    /// server of `LOAD_FILES` (each one refused or gave no reply, or the
+    /// lookup of its name failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
 }
@@ -67,9 +69,12 @@ pub struct Sample {
 /// What the downloads of a full test got.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Load {
-    /// The servers that sent the file: see `LOAD_FILES`.
+    /// The servers of `LOAD_FILES` that sent the file: they replied 200 to at
+    /// least one download. In the tunnel there is one; a direct test can have
+    /// both, as each download goes to the second when the first refuses.
     pub hosts: Vec<String>,
-    /// The bytes of each download in the timed part, after `LOAD_WARMUP`.
+    /// The bytes of the file that each download got in the timed part, after
+    /// `LOAD_WARMUP`. The head of the HTTP reply is not counted.
     pub stream_bytes: Vec<u64>,
     /// The downloads whose file ended before the end of the test, warm-up
     /// included: after a reply of 200, the whole file arrived or the server
@@ -78,8 +83,9 @@ pub struct Load {
     /// a direct one then gets the file again, one in the tunnel stops.
     pub ended: usize,
     /// The download ran two times (see `SLOW_RATIO`): the speed of the run
-    /// that was not kept. Not there if the second run had no result (no
-    /// server answered): then the first run is kept.
+    /// that was not kept. Not there if the second run had no result (the
+    /// server refused or gave no reply, or the lookup failed): then the first
+    /// run is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_mbps: Option<f64>,
 }
@@ -207,7 +213,8 @@ pub fn direct() -> Sample {
     let idle = Idle::new(&probes);
     let (probes, mbps, load) = direct_loaded();
     let mut sample = Sample::new("direct", 0.0, dns, idle.ms, (idle.loaded_ms(&probes), mbps));
-    sample.load = Some(load);
+    // No server sent the file: there is nothing to explain.
+    sample.load = Some(load).filter(|l| !l.hosts.is_empty());
     sample
 }
 

@@ -184,10 +184,47 @@ struct Download {
     socket: SocketHandle,
     tls: ClientConnection,
     requested: bool,
-    /// The start of the reply: "HTTP/1.1 200".
+    /// The head of the reply that arrived: the status line and the headers,
+    /// up to and with the empty line that ends them. See `body_bytes`.
     head: Vec<u8>,
-    /// The bytes of the file that arrived.
+    /// The bytes of the file that arrived: the body of the reply, not its head.
     bytes: u64,
+}
+
+/// The end of the head of an HTTP reply: an empty line.
+const HEAD_END: &[u8] = b"\r\n\r\n";
+
+/// Take `piece`, the next plain bytes of a reply: add the part that belongs to
+/// the head to `head`, and return the number of bytes of the body.
+fn body_bytes(head: &mut Vec<u8>, piece: &[u8]) -> u64 {
+    if head.ends_with(HEAD_END) {
+        return piece.len() as u64;
+    }
+    for (i, &byte) in piece.iter().enumerate() {
+        head.push(byte);
+        if head.ends_with(HEAD_END) {
+            return (piece.len() - i - 1) as u64;
+        }
+    }
+    0
+}
+
+/// True if the status line in `head` is there and its status is not 200.
+fn status_refused(head: &[u8]) -> bool {
+    head.len() >= 12 && &head[9..12] != b"200"
+}
+
+/// True if the whole head of the reply arrived, with the status 200: the
+/// server sends the file.
+fn replied(head: &[u8]) -> bool {
+    head.ends_with(HEAD_END) && head.get(9..12) == Some(b"200".as_slice())
+}
+
+/// True if the file of a download ended (see `Load::ended`): it got a reply
+/// of 200, so it was connected, and now its socket can receive no more
+/// (`may_recv` false). A socket that never connected cannot receive either.
+fn download_ended(head: &[u8], may_recv: bool) -> bool {
+    replied(head) && !may_recv
 }
 
 /// The downloads of a full test: the probes while they ran, the speed in
@@ -200,9 +237,10 @@ struct Busy {
     file: (&'static str, &'static str),
 }
 
-/// The run to keep after a slow run `first` ran `again` (`None`: no server
-/// answered the second time): the faster one, with the speed of the other in
-/// `other_mbps`. The first if the two are the same, or if the second has no result.
+/// The run to keep after a slow run `first` ran `again` (`None`: the second
+/// time, the server refused or gave no reply, or the lookup of its name
+/// failed): the faster one, with the speed of the other in `other_mbps`. The
+/// first if the two are the same, or if the second has no result.
 fn keep_faster(first: Busy, again: Option<Busy>) -> Busy {
     match again {
         Some(mut again) if again.mbps > first.mbps => {
@@ -216,6 +254,22 @@ fn keep_faster(first: Busy, again: Option<Busy>) -> Busy {
         }
         None => first,
     }
+}
+
+/// The run to keep of a full test: `first`, or, if it is slow for the usual
+/// speed `usual` (see `SLOW_RATIO`), the faster of it and a second run of the
+/// same file, from `again`.
+fn rerun_if_slow(
+    first: Option<Busy>,
+    usual: Option<f64>,
+    again: impl FnOnce((&'static str, &'static str)) -> Option<Busy>,
+) -> Option<Busy> {
+    let first = first?;
+    if !slow(first.mbps, usual) {
+        return Some(first);
+    }
+    let second = again(first.file);
+    Some(keep_faster(first, second))
 }
 
 pub struct Tunnel {
@@ -373,15 +427,13 @@ impl Tunnel {
     /// The full measurement. It downloads data for some seconds. `usual`: the
     /// usual download speed of the relay (see `store::usual_mbps`). A run that
     /// is slow for it runs again, and the faster run is kept: see `SLOW_RATIO`.
+    /// The downloads get the first file of `LOAD_FILES` whose server sends it:
+    /// see `loaded`.
     pub fn sample(&mut self, relay: &str, tls: &Arc<ClientConfig>, usual: Option<f64>) -> Sample {
         let dns = self.dns_ms();
         let idle = self.idle();
-        let mut busy = LOAD_FILES.iter().find_map(|&file| self.loaded(tls, file));
-        if let Some(first) = busy.take_if(|b| slow(b.mbps, usual)) {
-            let again = self.loaded(tls, first.file);
-            busy = Some(keep_faster(first, again));
-        }
-        match busy {
+        let first = LOAD_FILES.iter().find_map(|&file| self.loaded(tls, file));
+        match rerun_if_slow(first, usual, |file| self.loaded(tls, file)) {
             Some(busy) => {
                 let mut sample = Sample::new(
                     relay,
@@ -393,7 +445,7 @@ impl Tunnel {
                 sample.load = Some(busy.load);
                 sample
             }
-            // No download server answered: the line was not busy, and the speed is unknown.
+            // No server sent a file: the line was not busy, and the speed is unknown.
             None => Sample::new(relay, self.handshake_ms, dns, idle.ms, (idle.ms, 0.0)),
         }
     }
@@ -444,8 +496,10 @@ impl Tunnel {
         }
     }
 
-    /// `LOAD_STREAMS` downloads of `file`, and probes while they run.
-    /// `None` if the server refuses.
+    /// `LOAD_STREAMS` downloads of `file`, and probes while they run. `None`
+    /// if the server is not seen to send the file: the lookup of its name
+    /// failed, it refused, or no download got the whole head of a reply of
+    /// 200 by the end (no connect, or no TLS handshake).
     fn loaded(&mut self, tls: &Arc<ClientConfig>, file: (&'static str, &'static str)) -> Option<Busy> {
         let (host, path) = file;
         let address = self.lookup(host).1?;
@@ -489,17 +543,16 @@ impl Tunnel {
             self.probe(&mut probes, warm.is_some());
         }
 
-        // A download whose file ended (see `Load::ended`): it got the start of
-        // the reply, so it was connected, and now it can receive no more.
         let ended = downloads
             .iter()
-            .filter(|d| d.head.len() == 12 && !self.sockets.get::<tcp::Socket>(d.socket).may_recv())
+            .filter(|d| download_ended(&d.head, self.sockets.get::<tcp::Socket>(d.socket).may_recv()))
             .count();
+        let sent = downloads.iter().any(|d| replied(&d.head));
         for socket in downloads.iter().map(|d| d.socket).chain(probes.open.map(|p| p.0)) {
             self.tcp_close(socket);
         }
         let (warm_at, warm_bytes) = warm?;
-        if refused || probes.times.is_empty() {
+        if refused || !sent || probes.times.is_empty() {
             return None;
         }
         let stream_bytes: Vec<u64> = downloads.iter().zip(&warm_bytes).map(|(d, w)| d.bytes - w).collect();
@@ -520,8 +573,8 @@ impl Tunnel {
 
     /// One pass for one download: take the data that arrived, send the request
     /// one time, and send what TLS has to send. Returns the bytes of the file
-    /// that arrived, and true if the server refused (a TLS error, or an HTTP
-    /// status that is not 200).
+    /// that arrived (the body of the reply, not its head), and true if the
+    /// server refused (a TLS error, or an HTTP status that is not 200).
     fn move_data(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> (u64, bool) {
         let socket = self.sockets.get_mut::<tcp::Socket>(d.socket);
         let mut bytes = 0u64;
@@ -534,9 +587,7 @@ impl Tunnel {
             });
             refused |= d.tls.process_new_packets().is_err();
             while let Ok(n @ 1..) = d.tls.reader().read(plain) {
-                bytes += n as u64;
-                let missing = 12usize.saturating_sub(d.head.len());
-                d.head.extend(&plain[..n.min(missing)]);
+                bytes += body_bytes(&mut d.head, &plain[..n]);
             }
             if refused || taken.unwrap_or(0) == 0 {
                 break;
@@ -552,7 +603,7 @@ impl Tunnel {
                 break;
             }
         }
-        refused |= d.head.len() == 12 && &d.head[9..] != b"200";
+        refused |= status_refused(&d.head);
         (bytes, refused)
     }
 
@@ -697,9 +748,70 @@ mod tests {
     }
 
     #[test]
-    fn a_second_run_that_no_server_answered_keeps_the_first_with_no_other_speed() {
+    fn a_second_run_with_no_result_keeps_the_first_with_no_other_speed() {
         let kept = keep_faster(run(2.0), None);
         assert_eq!(kept.mbps, 2.0);
         assert_eq!(kept.load.other_mbps, None);
+    }
+
+    #[test]
+    fn a_run_that_is_not_slow_does_not_run_again() {
+        let kept = rerun_if_slow(Some(run(30.0)), Some(100.0), |_| panic!("ran again"));
+        assert_eq!(kept.map(|k| k.mbps), Some(30.0));
+        // With no usual speed, nothing is slow.
+        let kept = rerun_if_slow(Some(run(1.0)), None, |_| panic!("ran again"));
+        assert_eq!(kept.map(|k| k.mbps), Some(1.0));
+        // With no first run, there is nothing to run again.
+        assert!(rerun_if_slow(None, Some(100.0), |_| panic!("ran again")).is_none());
+    }
+
+    #[test]
+    fn a_slow_run_runs_again_with_the_same_file_and_the_faster_is_kept() {
+        let mut first = run(1.0);
+        first.file = LOAD_FILES[1];
+        let mut asked = Vec::new();
+        let kept = rerun_if_slow(Some(first), Some(100.0), |file| {
+            asked.push(file);
+            Some(run(90.0))
+        })
+        .unwrap();
+        assert_eq!(asked, [LOAD_FILES[1]]);
+        assert_eq!(kept.mbps, 90.0);
+        assert_eq!(kept.load.other_mbps, Some(1.0));
+    }
+
+    #[test]
+    fn the_head_of_the_reply_is_not_counted_as_bytes_of_the_file() {
+        let mut head = Vec::new();
+        // The head arrives in two pieces, the second with the start of the body.
+        assert_eq!(body_bytes(&mut head, b"HTTP/1.1 200 OK\r\nContent-"), 0);
+        assert_eq!(body_bytes(&mut head, b"Length: 9\r\n\r\nabc"), 3);
+        let whole = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n";
+        assert_eq!(head, whole);
+        // After the head, all is body, an empty line too.
+        assert_eq!(body_bytes(&mut head, b"de\r\n\r\n"), 6);
+        assert_eq!(head, whole);
+    }
+
+    #[test]
+    fn a_reply_is_there_when_its_whole_head_with_status_200_arrived() {
+        assert!(replied(b"HTTP/1.1 200 OK\r\n\r\n"));
+        assert!(!replied(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n"));
+        assert!(!replied(b"HTTP/1.1 403 Forbidden\r\n\r\n"));
+        assert!(!replied(b"\r\n\r\n"));
+        assert!(status_refused(b"HTTP/1.1 403"));
+        // Not known yet: the status is not there.
+        assert!(!status_refused(b"HTTP/1.1 4"));
+        assert!(!status_refused(b"HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn a_file_ended_when_a_download_with_a_reply_can_receive_no_more() {
+        let head = b"HTTP/1.1 200 OK\r\n\r\n";
+        assert!(download_ended(head, false));
+        assert!(!download_ended(head, true));
+        // A download that never connected cannot receive either: it got no reply.
+        assert!(!download_ended(b"", false));
+        assert!(!download_ended(b"HTTP/1.1 403 Forbidden\r\n\r\n", false));
     }
 }

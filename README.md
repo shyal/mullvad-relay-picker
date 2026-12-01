@@ -358,7 +358,9 @@ newest of them (of two, the faster), so one slow test alone does not change
 it. A red bar is a test with no handshake. The speed, or "failed" in red after
 a full test that failed, is dim when the newest full test is more than 6 hours
 old. The menu names the newest full test, and after a failed one the test
-before it.
+before it. When the speed in the bar is not the speed of the newest full test,
+the menu says so under it: "In the bar: 106 Mbps, the median of the newest 3
+full tests".
 The picture at the top of this page shows it with its menu open.
 
 The pictures show synthetic data for a user in Singapore, not a real history.
@@ -467,9 +469,11 @@ container tests the Linux form.
   was removed before an add that failed; the key is dead, so the file can be deleted
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests. A
   test of this version or later has `load` with what its downloads got, to
-  explain a low speed; a test where no server answered has none. It has the
-  server (`hosts`), the bytes of each download in the timed 5 s
-  (`stream_bytes`), the downloads whose file ended before the end of the test,
+  explain a low speed. A test where no download got a reply of 200 has none:
+  each server refused or gave no reply, or the lookup of its name failed. It
+  has the servers that sent the file (`hosts`: one through a relay, one or both
+  for the direct line), the bytes of the file that each download got in the
+  timed 5 s, without the head of the reply (`stream_bytes`), the downloads whose file ended before the end of the test,
   warm-up included (`ended`: the whole file arrived, or the server closed the
   connection; not a download that timed out), and, after a slow run that ran
   again and got a result, the speed of the run that was not kept
