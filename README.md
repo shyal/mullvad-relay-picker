@@ -491,7 +491,9 @@ container tests the Linux form.
     5 s. The head of the reply is not counted.
   - `ended`: the downloads whose file ended before the end of the test, the
     first 1 s included. The whole file arrived, or the server closed the
-    connection. A download that timed out is not counted.
+    connection. A download that timed out is not counted. Through a relay a
+    download gets the file only once, so a download that ended means the
+    speed may be too low.
   - `other_mbps`: only after a slow run that ran again and got a result. The
     speed of the run that was not kept.
 - The relay list is the one that the Mullvad app stores on disk.

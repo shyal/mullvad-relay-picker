@@ -34,8 +34,15 @@ pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 /// that fails (see `direct_download`).
 /// Cloudflare answers 200 to `bytes=99999999` and 403 from 100000000 (seen
 /// 2026-12-01). The limit is not documented and may move, so 90 MB keeps a
-/// margin below it. This caps the measured speed at about 480 Mbps: 4
-/// downloads (`LOAD_STREAMS`) of 90 MB each over the 6 s of the test.
+/// margin below it.
+/// Through a relay each download gets the file once, and only the bytes after
+/// the 1 s warm-up count. So the measured speed is highest, about 480 Mbps,
+/// when the 4 files (`LOAD_STREAMS`) end just at the end of the 6 s test. On a
+/// faster line it is lower, because a file that ends early leaves part of the
+/// timed 5 s with no bytes (`Load::ended` shows it): a true 1 Gbps measures
+/// about 380 Mbps, and a line that gets all 4 files within the warm-up (about
+/// 2.9 Gbps) measures 0, a failed test. The direct line asks for the file
+/// again after it ends, so it has no such limit.
 pub const LOAD_FILES: [(&str, &str); 2] = [
     ("speed.cloudflare.com", "/__down?bytes=90000000"),
     ("mensura.cdn-apple.com", "/api/v1/gm/large"),
