@@ -21,9 +21,9 @@
 # - A watchdog process, separate from the test, stops the test after LIMIT
 #   seconds, or earlier if the test process dies.
 # - At the end, in each case, Mullvad goes back to its first state (connected
-#   or not, and its relay), and the program's file of the location setting
-#   from before goes back to its first state. Then the internet is checked,
-#   and the check repeats until it passes.
+#   or not, its relay, and lockdown mode), and the program's file of the
+#   location setting from before goes back to its first state. Then the
+#   internet is checked, and the check repeats until it passes.
 # - The restore step can set lockdown mode to off, to get the internet back.
 #   It then writes tests/.macos.lockdown. If lockdown mode was on at the
 #   start, or that file is there (from this run or an earlier one), lockdown
@@ -34,6 +34,9 @@
 # The log is tests/macos.log.
 set -u
 cd "$(dirname "$0")/.."
+# The path of this script, for the watchdog: "$0" can be relative to the
+# directory from before the cd.
+SELF=$PWD/tests/macos.sh
 VPN=$PWD/target/release/mullvad-relay-picker
 LOG=$PWD/tests/macos.log
 DONE=$PWD/tests/.macos.done
@@ -124,8 +127,8 @@ restart_daemon() {
 }
 
 # Mullvad back to its first state ($1 connected yes/no, $2 relay, $3 lockdown
-# mode on/off), then the internet must work. This does not give up: it repeats
-# until a request and a DNS lookup get an answer.
+# mode on, off, or empty if unknown), then the internet must work. This does
+# not give up: it repeats until a request and a DNS lookup get an answer.
 # - Each failed check: disconnect Mullvad.
 # - From check 2: lockdown mode off, if it is on (it blocks all traffic when
 #   the VPN is off). After the internet works, `restore_lockdown` sets it back.
@@ -279,6 +282,14 @@ fi
 PART=${1:-}
 LIMIT=${2:-60}
 case "$PART" in test | scan | watch | outage | hang | drill | hung) ;; *) echo "usage: $0 test|scan|watch|outage|hang|drill|hung [LIMIT]"; exit 2 ;; esac
+# The watchdog of an earlier run can still restore (after a time limit or a
+# test that died). A new run would change Mullvad and remove the files of
+# that restore, so it waits. The pattern matches the command line of a
+# watchdog only: `sh PATH/macos.sh --watchdog ...`.
+if pgrep -f '^sh ([^ ]*/)?macos\.sh --watchdog ' > /dev/null; then
+  echo "the watchdog of an earlier run still runs: wait for it to end"
+  exit 1
+fi
 : > "$LOG"; rm -f "$DONE"
 [ -x "$VPN" ] || { say "no program: run cargo build --release"; exit 1; }
 rm -f "$SAVED"
@@ -306,7 +317,7 @@ if [ $WAS_CONNECTED = no ] && [ "$NOW_LOCKDOWN" = on ]; then
   say "RESULT: FAIL"
   exit 1
 fi
-nohup sh "$0" --watchdog "$LIMIT" $$ "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" > /dev/null 2>&1 &
+nohup sh "$SELF" --watchdog "$LIMIT" $$ "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" > /dev/null 2>&1 &
 FAILED=0
 finish() {
   trap - EXIT

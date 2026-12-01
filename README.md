@@ -308,8 +308,8 @@ The test does not assume that Mullvad works:
 - Once the internet works, lockdown mode goes back to on if it was on at the
   start (or if this test or an earlier one set it to off). If it cannot be
   set to on, or there is no internet with it on (the tunnel of Mullvad does
-  not work), the test fails with a notification. Lockdown mode then stays as it is: on, or off with the
-  command to set it to on.
+  not work), the test fails with a notification. Lockdown mode then stays as
+  it is: on, or off with the command to set it to on.
 - Lockdown mode on and Mullvad disconnected at the start: there is no
   internet by design. The test stops at once and changes nothing.
 - A daemon that gives no answer in 5 s is restarted. That is a root
