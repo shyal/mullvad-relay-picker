@@ -135,10 +135,11 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-/// The command that makes a new key: `setup --new-key`, or `setup` with no key.
-const NEW_KEY: &str = "setup --new-key";
-/// The command that makes no key: `setup` with a key, see `recover`.
-const SETUP: &str = "setup";
+/// `setup --new-key`, for the advice in an error: see `create`.
+pub const NEW_KEY: &str = "setup --new-key";
+/// Plain `setup`, for the advice in an error: with a key it makes no key (see
+/// `recover`), with no key it makes one (see `create`).
+pub const SETUP: &str = "setup";
 
 impl Route {
     /// `exe` is the path of this program, as in the split tunnel list. `path`:
@@ -462,14 +463,17 @@ fn has_device(devices: &[Value], id: &str) -> bool {
 /// The old key of this program, if there is one, is removed from the account.
 /// A new key of an add whose reply was lost comes first: see `take_pending`.
 /// The calls to the Mullvad API go through Mullvad when the VPN is on: see `Route`.
-/// `exe` is the path of this program, for the advice in an error.
-pub fn create(relays: &Relays, exe: &str) -> Res<Key> {
+/// `exe` is the path of this program, and `command` the command that was run,
+/// `NEW_KEY` or `SETUP` (with no key): both for the advice in an error.
+pub fn create(relays: &Relays, exe: &str, command: &str) -> Res<Key> {
     let path = path()?;
-    // With no key, no tunnel: the advice of a tunnel error is for --new-key.
-    let mut route = Route::choose(relays, exe, &path, NEW_KEY)?;
+    // Plain setup runs this only with no key, and with no key `way` gives an
+    // error before any tunnel: the tunnel errors of `SETUP` (see
+    // `tunnel_advice`) are only for `recover`.
+    let mut route = Route::choose(relays, exe, &path, command)?;
     let token = token(&mut route)?;
     let again = route.again(exe);
-    replace(&mut route, &token, &path, &again, NEW_KEY)
+    replace(&mut route, &token, &path, &again, command)
 }
 
 /// The calls of `create`, after the token. `path`: the key file. `again`: see
@@ -817,6 +821,27 @@ mod tests {
         let error = plan(&devices, Some("other"), SETUP).err().unwrap().to_string();
         assert!(error.ends_with("then run setup again"), "{error}");
         assert!(plan(&devices, None, NEW_KEY).is_err());
+    }
+
+    #[test]
+    fn plain_setup_with_no_key_is_told_to_run_setup() {
+        // No key: an error before any tunnel, so no tunnel error without advice.
+        let error = way(&connected(), |_| Ok(false), false, "/x", SETUP)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("has no key"), "{error}");
+        assert!(!error.contains("--new-key"), "{error}");
+        // A full account with no device of this program: run setup again, as it was run.
+        let path = key_file("plain-full", None);
+        let mut api = script(vec![Some(others_and(device("5", "y")))]);
+        let error = replace(&mut api, "t0k", &path, "Run setup again.", SETUP)
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(api.calls, [LIST]);
+        assert!(error.ends_with("then run setup again"), "{error}");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

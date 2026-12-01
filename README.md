@@ -163,7 +163,9 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
 1. **Ping**: a TCP connect to each relay gives the round trip. No key is used.
    A large pool is pinged in part: see [How watch selects relays](#how-watch-selects-relays).
    If less than half of the relays (or of the scouts) answer, the ping runs
-   again: in `scan` after 10 s, in `watch` after 10 minutes.
+   again: in `scan` after 10 s, in `watch` after 10 minutes. In a pool of no
+   more relays than `scan` tests (`--relays`), `scan` pings again only if no
+   relay answers: see [What goes around the VPN](#what-goes-around-the-vpn).
 2. **Full test**, in a tunnel to the relay:
    - `handshake`: round trip of the WireGuard handshake
    - `dns`: median lookup time at the resolver of the relay

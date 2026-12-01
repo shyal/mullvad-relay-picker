@@ -30,7 +30,7 @@ const RANK_DECAY: f64 = 0.5;
 /// `watch` pings the relays again (see `ping_set`), and can test a refused relay
 /// again, after this time.
 const REFRESH: Duration = Duration::from_secs(3600);
-/// After a ping that less than half of the relays (or of the scouts) answered,
+/// After a ping that too few relays (or scouts) answered (see `healthy`),
 /// `watch` tests nothing and pings again only after this time: each ping is TCP
 /// connects to each relay that it pings, from the address of the computer.
 const UNSTABLE_WAIT: Duration = Duration::from_secs(600);
@@ -186,7 +186,8 @@ fn run(command: Cmd) -> Res<()> {
 fn setup(relays: &Relays, new_key: bool) -> Res<()> {
     let exe = exe()?;
     let key = if new_key || key::load().is_err() {
-        Some(key::create(relays, &exe)?)
+        let command = if new_key { key::NEW_KEY } else { key::SETUP };
+        Some(key::create(relays, &exe, command)?)
     } else {
         key::recover(relays, &exe).unwrap_or_else(|e| {
             eprintln!("The key of an earlier setup --new-key stays in key.json.new ({e}): the next setup tries again.");
@@ -298,8 +299,8 @@ fn pool<'a>(relays: &'a Relays, locations: &[String]) -> Res<(Vec<&'a Relay>, St
 /// `Relays::near`), and the relays for which `keep` is true: those with a
 /// recent result (see `RECENT`), and the current relay. Thus the center follows
 /// the user, also to a different continent. Returns the relays and the center
-/// (`None` for a small pool), or `None` if less than half of the scouts
-/// answered (see `healthy`): with few answers, the fastest scout can be on a
+/// (`None` for a small pool), or `None` if too few of the scouts answered
+/// (see `healthy`): with few answers, the fastest scout can be on a
 /// different continent. `ping`: see `by_ping`.
 fn ping_set<'a>(
     relays: &Relays,
@@ -319,8 +320,8 @@ fn ping_set<'a>(
     Some((relays.near(pool, center, NEAR_RELAYS, keep), Some(center)))
 }
 
-/// `scan` waits this long before it pings again, after a ping that less than
-/// half of the relays answered.
+/// `scan` waits this long before it pings again, after a ping that too few
+/// answered (see `ping_round`).
 const PING_AGAIN: Duration = Duration::from_secs(10);
 
 /// One round of pings of `scan`: the scouts, or the relays. `try_ping` gives
@@ -432,6 +433,33 @@ fn healthy(answered: usize, pool: usize) -> bool {
     answered > 0 && (pool < MIN_CHECKED_POOL || answered * 2 >= pool)
 }
 
+/// What failed in a ping that too few answered, in words: none answered when
+/// one answer was the rule (`one_is_enough`, see `healthy`), otherwise less
+/// than half. `what`: "relays" or "scouts".
+fn too_few(one_is_enough: bool, what: &str) -> String {
+    if one_is_enough {
+        format!("none of the {what} answered the ping")
+    } else {
+        format!("less than half of the {what} answered the ping")
+    }
+}
+
+/// The messages of `scan` after a ping that too few answered (see
+/// `too_few`): the line before each new try, and the error after the last.
+fn few_and_error(one_is_enough: bool, what: &str) -> (&'static str, String) {
+    if one_is_enough {
+        (
+            "No relay answered",
+            format!("{}: there is no internet", too_few(true, what)),
+        )
+    } else {
+        (
+            "Less than half answered",
+            format!("{}; the network is not stable", too_few(false, what)),
+        )
+    }
+}
+
 /// Step 1: ping the relays of the pool. See `pool`.
 /// Step 2: the relays with the fastest ping get the full test, each in its own tunnel.
 /// Step 3: Mullvad gets the relay with the best score.
@@ -516,20 +544,13 @@ fn candidates<'a>(pool: &[&'a Relay], count: usize) -> Res<Vec<&'a Relay>> {
         }
     };
     // The rule is one answer: for all of them, and in a small pool (see `healthy`).
-    let (few, error) = if all || pool.len() < MIN_CHECKED_POOL {
-        ("No relay answered", "no relay answered the ping: there is no internet")
-    } else {
-        (
-            "Less than half answered",
-            "less than half of the relays answered the ping; the network is not stable",
-        )
-    };
+    let (few, error) = few_and_error(all || pool.len() < MIN_CHECKED_POOL, "relays");
     let ping = || {
         let reached = by_ping(pool);
         println!("{} relays answered.", reached.len());
         Some(reached).filter(|r| enough(r.len()))
     };
-    let mut reached = ping_round(ping, few, error)?;
+    let mut reached = ping_round(ping, few, &error)?;
     if !all {
         reached.truncate(count);
         return Ok(reached);
@@ -565,11 +586,10 @@ fn scan_set<'a>(relays: &Relays, pool: Vec<&'a Relay>, name: &str, current: Opti
         println!("{} of {} scouts answered.", answered.len(), scouts.len());
         answered
     };
-    let (set, center) = ping_round(
-        || ping_set(relays, pool.clone(), &keep, &ping),
-        "Less than half answered",
-        "less than half of the scouts answered the ping; the network is not stable",
-    )?;
+    // The same scouts as in `ping_set`: with few of them, the rule is one answer.
+    let scouts = Relays::scouts(&pool, &keep).len();
+    let (few, error) = few_and_error(scouts < MIN_CHECKED_POOL, "scouts");
+    let (set, center) = ping_round(|| ping_set(relays, pool.clone(), &keep, &ping), few, &error)?;
     println!(
         "Ping {} relays in {} ...",
         set.len(),
@@ -898,7 +918,9 @@ impl<'r> Watch<'r> {
         };
         let keep = |h: &str| keep.contains(h);
         let Some((set, center)) = ping_set(self.relays, self.pool.clone(), &keep, &by_ping) else {
-            return self.unstable("less than half of the scouts answered the ping");
+            // The same scouts as in `ping_set`: with few of them, the rule is one answer.
+            let scouts = Relays::scouts(&self.pool, &keep).len();
+            return self.unstable(&too_few(scouts < MIN_CHECKED_POOL, "scouts"));
         };
         let order = by_ping(&set);
         log(format!(
@@ -908,7 +930,7 @@ impl<'r> Watch<'r> {
             ping_set_name(self.relays, center, name)
         ));
         if !healthy(order.len(), set.len()) {
-            return self.unstable("less than half of the relays answered the ping");
+            return self.unstable(&too_few(set.len() < MIN_CHECKED_POOL, "relays"));
         }
         self.unstable_at = None;
         self.pinged = set;
@@ -1425,6 +1447,21 @@ mod tests {
         assert!(healthy(2, 4));
         assert!(!healthy(1, 4));
         assert!(!healthy(0, 10));
+    }
+
+    #[test]
+    fn the_message_follows_the_rule_of_the_ping() {
+        // One answer was the rule: none answered.
+        let (few, error) = few_and_error(true, "scouts");
+        assert_eq!(few, "No relay answered");
+        assert_eq!(error, "none of the scouts answered the ping: there is no internet");
+        let (few, error) = few_and_error(false, "relays");
+        assert_eq!(few, "Less than half answered");
+        assert_eq!(
+            error,
+            "less than half of the relays answered the ping; the network is not stable"
+        );
+        assert_eq!(too_few(true, "relays"), "none of the relays answered the ping");
     }
 
     #[test]
