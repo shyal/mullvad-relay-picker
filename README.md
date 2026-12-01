@@ -481,9 +481,12 @@ container tests the Linux form.
   test of this version or later has `load` with what its downloads got, to
   explain a low speed (see `down` in [How a relay is tested](#how-a-relay-is-tested)). A test
   through a relay has no `load` when neither file gave a result: for each
-  file, the lookup of its name failed, one download of it was refused (an
-  HTTPS error or a status other than 200, even if other downloads got a 200),
-  or no download got the whole head of a reply of 200. A test of the direct
+  file, the lookup of its name failed; the server refused one download (a
+  status other than 200), even if other downloads got a 200; one download had
+  an HTTPS error, at any time; no download got the whole head
+  of a reply of 200 by the end of the test (no connect, no TLS handshake, or
+  no whole head); or the program was paused during the test. `skipped`, below,
+  has the reason of each file. A test of the direct
   line has no `load` when no download got a reply (a status of 400 or more
   counts as no reply). `load` has these fields:
   - `hosts`: the servers that sent the file. One through a relay, one or both
@@ -499,6 +502,36 @@ container tests the Linux form.
     speed may be too low.
   - `other_mbps`: only after a slow run that ran again and got a result. The
     speed of the run that was not kept.
+
+  Through a relay, the second file is used when the first gives no result.
+  A test through a relay then has `skipped`: each file that gave no result,
+  as `"host: reason"`. The reasons are:
+  - `"lookup failed"`: the resolver of the relay gave no address for the
+    server.
+  - a status other than 200, for example `"speed.cloudflare.com: status
+    429"` (the server limits how much one address downloads): the server
+    refused one download, even if the others got a 200. The test of that
+    file stops at once.
+  - `"TLS error"`: an HTTPS error in one download, at any time. The test of
+    that file stops at once too, as for a status other than 200. Only these
+    two stop it: a download that gets no reply (no connect, or a server that
+    sends nothing), or that the server cuts part way, does not; it shows as a
+    small number in `stream_bytes`, and the file has a result if another
+    download got a 200.
+  - `"no reply"`: no download got the whole head of a reply of 200 by the end
+    of the test: no connect, no TLS handshake, or no whole head.
+  - `"no warm-up"` or `"no probe result"`: the test ended before the end of
+    the first 1 s, or before a round trip of the busy line ended. The test
+    runs its whole 6 s unless a status other than 200 or a TLS error stops
+    it at once, so these happen only when the program was paused during the
+    test.
+  - `"not a valid host name"`: this cannot happen with the two files of this
+    version.
+  - `"TLS setup failed"`: this should not happen (only if the system gives no
+    random bytes).
+
+  Only the first run of each file is in `skipped`, not the second run of a
+  slow run.
 - The relay list is the one that the Mullvad app stores on disk.
 
 ## Release
