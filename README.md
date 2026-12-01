@@ -11,7 +11,7 @@ browsing felt slow, and I'd often disconnect Mullvad during Zoom calls as it cou
 be disruptive. So I decided to write a little app that regularly pings and
 benchmarks nearby relays for transfer speeds, and picks the fastest one.
 
-<img src="docs/screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 9 ms. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays as bars, and the last relay change.">
+<img src="docs/screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 10 ms. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays of the pool as bars, the last relay change, and the countries of the pool: Singapore, Malaysia, Indonesia.">
 
 *The menu bar item, with synthetic data for a user in Singapore. See [History page and menu bar item](#history-page-and-menu-bar-item).*
 

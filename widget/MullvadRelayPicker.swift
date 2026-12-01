@@ -737,18 +737,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func countriesItem(_ h: History) -> NSMenuItem {
         let saved = h.knownSavedCountries
         let checked = h.checkedCountries
-        let name = { (code: String) in h.countries.first { $0.code == code }?.name ?? code.uppercased() }
-        let title: String
-        if saved.isEmpty {
-            let mullvad = h.mullvadLocation.map { $0 == "all" ? "all" : name($0) }
-            let source = h.mullvadLocationLost ? ", the country of the relay of the earlier version" : ", as set in Mullvad"
-            title = "Countries: " + (mullvad.map { $0 + source } ?? "as set in Mullvad")
-        } else if saved == ["all"] {
-            title = "Countries: all"
-        } else {
-            title = "Countries: " + saved.map(name).joined(separator: ", ")
-        }
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        let item = NSMenuItem(title: countriesTitle(h, saved: saved), action: nil, keyEquivalent: "")
         let sub = NSMenu()
         // The last country with a check mark cannot be removed: the pool is never empty.
         sub.autoenablesItems = false
@@ -815,6 +804,18 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
+/// The title of "Countries". `saved`: the countries saved in the menu that have a relay.
+func countriesTitle(_ h: History, saved: [String]) -> String {
+    let name = { (code: String) in h.countries.first { $0.code == code }?.name ?? code.uppercased() }
+    if saved.isEmpty {
+        let mullvad = h.mullvadLocation.map { $0 == "all" ? "all" : name($0) }
+        let source = h.mullvadLocationLost ? ", the country of the relay of the earlier version" : ", as set in Mullvad"
+        return "Countries: " + (mullvad.map { $0 + source } ?? "as set in Mullvad")
+    }
+    if saved == ["all"] { return "Countries: all" }
+    return "Countries: " + saved.map(name).joined(separator: ", ")
+}
+
 func readHistory() -> History {
     guard let data = try? Data(contentsOf: dataURL), let json = try? JSONSerialization.jsonObject(with: data),
           let h = History(json: json) else {
@@ -852,7 +853,8 @@ if CommandLine.arguments.contains("--dump") {
     exit(0)
 }
 
-// `--snapshot <directory>` draws widget.png and stops. It makes no menu bar item.
+// `--snapshot <directory> [--countries sg,my]` draws widget.png and stops. It makes no
+// menu bar item.
 // The picture is the top right corner of an invented macOS desktop, at 2x and in the
 // dark appearance: a wallpaper of colors, a menu bar with the item in it, and the open menu.
 if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < CommandLine.arguments.count {
@@ -870,7 +872,17 @@ if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < Com
     dark.performAsCurrentDrawingAppearance {
         // The rows of the menu from the top down, on no background. A separator is a line.
         var rows = menuRows(h, problem: nil, width: width)
-        rows += [.separator(), textRow(styled("Open the full history"), width: width), textRow(styled("Quit"), width: width)]
+        // "Countries" with the countries of `--countries`, as the menu saves them, not
+        // the countries saved on this computer. The arrow is the one of a submenu.
+        let saved = CommandLine.arguments.firstIndex(of: "--countries").flatMap { i in
+            i + 1 < CommandLine.arguments.count ? CommandLine.arguments[i + 1].split(separator: ",").map(String.init) : nil
+        } ?? []
+        let countries = NSMutableAttributedString(attributedString: styled(countriesTitle(h, saved: saved) + "\t›"))
+        let tab = NSMutableParagraphStyle()
+        tab.tabStops = [NSTextTab(textAlignment: .right, location: width - 36)]
+        countries.addAttribute(.paragraphStyle, value: tab, range: NSRange(location: 0, length: countries.length))
+        rows += [.separator(), textRow(countries, width: width), textRow(styled("Open the full history"), width: width),
+                 textRow(styled("Quit"), width: width)]
         let views: [NSView] = rows.map { row in
             if let view = row.view { return view }
             let line = NSBox(frame: NSRect(x: 0, y: 0, width: width, height: 11))
