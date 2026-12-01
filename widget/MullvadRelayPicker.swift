@@ -187,7 +187,7 @@ func whole(_ value: Double) -> String {
 
 func ago(_ at: Double, now: Double = Date().timeIntervalSince1970) -> String {
     let s = now - at
-    if s < 90 { return "now" }
+    if s < 90 { return "just now" }
     if s < 5400 { return "\(Int((s / 60).rounded())) min ago" }
     if s < 129600 { return "\(Int((s / 3600).rounded())) h ago" }
     return "\(Int((s / 86400).rounded())) d ago"
@@ -295,13 +295,16 @@ func buckets(_ points: [(at: Double, ms: Double?)], from: Double, to: Double, co
     return out
 }
 
-/// The download speed in the bar, from the newest full test of the current relay.
+/// The download speed in the bar, from the newest full test of the current
+/// relay.
 enum Speed {
     /// The relay has no full test.
     case noTest
-    /// The newest full test gave this speed. `stale`: it is older than `staleSpeedSeconds`.
+    /// The newest full test gave this speed. `stale`: it is older than
+    /// `staleSpeedSeconds`.
     case mbps(Double, stale: Bool)
-    /// The newest full test failed. `stale`: it is older than `staleSpeedSeconds`.
+    /// The newest full test failed. `stale`: it is older than
+    /// `staleSpeedSeconds`.
     case failed(stale: Bool)
 
     var text: String {
@@ -328,8 +331,9 @@ func mbpsText(_ v: Double) -> String {
 }
 
 /// What the bar shows: the graph, the city code, the newest small test, and the
-/// speed (`nil`: no speed, for example with the VPN off). `label` says the same
-/// in words, with the age of the full test, for the tooltip and VoiceOver.
+/// speed (`nil`: no speed to draw, for example with the VPN off; its slot stays
+/// empty). `label` says the same in words, with the age of the full test, for
+/// the tooltip and VoiceOver.
 struct BarContent {
     var graph: [Bucket]
     var top: String
@@ -340,9 +344,11 @@ struct BarContent {
 
 /// The picture in the menu bar: the graph, then two short lines of text. On the
 /// bottom line, the small test is in a slot as wide as "999 ms" at least, and
-/// the speed after it in a slot as wide as "999 Mbps" at least, so the width of
-/// the item, and the place of the speed, do not change with the values. Wider
-/// text, such as "no answer", makes its slot wider.
+/// the speed after it in a slot as wide as "999 Mbps" at least. Both slots are
+/// there in every state, and the speed slot is empty with no speed ("VPN off",
+/// "VPN ?"), so the width of the item, and the place of the speed, do not
+/// change with the values or the state. Wider text, such as "no answer", makes
+/// its slot wider.
 func barImage(_ content: BarContent) -> NSImage {
     let graph = content.graph, top = content.top, bottom = content.bottom
     let barWidth = 2.0, gap = 1.0, graphHeight = 14.0, floorY = 4.0, speedGap = 5.0
@@ -352,7 +358,7 @@ func barImage(_ content: BarContent) -> NSImage {
     let bottomInk: [NSAttributedString.Key: Any] = [.font: bottomFont, .foregroundColor: NSColor.labelColor]
     let width = { (text: String) in (text as NSString).size(withAttributes: [.font: bottomFont]).width }
     let bottomWidth = max(width("999 ms"), width(bottom))
-    let speedWidth = content.speed.map { speedGap + max(width("999 Mbps"), width($0.text)) } ?? 0
+    let speedWidth = speedGap + max(width("999 Mbps"), content.speed.map { width($0.text) } ?? 0)
     let textWidth = ceil(max((top as NSString).size(withAttributes: topInk).width, bottomWidth + speedWidth))
     let size = NSSize(width: graphWidth + 5 + textWidth, height: 22)
     // The handler runs when the bar draws the picture, so the colors agree with a light or a dark bar.
@@ -647,7 +653,7 @@ func fullTestLines(_ h: History, of relay: String, now: Double) -> [String] {
     if !newest.failed { return ["Last full test: " + result(newest)] }
     let failed = "Last full test failed, \(ago(newest.at, now: now))"
     guard let before = h.tests.filter({ $0.relay == relay && !$0.failed }).max(by: { $0.at < $1.at }) else { return [failed] }
-    return [failed + ".", "Before: " + result(before)]
+    return [failed, "Before: " + result(before)]
 }
 
 /// The rows of the menu above "Open the full history".
@@ -923,7 +929,8 @@ func writePNG(_ rep: NSBitmapImageRep, to path: String) {
     print("wrote \(path)")
 }
 
-// `--dump` prints the data that the menu shows, as text, and stops. It makes no menu bar item.
+// `--dump` prints the data that the bar and the menu show, as text, and stops.
+// It makes no menu bar item.
 if CommandLine.arguments.contains("--dump") {
     let h = readHistory()
     let now = Date().timeIntervalSince1970
