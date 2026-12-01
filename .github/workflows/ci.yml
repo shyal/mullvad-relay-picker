@@ -37,6 +37,8 @@ jobs:
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
           rustc --version
+      - name: Version in the README
+        run: sh docs/version.sh --check
       - name: Format
         run: cargo fmt --check
       - name: Lint
