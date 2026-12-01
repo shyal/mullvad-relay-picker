@@ -79,7 +79,9 @@ jobs:
             target/aarch64-apple-darwin/release/mullvad-relay-picker
             target/x86_64-apple-darwin/release/mullvad-relay-picker
           if-no-files-found: error
-          retention-days: 1
+          # Long enough for an approval of the release environment, or a re-run
+          # of the release job, some days later.
+          retention-days: 7
 
   release:
     name: MullvadRelayPicker.app
