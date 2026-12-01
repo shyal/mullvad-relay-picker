@@ -528,6 +528,9 @@ final class Job {
     /// Counts the failures and starts: a retry that `fail` set up runs only if no
     /// later failure, start or failed uninstall came after it.
     private var failures = 0
+    /// `fail` set up a retry, and no start has come since. A failed uninstall or a
+    /// failed setup that added a device has no retry: see `confirm`.
+    private var retryArmed = false
     /// An uninstall runs: no start until it fails, and no second uninstall.
     private(set) var uninstalling = false
 
@@ -548,6 +551,7 @@ final class Job {
         guard canStart else { return }
         // A retry that is still to come does not run: this start replaces it.
         failures += 1
+        retryArmed = false
         let hasMullvad = toolPath.split(separator: ":").contains { FileManager.default.isExecutableFile(atPath: "\($0)/mullvad") }
         guard hasMullvad else {
             return fail("The mullvad command is not found. Install the Mullvad VPN app and log in to it.")
@@ -557,7 +561,9 @@ final class Job {
 
     /// `setup --no-new-key`: with no key that the program can load, it makes no change and
     /// exits with `askFirst`, and the user is asked. After "Add the Device", plain `setup`
-    /// with `addDevice`: the yes is for that one setup. A retry after it asks again.
+    /// with `addDevice`: the yes is for that one setup. If that setup fails, the job stays
+    /// stopped with its error and no retry: a retry would ask again each minute, and hide
+    /// the error. "Try again" in the menu starts it, and asks again.
     private func setup(addDevice: Bool) {
         starting = true
         problem = nil
@@ -583,6 +589,8 @@ final class Job {
                     self.launch()
                 } else if status == askFirst && !addDevice {
                     self.askForDevice()
+                } else if addDevice {
+                    self.stayStopped("The setup failed. " + lastLine(output))
                 } else {
                     self.fail("The setup failed. " + lastLine(output))
                 }
@@ -615,15 +623,19 @@ final class Job {
     /// Show the question of "Uninstall…" (`question`, true for yes) with no start under
     /// it: a retry that comes meanwhile would begin a setup, or ask about a new device
     /// over it. A retry that is still to come is dropped. After "Cancel", a job that has
-    /// failed gets a new retry, and a start that the question held back (a setup that
-    /// needed to ask about a new device) begins again.
+    /// failed gets a new retry if it had one, and a start that the question held back
+    /// (a setup that needed to ask about a new device) begins again.
     func confirm(_ question: () -> Bool) -> Bool {
         confirming = true
         failures += 1
         let yes = question()
         confirming = false
         if !yes {
-            if let problem = problem { fail(problem) } else { start() }
+            if let problem = problem {
+                if retryArmed { fail(problem) }
+            } else {
+                start()
+            }
         }
         return yes
     }
@@ -661,14 +673,25 @@ final class Job {
         onChange()
     }
 
+    /// Stop with the problem `text`, and start again after `retrySeconds`.
     private func fail(_ text: String) {
         problem = text
         failures += 1
+        retryArmed = true
         let failure = failures
         onChange()
         DispatchQueue.main.asyncAfter(deadline: .now() + retrySeconds) {
             if self.problem != nil && self.failures == failure { self.start() }
         }
+    }
+
+    /// Stop with the problem `text` and no retry: only "Try again" in the menu, or the
+    /// next start of the app, starts the job. A retry that is still to come does not run.
+    private func stayStopped(_ text: String) {
+        problem = text
+        failures += 1
+        retryArmed = false
+        onChange()
     }
 
     func stop() {
@@ -693,10 +716,7 @@ final class Job {
                     if !passed {
                         self.uninstalling = false
                         self.stopping = false
-                        // No retry: an earlier one that is still to come does not run either.
-                        self.failures += 1
-                        self.problem = "The uninstall failed: " + lastLine(output)
-                        self.onChange()
+                        self.stayStopped("The uninstall failed: " + lastLine(output))
                     }
                     done(passed, output)
                 }

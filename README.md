@@ -40,8 +40,10 @@ The Mullvad VPN app must be installed and logged in. At the first start, and
 at any later start with no key that it can read (see
 [What setup does](#what-setup-does)), MullvadRelayPicker asks before it adds
 one device to your Mullvad account. "Add the Device" is a yes for that one
-setup: if it fails, the next try asks again. Then it tests relays in the background,
-as `watch` below, and shows them in the menu bar. Quit stops the tests.
+setup: if it fails, the menu shows the error, and the tests stay stopped until
+"Try again" in the menu (which asks again) or the next start of the app.
+Then it tests relays in the background, as `watch` below, and shows them in
+the menu bar. Quit stops the tests.
 The menu has "Start at login" and "Show the log" (`~/Library/Logs/MullvadRelayPicker.log`).
 "Countries" in the menu sets where a relay change can go: by default only the
 country set in Mullvad. Check other countries to add them, or select "All countries".

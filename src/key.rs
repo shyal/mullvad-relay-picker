@@ -584,12 +584,13 @@ fn remove_device_at<A: Api>(path: &Path, command: &str, choose: impl FnOnce(&Pat
 /// advice to run `command` again. A part can have gone before the error (the
 /// device of ".new", or a removal whose reply was lost), so the device "may"
 /// still be there. An error that has this advice already (see `way`,
-/// `tunnel_advice`) stays as it is.
+/// `tunnel_advice`) stays as it is. An error that ends with "." gets no second one.
 fn may_stay(error: &str, command: &str) -> String {
     let again = run_again(command);
     if error.contains(&again) {
         error.to_owned()
     } else {
+        let error = error.trim_end_matches('.');
         format!("{error}. The device of mullvad-relay-picker may still be on the Mullvad account: {again}")
     }
 }
@@ -1576,6 +1577,12 @@ mod tests {
         // An error with the advice already gets it once.
         let unsettled = mullvad::unsettled("connecting", UNINSTALL);
         assert_eq!(may_stay(&unsettled, UNINSTALL), unsettled);
+        // An error that ends with a full stop, as the advice for Linux does, gets one.
+        assert_eq!(
+            may_stay("Run it from a shell (not under mullvad-exclude).", UNINSTALL),
+            "Run it from a shell (not under mullvad-exclude). The device of mullvad-relay-picker may still \
+             be on the Mullvad account: run uninstall --remove-device again"
+        );
     }
 
     #[test]
