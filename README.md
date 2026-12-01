@@ -371,7 +371,9 @@ The picture at the top of this page shows it with its menu open.
 
 The pictures show synthetic data for a user in Singapore, not a real history.
 The desktop around the menu bar item is a drawing.
-`sh docs/screenshots.sh` makes them again from `docs/demo-data.py`. It needs
+`sh docs/screenshots.sh` makes them again from `docs/demo-data.py`, at a fixed
+time in the time zone of Singapore, and replaces a picture only when the new
+one differs. It needs
 macOS, python3, and Chrome, Chromium, Brave or Edge.
 
 ## Handshake limit

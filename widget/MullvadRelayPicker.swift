@@ -31,6 +31,19 @@ let dataURL: URL = {
 }()
 let pageURL = URL(string: "http://127.0.0.1:8765/")!
 
+/// `--now <Unix time>` with `--snapshot`: the time of the picture, so that two
+/// snapshots of the same data are the same picture.
+let fixedNow: Double? = {
+    let args = CommandLine.arguments
+    guard args.contains("--snapshot"), let flag = args.firstIndex(of: "--now"), flag + 1 < args.count else { return nil }
+    return Double(args[flag + 1])
+}()
+
+/// The time now, in Unix seconds: `fixedNow` if it is set.
+func nowSeconds() -> Double {
+    fixedNow ?? Date().timeIntervalSince1970
+}
+
 /// The request for the data. The server gives the data only with the header
 /// `X-Relay-Picker: 1`: another website cannot send it. A `file://` address works too.
 func dataRequest() -> URLRequest {
@@ -236,7 +249,7 @@ func whole(_ value: Double) -> String {
     value.isFinite ? String(Int(value.rounded())) : "-"
 }
 
-func ago(_ at: Double, now: Double = Date().timeIntervalSince1970) -> String {
+func ago(_ at: Double, now: Double = nowSeconds()) -> String {
     let s = now - at
     if s < 90 { return "just now" }
     if s < 5400 { return "\(Int((s / 60).rounded())) min ago" }
@@ -246,7 +259,7 @@ func ago(_ at: Double, now: Double = Date().timeIntervalSince1970) -> String {
 
 // MARK: - Views
 
-/// A line of the small tests. A gap in the line is a test with no handshake.
+/// A line of the small tests with a handshake.
 final class ChartView: NSView {
     var points: [(at: Double, ms: Double?)] = [] { didSet { needsDisplay = true } }
     var from = 0.0
@@ -286,13 +299,11 @@ final class ChartView: NSView {
         first.draw(at: NSPoint(x: plot.minX, y: 1), withAttributes: ink)
         last.draw(at: NSPoint(x: plot.maxX - last.size(withAttributes: ink).width, y: 1), withAttributes: ink)
 
-        // Each run of tests with a handshake is one line, with a fill below it.
-        var runs: [[NSPoint]] = [[]]
-        for p in points {
-            if let ms = p.ms { runs[runs.count - 1].append(NSPoint(x: x(p.at), y: y(ms))) } else { runs.append([]) }
-        }
+        // The tests with a handshake are one line, with a fill below it. A test
+        // with no handshake is not drawn: the line goes on to the next test.
+        let run = points.compactMap { p in p.ms.map { NSPoint(x: x(p.at), y: y($0)) } }
         let fill = NSGradient(starting: NSColor.systemBlue.withAlphaComponent(0.35), ending: NSColor.systemBlue.withAlphaComponent(0.03))
-        for run in runs where run.count > 1 {
+        if run.count > 1 {
             let area = NSBezierPath()
             area.move(to: NSPoint(x: run[0].x, y: plot.minY))
             run.forEach { area.line(to: $0) }
@@ -308,17 +319,11 @@ final class ChartView: NSView {
             NSColor.systemBlue.setStroke()
             line.stroke()
         }
-        // Each test has a dot, so one test alone is visible too. The newest dot is larger.
+        // Each test with a handshake has a dot, so one test alone is visible too. The newest dot is larger.
         NSColor.systemBlue.setFill()
-        let dots = runs.flatMap { $0 }
-        for (i, at) in dots.enumerated() {
-            let r = i == dots.count - 1 ? 3.5 : 1.5
+        for (i, at) in run.enumerated() {
+            let r = i == run.count - 1 ? 3.5 : 1.5
             NSBezierPath(ovalIn: NSRect(x: at.x - r, y: at.y - r, width: 2 * r, height: 2 * r)).fill()
-        }
-        // A test with no handshake is a red mark on the bottom line.
-        NSColor.systemRed.setFill()
-        for p in points where p.ms == nil {
-            NSBezierPath(roundedRect: NSRect(x: x(p.at) - 1.5, y: plot.minY, width: 3, height: 9), xRadius: 1.5, yRadius: 1.5).fill()
         }
     }
 }
@@ -805,7 +810,7 @@ final class Job {
 // MARK: - App
 
 /// The text in the bar and the graph next to it.
-func barContent(_ history: History?, problem: String?, now: Double = Date().timeIntervalSince1970) -> BarContent {
+func barContent(_ history: History?, problem: String?, now: Double = nowSeconds()) -> BarContent {
     let none = [Bucket](repeating: .empty, count: barBuckets)
     guard problem == nil, let h = history else { return BarContent(graph: none, top: "VPN", bottom: "?", speed: nil, label: "VPN ?") }
     guard let relay = h.connected else { return BarContent(graph: none, top: "VPN", bottom: "off", speed: nil, label: "VPN off") }
@@ -860,7 +865,7 @@ func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuI
         ]
     }
     var rows: [NSMenuItem] = []
-    let now = Date().timeIntervalSince1970
+    let now = nowSeconds()
 
     // The current relay, its newest small test, and its newest full test.
     let relay = h.current
@@ -890,7 +895,7 @@ func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuI
         rows.append(viewRow(chart))
         let lost = chart.points.filter { $0.ms == nil }.count
         if lost > 0 {
-            rows.append(textRow(styled("\(lost) of \(chart.points.count) tests had no handshake. A red mark shows each one.", size: 11, dim: true), width: width))
+            rows.append(textRow(styled("\(lost) of \(chart.points.count) tests had no handshake.", size: 11, dim: true), width: width))
         }
     }
 
@@ -1182,7 +1187,7 @@ func writePNG(_ rep: NSBitmapImageRep, to path: String) {
 // It makes no menu bar item.
 if CommandLine.arguments.contains("--dump") {
     let h = readHistory()
-    let now = Date().timeIntervalSince1970
+    let now = nowSeconds()
     print("current: \(h.current ?? "none") | connected: \(h.connected != nil)")
     print("bar: \(barContent(h, problem: nil, now: now).label)")
     if let relay = h.current {
@@ -1198,8 +1203,8 @@ if CommandLine.arguments.contains("--dump") {
     exit(0)
 }
 
-// `--snapshot <directory> [--countries sg,my]` draws widget.png and stops. It makes no
-// menu bar item.
+// `--snapshot <directory> [--countries sg,my] [--now <Unix time>]` draws widget.png
+// and stops. It makes no menu bar item. `--now` is the time of the picture (see `fixedNow`).
 // The picture is the top right corner of an invented macOS desktop, at 2x and in the
 // dark appearance: a wallpaper of colors, a menu bar with the item in it, and the open menu.
 if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < CommandLine.arguments.count {
@@ -1273,7 +1278,7 @@ if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < Com
         let white = NSColor(white: 1, alpha: 0.92)
         let clock = DateFormatter()
         clock.dateFormat = "EEE d MMM  HH:mm"
-        let time = NSAttributedString(string: clock.string(from: Date()), attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: white])
+        let time = NSAttributedString(string: clock.string(from: Date(timeIntervalSince1970: nowSeconds())), attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: white])
         var x = size.width - 14 - time.size().width
         time.draw(at: NSPoint(x: x, y: barY + (barHeight - time.size().height) / 2))
         let midY = barY + barHeight / 2

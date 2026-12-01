@@ -5,15 +5,17 @@ The data is invented: no test ran. It shows a user in Singapore for 24 hours.
 Mullvad is set to Singapore, and the user checked Malaysia and Indonesia in the
 menu, so the pool is the relays of those three countries. A scan selects
 sg-sin-wg-002. In the evening that relay becomes slow, and the watch job changes
-to sg-sin-wg-001. The times are relative to now, and the random numbers have a
-fixed seed, so two runs give the same shapes.
+to sg-sin-wg-001. The times are relative to now, or to DEMO_NOW (Unix time) if
+it is set, and the random numbers have a fixed seed, so two runs with the same
+DEMO_NOW give the same data.
 """
 import json
+import os
 import random
 import time
 
 rng = random.Random(7)
-now = int(time.time())
+now = int(os.environ.get("DEMO_NOW") or time.time())
 HOUR = 3600
 
 # hostname: (city, idle round trip in ms from Singapore, download in Mbps)
