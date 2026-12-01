@@ -26,9 +26,9 @@
 #   and the check repeats until it passes.
 # - The restore step can set lockdown mode to off, to get the internet back.
 #   It then writes tests/.macos.lockdown. If lockdown mode was on at the
-#   start, or that file is there, lockdown mode goes back to on once the
-#   internet works. If it cannot be set to on, or there is no internet with it
-#   on, the test fails, with a notification.
+#   start, or that file is there (from this run or an earlier one), lockdown
+#   mode goes back to on once the internet works. If it cannot be set to on,
+#   or there is no internet with it on, the test fails, with a notification.
 # - Lockdown mode on and Mullvad disconnected at the start: there is no
 #   internet by design. The test stops at once and changes nothing.
 # The log is tests/macos.log.
@@ -61,6 +61,13 @@ state() { limit 10 mullvad status 2> /dev/null | head -1 | awk '{print $1}'; }
 connected_relay() { limit 10 mullvad status 2> /dev/null | grep -oE '[a-z]{2}-[a-z]{3}-wg-[0-9]+' | head -1; }
 selected_relay() { limit 10 mullvad relay get 2> /dev/null | grep -oE '[a-z]{2}-[a-z]{3}-wg-[0-9]+' | head -1; }
 lockdown() { limit 10 mullvad lockdown-mode get 2> /dev/null | awk '{print $NF}'; }
+# The lockdown mode: on, off, or nothing if it is unknown. A slow daemon can
+# give no answer in 10 s: ask one more time.
+lockdown_state() {
+  _ld=$(lockdown)
+  [ -n "$_ld" ] || _ld=$(lockdown)
+  case "$_ld" in on | off) echo "$_ld" ;; esac
+}
 # The relay that the traffic of this computer leaves through, or nothing.
 # The address of the check server is found at the start, because the DNS of
 # Mullvad can be dead while its tunnel works.
@@ -181,10 +188,10 @@ restore() {
     fi
     break
   done
+  [ "$1" = yes ] && [ "$now" != Connected ] && say "restore: Mullvad had no internet when connected, so it is not connected (Mullvad: $now)"
   restore_lockdown "${3:-}"
   result=$?
   now=$(state)
-  [ "$1" = yes ] && [ "$now" != Connected ] && say "restore: Mullvad had no internet, so it stays disconnected"
   if [ $result -eq 0 ]; then
     say "restore: the internet works after $checks failed checks. Mullvad: $now, relay setting: $(selected_relay), lockdown mode: $(lockdown)"
   else
@@ -204,11 +211,11 @@ restore_lockdown() {
     [ -z "$1" ] && say "restore: the first lockdown state is unknown, and the restore step did not set it to off. It stays: $(lockdown)"
     return 0
   fi
-  if [ "$(lockdown)" = on ]; then rm -f "$LOCKDOWN_OFF"; return 0; fi
-  if [ "$1" = on ]; then say "restore: lockdown mode was on at the start. Set it to on again"
-  else say "restore: the restore step set lockdown mode to off (first state: ${1:-unknown}). Set it to on again"; fi
+  if [ "$(lockdown_state)" = on ]; then rm -f "$LOCKDOWN_OFF"; return 0; fi
+  if [ -e "$LOCKDOWN_OFF" ]; then say "restore: a restore step (of this run or an earlier one) set lockdown mode to off. Set it to on again"
+  else say "restore: lockdown mode was on at the start. Set it to on again"; fi
   obey lockdown-mode set on
-  if [ "$(lockdown)" != on ]; then
+  if [ "$(lockdown_state)" != on ]; then
     say "restore: CANNOT SET LOCKDOWN MODE TO ON. The kill switch is off. Run: mullvad lockdown-mode set on"
     osascript -e 'display notification "Lockdown mode (the kill switch) is off. Run: mullvad lockdown-mode set on" with title "VPN test"' 2> /dev/null
     return 1
@@ -220,14 +227,21 @@ restore_lockdown() {
   say "restore: no internet with lockdown mode on (Mullvad: $(state)). Connect Mullvad one time"
   obey connect; sleep 6
   if online; then say "restore: Mullvad is connected, the internet works"; return 0; fi
-  say "restore: NO INTERNET. Lockdown mode is on and the tunnel of Mullvad does not work (Mullvad: $(state)): no internet until Mullvad connects"
-  osascript -e 'display notification "Lockdown mode is on and Mullvad is disconnected: no internet until Mullvad connects" with title "VPN test"' 2> /dev/null
+  say "restore: NO INTERNET. Lockdown mode is on and the tunnel of Mullvad does not work (Mullvad: $(state)): no internet until Mullvad connects. Run: ~/bin/fix-vpn"
+  osascript -e 'display notification "Lockdown mode is on and the tunnel of Mullvad does not work: no internet until Mullvad connects. Run: ~/bin/fix-vpn" with title "VPN test"' 2> /dev/null
   return 1
 }
 
-# Kill process $1 and all its descendants, the children first.
+# Kill process $1 and all its descendants, the children first. Each process
+# is stopped before its children are listed, so it starts no new child.
 kill_tree() {
-  for child in $(pgrep -P "$1"); do kill_tree "$child"; done
+  kill -STOP "$1" 2> /dev/null
+  for child in $(pgrep -P "$1"); do
+    # The watchdog is a child of the test shell: never kill it. (BSD pgrep
+    # leaves out its own ancestors, but do not count on that.)
+    [ "$child" = "$$" ] && continue
+    kill_tree "$child"
+  done
   kill -KILL "$1" 2> /dev/null
 }
 
@@ -248,9 +262,10 @@ if [ "${1:-}" = --watchdog ]; then
       say "watchdog: time limit of $2 s. Stop the test"
       # Stop the test shell so it starts no new command, then kill it and its
       # children: a mullvad command of the test must not land after the
-      # restore. A command the daemon got can still run: wait 6 s (each
-      # command of the test has a limit of 5 s).
+      # restore. A command the daemon already got can still land: wait 6 s.
       kill -STOP "$3" 2> /dev/null
+      # The test can end between the check of $DONE above and the stop.
+      [ -e "$DONE" ] && { kill -CONT "$3"; exit 0; }
       kill_tree "$3"
       sleep 6
       break
@@ -264,19 +279,29 @@ fi
 PART=${1:-}
 LIMIT=${2:-60}
 case "$PART" in test | scan | watch | outage | hang | drill | hung) ;; *) echo "usage: $0 test|scan|watch|outage|hang|drill|hung [LIMIT]"; exit 2 ;; esac
-: > "$LOG"; rm -f "$DONE" "$LOCKDOWN_OFF"
+: > "$LOG"; rm -f "$DONE"
 [ -x "$VPN" ] || { say "no program: run cargo build --release"; exit 1; }
 rm -f "$SAVED"
 [ ! -e "$ORIGIN" ] || cp -p "$ORIGIN" "$SAVED" || { say "cannot copy $ORIGIN"; exit 1; }
 if [ "$(state)" = Connected ]; then WAS_CONNECTED=yes; else WAS_CONNECTED=no; fi
 FIRST_RELAY=$(selected_relay)
-FIRST_LOCKDOWN=$(lockdown)
-# A slow daemon can give no answer in 10 s: ask one more time.
-[ -n "$FIRST_LOCKDOWN" ] || FIRST_LOCKDOWN=$(lockdown)
-case "$FIRST_LOCKDOWN" in on | off) ;; *) FIRST_LOCKDOWN= ;; esac
-say "start: part $PART, limit $LIMIT s. Mullvad: connected=$WAS_CONNECTED, relay setting=${FIRST_RELAY:-none}, lockdown mode: ${FIRST_LOCKDOWN:-unknown}"
-[ -n "$FIRST_LOCKDOWN" ] || say "start: the lockdown state is unknown. If the restore step sets it to off, it sets it back to on"
-if [ $WAS_CONNECTED = no ] && [ "$FIRST_LOCKDOWN" = on ]; then
+NOW_LOCKDOWN=$(lockdown_state)
+FIRST_LOCKDOWN=$NOW_LOCKDOWN
+say "start: part $PART, limit $LIMIT s. Mullvad: connected=$WAS_CONNECTED, relay setting=${FIRST_RELAY:-none}, lockdown mode: ${NOW_LOCKDOWN:-unknown}"
+# The file is left when a run could not set lockdown mode back to on, or when
+# the test and the watchdog both died. It stays until lockdown mode is on.
+if [ -e "$LOCKDOWN_OFF" ] && [ "$NOW_LOCKDOWN" = on ]; then
+  say "start: an earlier run set lockdown mode to off, and it is on again"
+  rm -f "$LOCKDOWN_OFF"
+elif [ -e "$LOCKDOWN_OFF" ]; then
+  say "start: an earlier run set lockdown mode to off: it goes back to on at the end"
+  FIRST_LOCKDOWN=on
+elif [ -z "$FIRST_LOCKDOWN" ]; then
+  say "start: the lockdown state is unknown. If the restore step sets it to off, it sets it back to on"
+fi
+# The state now, not the first state of an earlier run: lockdown mode off
+# (left by an earlier run) does not block the internet.
+if [ $WAS_CONNECTED = no ] && [ "$NOW_LOCKDOWN" = on ]; then
   say "start: lockdown mode is on and Mullvad is disconnected: there is no internet by design. Stop, nothing changed"
   say "RESULT: FAIL"
   exit 1
