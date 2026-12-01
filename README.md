@@ -312,6 +312,8 @@ The test does not assume that Mullvad works:
   it is: on, or off with the command to set it to on.
 - Lockdown mode on and Mullvad disconnected at the start: there is no
   internet by design. The test stops at once and changes nothing.
+- A run does not start while the watchdog of an earlier run still runs (it
+  can still restore). The message gives its PID and how to stop it.
 - A daemon that gives no answer in 5 s is restarted. That is a root
   operation. `tests/allow-daemon-restart.sh` (one time, in a terminal, with
   your password) installs a sudo rule for three commands and no other:

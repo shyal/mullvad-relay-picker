@@ -31,6 +31,7 @@
 #   or there is no internet with it on, the test fails, with a notification.
 # - Lockdown mode on and Mullvad disconnected at the start: there is no
 #   internet by design. The test stops at once and changes nothing.
+# - A run does not start while the watchdog of an earlier run still runs.
 # The log is tests/macos.log.
 set -u
 cd "$(dirname "$0")/.."
@@ -284,10 +285,19 @@ LIMIT=${2:-60}
 case "$PART" in test | scan | watch | outage | hang | drill | hung) ;; *) echo "usage: $0 test|scan|watch|outage|hang|drill|hung [LIMIT]"; exit 2 ;; esac
 # The watchdog of an earlier run can still restore (after a time limit or a
 # test that died). A new run would change Mullvad and remove the files of
-# that restore, so it waits. The pattern matches the command line of a
-# watchdog only: `sh PATH/macos.sh --watchdog ...`.
-if pgrep -f '^sh ([^ ]*/)?macos\.sh --watchdog ' > /dev/null; then
-  echo "the watchdog of an earlier run still runs: wait for it to end"
+# that restore, so it does not start. The pattern matches the command line of
+# a watchdog only: `sh PATH/macos.sh --watchdog ...`. A watchdog that ends
+# (its test passed) gets 5 s.
+WATCHDOG_PATTERN='^sh ([^ ]*/)?macos\.sh --watchdog '
+i=0
+while pgrep -f "$WATCHDOG_PATTERN" > /dev/null && [ $i -lt 5 ]; do
+  sleep 1; i=$((i + 1))
+done
+if pids=$(pgrep -f "$WATCHDOG_PATTERN"); then
+  pids=$(echo $pids)
+  echo "the watchdog of an earlier run still runs (PID $pids). It restores Mullvad: see tests/macos.log. Wait for it to end."
+  echo "If it never ends (for example, the restore gets no internet), stop it with: kill -9 $pids (it ignores other signals)."
+  echo "Then the restore is not finished: check Mullvad (mullvad status) and lockdown mode (mullvad lockdown-mode get) by hand."
   exit 1
 fi
 : > "$LOG"; rm -f "$DONE"
@@ -318,11 +328,15 @@ if [ $WAS_CONNECTED = no ] && [ "$NOW_LOCKDOWN" = on ]; then
   exit 1
 fi
 nohup sh "$SELF" --watchdog "$LIMIT" $$ "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" > /dev/null 2>&1 &
+WATCHDOG=$!
 FAILED=0
 finish() {
   trap - EXIT
   restore "$WAS_CONNECTED" "$FIRST_RELAY" "$FIRST_LOCKDOWN" || FAILED=1
   touch "$DONE"
+  # The watchdog sees $DONE within 1 s and ends. Wait for it, so that a run
+  # right after this one does not find it.
+  wait "$WATCHDOG" 2> /dev/null
   if [ $FAILED -eq 0 ]; then say "RESULT: PASS"; else say "RESULT: FAIL"; fi
   exit $FAILED
 }
