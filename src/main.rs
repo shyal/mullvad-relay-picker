@@ -12,6 +12,7 @@ use measure::{quantile, Sample};
 use rand_core::{OsRng, RngCore};
 use relays::{Relay, Relays};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tunnel::Tunnel;
 
@@ -103,6 +104,13 @@ enum Cmd {
     },
     /// `watch` and `ui` in one process. The menu bar app starts this
     Run(RunArgs),
+    /// Undo setup: remove this program from the Mullvad split tunnel list, with the
+    /// paths of copies that no longer exist. Delete the program yourself after this
+    Uninstall {
+        /// Also remove the device of this program from your Mullvad account, and delete its key
+        #[arg(long)]
+        remove_device: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -174,6 +182,7 @@ fn run(command: Cmd) -> Res<()> {
             watch(&relays, Duration::from_secs(interval), countries, dry_run)?
         }
         Cmd::Run(args) => run_both(&relays, &args)?,
+        Cmd::Uninstall { remove_device } => uninstall(&relays, remove_device)?,
     }
     Ok(())
 }
@@ -201,11 +210,88 @@ fn setup(relays: &Relays, new_key: bool) -> Res<()> {
         );
         println!("A new key needs about 2 minutes to reach all relays. Before that, some relays give no handshake.");
     }
-    if cfg!(target_os = "macos") && !mullvad::is_excluded(&exe)? {
-        mullvad::exclude(&exe)?;
-        println!("Added {exe} to the Mullvad split tunnel list.");
+    if cfg!(target_os = "macos") {
+        if !mullvad::is_excluded(&exe)? {
+            mullvad::exclude(&exe)?;
+            println!("Added {exe} to the Mullvad split tunnel list.");
+        }
+        remove_stale(&mullvad::excluded_paths()?)?;
+        if !protected_app(&exe) && user_writable(Path::new(&exe)) {
+            println!(
+                "Warning: you can write to {exe}, so any program of yours can replace it, and the \
+                 replacement goes around the VPN too. Use the app in /Applications, or install the \
+                 program where you cannot write (for example /usr/local/bin, owned by root)."
+            );
+        }
     }
     println!("Setup is complete.");
+    Ok(())
+}
+
+/// The file name of this program. A path in the split tunnel list with this
+/// name and no file is left from a copy that was deleted or moved.
+const PROGRAM: &str = "mullvad-relay-picker";
+
+/// The paths in `excluded` of copies of this program that no longer exist.
+fn stale(excluded: &[String], exists: impl Fn(&str) -> bool) -> Vec<String> {
+    excluded
+        .iter()
+        .filter(|p| Path::new(p).file_name().is_some_and(|n| n == PROGRAM) && !exists(p))
+        .cloned()
+        .collect()
+}
+
+/// macOS: remove the stale paths of this program (see `stale`) from the split tunnel list.
+fn remove_stale(excluded: &[String]) -> Res<()> {
+    for path in stale(excluded, |p| Path::new(p).exists()) {
+        mullvad::include(&path)?;
+        println!("Removed {path} from the Mullvad split tunnel list: that copy no longer exists.");
+    }
+    Ok(())
+}
+
+/// True for the program inside an app in /Applications. macOS protects a
+/// signed app there from changes by other apps (App Management).
+fn protected_app(exe: &str) -> bool {
+    exe.starts_with("/Applications/") && exe.contains(".app/Contents/MacOS/")
+}
+
+/// True if this user can replace the program at `exe`: write to it, or to its folder.
+fn user_writable(exe: &Path) -> bool {
+    let file = std::fs::OpenOptions::new().write(true).open(exe).is_ok();
+    let Some(folder) = exe.parent() else { return file };
+    let probe = folder.join(format!(".{PROGRAM}-write-test-{}", std::process::id()));
+    let folder_writable = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    if folder_writable {
+        let _ = std::fs::remove_file(&probe);
+    }
+    file || folder_writable
+}
+
+/// Undo `setup`: the device (with `remove_device`), then the split tunnel list.
+/// The device goes first: while the program is in the list, the calls to the
+/// Mullvad API need a tunnel with its key (see `key::remove_device`).
+fn uninstall(relays: &Relays, remove_device: bool) -> Res<()> {
+    let exe = exe()?;
+    if remove_device {
+        println!("{}", key::remove_device(relays, &exe)?);
+    }
+    if cfg!(target_os = "macos") {
+        let excluded = mullvad::excluded_paths()?;
+        if excluded.contains(&exe) {
+            mullvad::include(&exe)?;
+            println!("Removed {exe} from the Mullvad split tunnel list.");
+        }
+        remove_stale(&excluded)?;
+    }
+    if !remove_device {
+        println!("The device of this program stays on your Mullvad account: uninstall --remove-device removes it.");
+    }
+    println!("Uninstall is complete. Delete the program (or the app) now: a later setup adds it back.");
     Ok(())
 }
 
@@ -1486,5 +1572,44 @@ mod tests {
         }
         // The first item is the most probable one: about half of the picks, with RANK_DECAY 0.5.
         assert!(first > 100, "the first item was picked {first} times of 400");
+    }
+
+    #[test]
+    fn stale_paths_are_copies_of_this_program_that_are_gone() {
+        let excluded = [
+            "/Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker".to_owned(),
+            "/old/target/release/mullvad-relay-picker".to_owned(),
+            "/old/other-program".to_owned(),
+        ];
+        let exists = |p: &str| p.starts_with("/Applications/");
+        assert_eq!(stale(&excluded, exists), ["/old/target/release/mullvad-relay-picker"]);
+    }
+
+    #[test]
+    fn only_an_app_in_applications_is_protected() {
+        assert!(protected_app(
+            "/Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker"
+        ));
+        assert!(!protected_app("/Users/me/dev/vpn/target/release/mullvad-relay-picker"));
+        assert!(!protected_app(
+            "/Users/me/Applications/X.app/Contents/MacOS/mullvad-relay-picker"
+        ));
+        assert!(!protected_app("/Applications/mullvad-relay-picker"));
+    }
+
+    #[test]
+    fn a_program_in_a_folder_of_the_user_is_writable() {
+        let dir = std::env::temp_dir().join(format!("mullvad-relay-picker-writable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join(PROGRAM);
+        std::fs::write(&program, "x").unwrap();
+        assert!(user_writable(&program));
+        // The probe file does not stay.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A system program, if this user cannot write there (not as root).
+        if !user_writable(Path::new("/bin")) {
+            assert!(!user_writable(Path::new("/bin/sh")));
+        }
     }
 }

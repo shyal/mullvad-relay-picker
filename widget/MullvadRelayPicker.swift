@@ -618,6 +618,36 @@ final class Job {
         process?.terminate()
     }
 
+    /// Stop the job, then `mullvad-relay-picker uninstall` (with `--remove-device`
+    /// if `removeDevice`). `done` gets true if it passed, and its output. After a
+    /// failure the job starts again.
+    func uninstall(removeDevice: Bool, done: @escaping (Bool, String) -> Void) {
+        stop()
+        DispatchQueue.global().async {
+            let uninstall = Process()
+            let pipe = Pipe()
+            uninstall.executableURL = URL(fileURLWithPath: self.picker)
+            uninstall.arguments = ["uninstall"] + (removeDevice ? ["--remove-device"] : [])
+            uninstall.environment = self.environment
+            uninstall.standardOutput = pipe
+            uninstall.standardError = pipe
+            var output = "It did not start."
+            var passed = false
+            if (try? uninstall.run()) != nil {
+                output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                uninstall.waitUntilExit()
+                passed = uninstall.terminationReason == .exit && uninstall.terminationStatus == 0
+            }
+            DispatchQueue.main.async {
+                if !passed {
+                    self.stopping = false
+                    self.start()
+                }
+                done(passed, output.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+    }
+
     /// Start the job again, with the countries saved now. A job that does not run
     /// reads them at its next start. A job that has ended, but whose end is not
     /// handled yet, is left to its termination handler, which reports it.
@@ -799,6 +829,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let login = command("Start at login", #selector(toggleLogin))
             login.state = SMAppService.mainApp.status == .enabled ? .on : .off
             menu.addItem(login)
+            menu.addItem(command("Uninstall…", #selector(uninstall)))
         }
         menu.addItem(NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         load()
@@ -896,6 +927,32 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func startJob() {
         job?.start()
+    }
+
+    /// Undo the setup of the test program, after a question: it leaves the split
+    /// tunnel list of Mullvad, and with the check box its device leaves the account.
+    /// The user then moves the app to the Trash.
+    @objc func uninstall() {
+        guard let job = job else { return }
+        let alert = NSAlert()
+        alert.messageText = "Uninstall MullvadRelayPicker?"
+        alert.informativeText = "MullvadRelayPicker stops its tests and removes its test program from the split tunnel list of Mullvad. Then you move MullvadRelayPicker to the Trash."
+        let removeDevice = NSButton(checkboxWithTitle: "Also remove its device from my Mullvad account", target: nil, action: nil)
+        removeDevice.state = .off
+        alert.accessoryView = removeDevice
+        alert.addButton(withTitle: "Uninstall")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        job.uninstall(removeDevice: removeDevice.state == .on) { passed, output in
+            guard passed else {
+                _ = ask("The uninstall failed", lastLine(output), buttons: ["OK"])
+                return
+            }
+            try? SMAppService.mainApp.unregister()
+            _ = ask("MullvadRelayPicker is uninstalled", output + "\n\nNow move MullvadRelayPicker to the Trash. If you open it again, it sets itself up again.", buttons: ["Quit"])
+            NSApp.terminate(nil)
+        }
     }
 
     @objc func toggleLogin() {

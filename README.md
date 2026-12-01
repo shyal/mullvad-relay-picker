@@ -111,6 +111,12 @@ in Mullvad.
   devices.
 - It adds this program to the Mullvad split tunnel list. With Mullvad
   connected, the test tunnels must go around the tunnel of the current relay.
+  Mullvad knows the program by its path: any program at that path goes around
+  the VPN. So only the app in `/Applications` (macOS protects it from changes
+  by other apps), or a path that you cannot write to, should be in the list.
+  `setup` warns if you can write to the program or its folder, as with
+  `target/release/` or `~/.cargo/bin/`. It also removes the paths of copies of
+  this program that no longer exist from the list.
 - The calls to the Mullvad API that make the device carry your account
   number, so they go through Mullvad when the VPN is on: directly before
   the program is in the split tunnel list, and after that through a test
@@ -120,6 +126,21 @@ in Mullvad.
   of the computer, as all its traffic does. While Mullvad connects,
   disconnects, blocks after an error or is off in lockdown mode, setup makes
   no call and says what to do (`scan` and `test` too).
+
+### Uninstall
+
+```
+mullvad-relay-picker uninstall                  # leave the split tunnel list
+mullvad-relay-picker uninstall --remove-device  # also remove the device from the account
+```
+
+`uninstall` removes this program from the Mullvad split tunnel list, with the
+paths of copies that no longer exist. With `--remove-device` it also removes
+the device of this program from your Mullvad account, first, through Mullvad
+as `setup` does, and then deletes its key files. Delete the program yourself
+after this: a later `setup` adds it back. In the macOS app, "Uninstall…" in
+the menu does the same, after a question with a check box for the device;
+then move the app to the Trash.
 
 ### What goes around the VPN
 
