@@ -26,7 +26,12 @@ pub const IDLE_PROBES: usize = 12;
 pub const DNS_NAMES: [&str; 5] = ["google.com", "github.com", "wikipedia.org", "amazon.com", "apple.com"];
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Large HTTPS files (host, path) that make the line busy. The second is used if the first refuses.
+/// Large HTTPS files (host, path) that make the line busy.
+/// Through a relay, the second is used if the first gives no result: the
+/// lookup of its name fails, its server refuses, or no download gets the whole
+/// head of a reply of 200 (see `Tunnel::loaded`).
+/// On the direct line, each download asks for the other file after a request
+/// that fails (see `direct_download`).
 /// Cloudflare answers 403 to `bytes` of 100000000 or more (seen 2026-12-01).
 /// 90 MB in each of the `LOAD_STREAMS` downloads lasts the whole test up to
 /// about 480 Mbps.
@@ -71,7 +76,7 @@ pub struct Sample {
 pub struct Load {
     /// The servers of `LOAD_FILES` that sent the file: they replied 200 to at
     /// least one download. In the tunnel there is one; a direct test can have
-    /// both, as each download goes to the second when the first refuses.
+    /// both, as a download asks for the other file after a request that fails.
     pub hosts: Vec<String>,
     /// The bytes of the file that each download got in the timed part, after
     /// `LOAD_WARMUP`. The head of the HTTP reply is not counted.
@@ -287,8 +292,10 @@ fn file_ended(read: &std::io::Result<usize>) -> bool {
     }
 }
 
-/// One download, `stream` of `LOAD_STREAMS`: the files of `LOAD_FILES`, one
-/// after the other, until `stop`.
+/// One download, `stream` of `LOAD_STREAMS`, until `stop`. It asks for the
+/// first file of `LOAD_FILES`. After a request that fails, it waits 200 ms and
+/// asks for the other file. After a file that ends, or a read that times out,
+/// it asks for the same file again.
 fn direct_download(shared: &Downloads, stream: usize) {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(4))

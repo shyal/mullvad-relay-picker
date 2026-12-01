@@ -279,12 +279,14 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
    - `dns`: median lookup time at the resolver of the relay
    - `idle`: median round trip to 1.1.1.1, 8.8.8.8 and 9.9.9.9
    - `loaded`: idle plus the 90th percentile increase while 4 downloads run
-   - `down`: download speed. A run below a quarter of the usual speed of the
-     relay (the median of its newest 5 full tests with a result of the last 7
-     days, with 3 at least; of the two in the middle, the faster) is slow: the
-     downloads run again, and the faster run is kept. A run can come out too
-     slow (the line busy with something else, a server that sends little), not
-     too fast.
+   - `down`: download speed. The 4 downloads run for 6 s. The first 1 s is not
+     timed, so that they are at full speed when the timing starts: the speed is
+     from the bytes of the timed 5 s after it. A run below a quarter of the
+     usual speed of the relay (the median of its newest 5 full tests with a
+     result of the last 7 days, with 3 at least; of the two in the middle, the
+     faster) is slow: the downloads run again, and the faster run is kept. A
+     run can come out too slow (the line busy with something else, a server
+     that sends little), not too fast.
 3. **Score** = `dns` + `loaded`, in ms. Lower is better. A relay with less than
    half of the median download speed is not selected.
 
@@ -354,13 +356,15 @@ only reads that address. In
 the bar it shows a small graph of the last 2 hours of the current relay, the
 city code, the newest small test, and the download speed of the newest full
 tests: the median of the newest 3 with a result, of the 7 days before the
-newest of them (of two, the faster), so one slow test alone does not change
-it. A red bar is a test with no handshake. The speed, or "failed" in red after
-a full test that failed, is dim when the newest full test is more than 6 hours
-old. The menu names the newest full test, and after a failed one the test
-before it. When the speed in the bar is not the speed of the newest full test,
-the menu says so under it: "In the bar: 106 Mbps, the median of the newest 3
-full tests".
+newest of them (of two, the faster). If the newest of them is faster than the
+median, the bar shows the newest. A test can come out too slow, not too fast,
+so one slow test alone does not lower the speed, and one fast test raises it
+at once. A red bar is a test with no handshake. The speed, or "failed" in red
+after a full test that failed, is dim when the newest full test is more than
+6 hours old. The menu names the newest full test, and after a failed one the
+test before it. When the speed in the bar is higher than the speed of the
+newest full test, the menu says so under it: "In the bar: 106 Mbps, the median
+of the newest 3 full tests with a result".
 The picture at the top of this page shows it with its menu open.
 
 The pictures show synthetic data for a user in Singapore, not a real history.
@@ -402,13 +406,17 @@ tests/container.sh          # the program against a real Mullvad, in a Linux con
 
 | PART | What it does | Time |
 |---|---|---|
-| `test` | `mullvad-relay-picker test` measures the current relay around the tunnel | 17 s |
-| `scan` | from a slow relay, `mullvad-relay-picker scan all` changes Mullvad to a faster relay | 35 s |
-| `watch` | from a slow relay, `mullvad-relay-picker watch --countries all` changes Mullvad to a faster relay | 38 s |
+| `test` | `mullvad-relay-picker test` measures the current relay around the tunnel | 17 s* |
+| `scan` | from a slow relay, `mullvad-relay-picker scan all` changes Mullvad to a faster relay | 35 s* |
+| `watch` | from a slow relay, `mullvad-relay-picker watch --countries all` changes Mullvad to a faster relay | 38 s* |
 | `outage` | a real outage: Wi-Fi off. The restore step sets it to on | 30 s |
 | `hang` | a real hang: the daemon is stopped. The restore step restarts it | 38 s |
 | `hung` | the restore step with a daemon that ignores commands (simulated) | 28 s |
 | `drill` | the restore step with 8 failed checks (simulated), Wi-Fi off and on | 53 s |
+
+\* A slow run downloads again (see `down` in
+[How a relay is tested](#how-a-relay-is-tested)): about 6 s more for each
+relay with a slow run. `test` tests one relay, `scan` and `watch` two.
 
 The test does not assume that Mullvad works:
 
@@ -469,15 +477,18 @@ container tests the Linux form.
   was removed before an add that failed; the key is dead, so the file can be deleted
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests. A
   test of this version or later has `load` with what its downloads got, to
-  explain a low speed. A test where no download got a reply of 200 has none:
-  each server refused or gave no reply, or the lookup of its name failed. It
-  has the servers that sent the file (`hosts`: one through a relay, one or both
-  for the direct line), the bytes of the file that each download got in the
-  timed 5 s, without the head of the reply (`stream_bytes`), the downloads whose file ended before the end of the test,
-  warm-up included (`ended`: the whole file arrived, or the server closed the
-  connection; not a download that timed out), and, after a slow run that ran
-  again and got a result, the speed of the run that was not kept
-  (`other_mbps`)
+  explain a low speed (see `down` in [How a relay is tested](#how-a-relay-is-tested)). A test
+  where no download got a reply of 200 has no `load`: each server refused or
+  gave no reply, or the lookup of its name failed. `load` has these fields:
+  - `hosts`: the servers that sent the file. One through a relay, one or both
+    for the direct line.
+  - `stream_bytes`: the bytes of the file that each download got in the timed
+    5 s. The head of the reply is not counted.
+  - `ended`: the downloads whose file ended before the end of the test, the
+    first 1 s included. The whole file arrived, or the server closed the
+    connection. A download that timed out is not counted.
+  - `other_mbps`: only after a slow run that ran again and got a result. The
+    speed of the run that was not kept.
 - The relay list is the one that the Mullvad app stores on disk.
 
 ## Release
