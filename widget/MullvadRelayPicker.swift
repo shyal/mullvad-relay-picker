@@ -50,13 +50,17 @@ let bestRows = 8
 /// A relay below this part of the median download speed is not in the list of
 /// best relays. The mullvad-relay-picker program uses the same rule when it selects a relay.
 let minDownRatio = 0.5
-/// The speed in the bar, or "failed", is dim when its full test is older than
-/// this many seconds. A relay gets a full test only when the job compares it
+/// The speed in the bar, or "failed", is dim when the newest full test of the
+/// relay is older than this many seconds. A relay gets a full test only when the job compares it
 /// with another relay.
 let staleSpeedSeconds = 6.0 * 3600
 /// The speed in the bar is the median of this many newest full tests of the
 /// relay with a result, so one slow test alone does not change it.
 let barSpeedTests = 3
+/// Of these, only the tests that are at most this many seconds older than the
+/// newest one count. The mullvad-relay-picker program uses the same age for
+/// the usual speed of a relay (`USUAL_AGE`).
+let barSpeedAgeSeconds = 7.0 * 24 * 3600
 
 // MARK: - Data
 
@@ -136,13 +140,17 @@ struct History {
     }
 
     /// The speed in the bar for `relay`: the median of its newest
-    /// `barSpeedTests` full tests with a result. Of two, the faster: a test can
-    /// measure a speed that is too low (the line busy with something else, a
-    /// server that sends little), not one that is too high. `nil` if it has none.
+    /// `barSpeedTests` full tests with a result, of the `barSpeedAgeSeconds`
+    /// before the newest of them. With an even count, the higher of the two in
+    /// the middle: a test can measure a speed that is too low (the line busy
+    /// with something else, a server that sends little), not one that is too
+    /// high. The program takes the usual speed of a relay the same way. `nil`
+    /// if it has none.
     func barSpeed(of relay: String) -> Double? {
-        let newest = tests.filter { $0.relay == relay && !$0.failed }.sorted { $0.at > $1.at }.prefix(barSpeedTests)
-        let speeds = newest.map { $0.mbps }.sorted()
-        guard !speeds.isEmpty else { return nil }
+        let all = tests.filter { $0.relay == relay && !$0.failed }.sorted { $0.at > $1.at }
+        guard let newest = all.first else { return nil }
+        let recent = all.prefix(barSpeedTests).filter { newest.at - $0.at <= barSpeedAgeSeconds }
+        let speeds = recent.map { $0.mbps }.sorted()
         return speeds[speeds.count / 2]
     }
 

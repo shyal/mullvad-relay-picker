@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -71,10 +71,15 @@ pub struct Load {
     pub hosts: Vec<String>,
     /// The bytes of each download in the timed part, after `LOAD_WARMUP`.
     pub stream_bytes: Vec<u64>,
-    /// The downloads that the server ended before the end of the test.
+    /// The downloads whose file ended before the end of the test, warm-up
+    /// included: after a reply of 200, the whole file arrived or the server
+    /// closed the connection. A download that the client gave up (a timeout),
+    /// or that got no reply of 200, is not counted. Each download counts once:
+    /// a direct one then gets the file again, one in the tunnel stops.
     pub ended: usize,
     /// The download ran two times (see `SLOW_RATIO`): the speed of the run
-    /// that was not kept, the slower one.
+    /// that was not kept. Not there if the second run had no result (no
+    /// server answered): then the first run is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_mbps: Option<f64>,
 }
@@ -214,11 +219,12 @@ fn direct_round_trip_ms(target: Ipv4Addr) -> f64 {
     }
 }
 
-/// What the direct downloads share: the bytes of each one, the ends, the servers.
+/// What the direct downloads share: the bytes of each one, whether its file
+/// ended (see `Load::ended`), the servers.
 #[derive(Default)]
 struct Downloads {
     bytes: [AtomicU64; LOAD_STREAMS],
-    ended: AtomicUsize,
+    ended: [AtomicBool; LOAD_STREAMS],
     hosts: Mutex<Vec<String>>,
     stop: AtomicBool,
 }
@@ -242,7 +248,6 @@ fn direct_loaded() -> (Vec<(usize, f64)>, f64, Load) {
                 .collect::<Vec<_>>()
         };
         let at_start = bytes();
-        let ended_at_start = shared.ended.load(Ordering::Relaxed);
         let mut times = Vec::new();
         while start.elapsed() < LOAD_TIME {
             let target = times.len() % 3;
@@ -251,7 +256,7 @@ fn direct_loaded() -> (Vec<(usize, f64)>, f64, Load) {
         }
         let stream_bytes: Vec<u64> = bytes().iter().zip(&at_start).map(|(b, s)| b - s).collect();
         let mbps = stream_bytes.iter().sum::<u64>() as f64 * 8.0 / 1e6 / start.elapsed().as_secs_f64();
-        let ended = shared.ended.load(Ordering::Relaxed) - ended_at_start;
+        let ended = shared.ended.iter().filter(|e| e.load(Ordering::Relaxed)).count();
         shared.stop.store(true, Ordering::Relaxed);
         let mut hosts = shared.hosts.lock().map(|h| h.clone()).unwrap_or_default();
         hosts.sort();
@@ -263,6 +268,16 @@ fn direct_loaded() -> (Vec<(usize, f64)>, f64, Load) {
         };
         (times, mbps, load)
     })
+}
+
+/// True if a read of a download body that gave no bytes means that the file
+/// ended: all of it arrived (0), or the server closed or broke the connection.
+/// False for a timeout of the read: the client gave up.
+fn file_ended(read: &std::io::Result<usize>) -> bool {
+    match read {
+        Ok(n) => *n == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::TimedOut,
+    }
 }
 
 /// One download, `stream` of `LOAD_STREAMS`: the files of `LOAD_FILES`, one
@@ -290,8 +305,8 @@ fn direct_download(shared: &Downloads, stream: usize) {
         while !shared.stop.load(Ordering::Relaxed) {
             match body.read(&mut buf) {
                 Ok(n) if n > 0 => shared.bytes[stream].fetch_add(n as u64, Ordering::Relaxed),
-                _ => {
-                    shared.ended.fetch_add(1, Ordering::Relaxed);
+                read => {
+                    shared.ended[stream].fetch_or(file_ended(&read), Ordering::Relaxed);
                     break;
                 }
             };
@@ -397,6 +412,16 @@ mod tests {
         assert!(!slow(25.0, Some(100.0)));
         // With no usual speed, nothing is slow.
         assert!(!slow(0.5, None));
+    }
+
+    #[test]
+    fn a_read_ends_the_file_at_its_end_or_when_the_server_closes_but_not_at_a_timeout() {
+        use std::io::{Error, ErrorKind};
+        assert!(file_ended(&Ok(0)));
+        assert!(!file_ended(&Ok(5)));
+        assert!(file_ended(&Err(Error::from(ErrorKind::UnexpectedEof))));
+        assert!(file_ended(&Err(Error::from(ErrorKind::ConnectionReset))));
+        assert!(!file_ended(&Err(Error::from(ErrorKind::TimedOut))));
     }
 
     #[test]

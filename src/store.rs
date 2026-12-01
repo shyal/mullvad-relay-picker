@@ -3,7 +3,7 @@
 //! - events.jsonl: each small test of `watch`, each relay with no handshake,
 //!   each relay that was refused after a full test, and each relay change
 
-use crate::measure::{quantile, Sample};
+use crate::measure::Sample;
 use crate::Res;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -118,8 +118,9 @@ const USUAL_TESTS: usize = 5;
 /// Full tests older than this many seconds are not in the usual speed.
 const USUAL_AGE: u64 = 7 * 24 * 3600;
 
-/// The usual download speed of `relay`: the median of its newest full tests
-/// with a result, of the last `USUAL_AGE`. `None` with fewer than `USUAL_MIN`.
+/// The usual download speed of `relay`: the median (see `higher_median`) of
+/// its newest full tests with a result, of the last `USUAL_AGE`. `None` with
+/// fewer than `USUAL_MIN`.
 pub fn usual_mbps(relay: &str) -> Option<f64> {
     let text = path().and_then(|p| Ok(std::fs::read_to_string(p)?)).unwrap_or_default();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -136,7 +137,17 @@ fn usual_in(samples: &str, relay: &str, now: u64) -> Option<f64> {
     tests.sort_by_key(|s| std::cmp::Reverse(s.at));
     tests.truncate(USUAL_TESTS);
     let speeds: Vec<f64> = tests.iter().map(|s| s.down_mbps).collect();
-    (speeds.len() >= USUAL_MIN).then(|| quantile(&speeds, 0.5))
+    (speeds.len() >= USUAL_MIN).then(|| higher_median(&speeds))
+}
+
+/// The median of `speeds`, not empty. With an even count, the higher of the
+/// two in the middle: a run can measure a speed that is too low (the line busy
+/// with something else, a server that sends little), not one that is too
+/// high. The app takes the speed in the bar the same way.
+fn higher_median(speeds: &[f64]) -> f64 {
+    let mut v = speeds.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
 }
 
 /// The newest sample of each relay.
@@ -205,6 +216,14 @@ mod tests {
         let text = format!("{text}\n{}", more.join("\n"));
         assert_eq!(usual_in(&text, "r", now), Some(3.0));
         assert_eq!(usual_in(&text, "none", now), None);
+    }
+
+    #[test]
+    fn the_median_of_an_even_count_is_the_higher_of_the_two_in_the_middle() {
+        assert_eq!(higher_median(&[3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(higher_median(&[90.0, 1.0]), 90.0);
+        assert_eq!(higher_median(&[4.0, 1.0, 3.0, 2.0]), 3.0);
+        assert_eq!(higher_median(&[7.0]), 7.0);
     }
 
     #[test]

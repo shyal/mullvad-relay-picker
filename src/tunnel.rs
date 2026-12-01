@@ -200,6 +200,24 @@ struct Busy {
     file: (&'static str, &'static str),
 }
 
+/// The run to keep after a slow run `first` ran `again` (`None`: no server
+/// answered the second time): the faster one, with the speed of the other in
+/// `other_mbps`. The first if the two are the same, or if the second has no result.
+fn keep_faster(first: Busy, again: Option<Busy>) -> Busy {
+    match again {
+        Some(mut again) if again.mbps > first.mbps => {
+            again.load.other_mbps = Some(first.mbps);
+            again
+        }
+        Some(again) => {
+            let mut first = first;
+            first.load.other_mbps = Some(again.mbps);
+            first
+        }
+        None => first,
+    }
+}
+
 pub struct Tunnel {
     link: Link,
     queue: Queue,
@@ -360,17 +378,8 @@ impl Tunnel {
         let idle = self.idle();
         let mut busy = LOAD_FILES.iter().find_map(|&file| self.loaded(tls, file));
         if let Some(first) = busy.take_if(|b| slow(b.mbps, usual)) {
-            busy = Some(match self.loaded(tls, first.file) {
-                Some(mut again) if again.mbps > first.mbps => {
-                    again.load.other_mbps = Some(first.mbps);
-                    again
-                }
-                again => {
-                    let mut first = first;
-                    first.load.other_mbps = Some(again.map_or(0.0, |a| a.mbps));
-                    first
-                }
-            });
+            let again = self.loaded(tls, first.file);
+            busy = Some(keep_faster(first, again));
         }
         match busy {
             Some(busy) => {
@@ -440,7 +449,11 @@ impl Tunnel {
     fn loaded(&mut self, tls: &Arc<ClientConfig>, file: (&'static str, &'static str)) -> Option<Busy> {
         let (host, path) = file;
         let address = self.lookup(host).1?;
-        let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8\r\nAccept: */*\r\n\r\n");
+        // `Connection: close`: the server closes the connection after the
+        // whole file, so a download whose file ended can be seen.
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: curl/8\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
         let mut downloads = Vec::new();
         for _ in 0..LOAD_STREAMS {
             downloads.push(Download {
@@ -476,10 +489,11 @@ impl Tunnel {
             self.probe(&mut probes, warm.is_some());
         }
 
-        // A download that the server ended: it can receive no more.
+        // A download whose file ended (see `Load::ended`): it got the start of
+        // the reply, so it was connected, and now it can receive no more.
         let ended = downloads
             .iter()
-            .filter(|d| !self.sockets.get::<tcp::Socket>(d.socket).may_recv())
+            .filter(|d| d.head.len() == 12 && !self.sockets.get::<tcp::Socket>(d.socket).may_recv())
             .count();
         for socket in downloads.iter().map(|d| d.socket).chain(probes.open.map(|p| p.0)) {
             self.tcp_close(socket);
@@ -644,4 +658,48 @@ struct Probes {
     opened_at: Instant,
     /// The results: (index in `PROBE_TARGETS`, ms).
     times: Vec<(usize, f64)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(mbps: f64) -> Busy {
+        Busy {
+            probes: Vec::new(),
+            mbps,
+            load: Load::default(),
+            file: LOAD_FILES[0],
+        }
+    }
+
+    #[test]
+    fn a_faster_second_run_is_kept() {
+        let kept = keep_faster(run(1.0), Some(run(90.0)));
+        assert_eq!(kept.mbps, 90.0);
+        assert_eq!(kept.load.other_mbps, Some(1.0));
+    }
+
+    #[test]
+    fn a_slower_second_run_is_not_kept() {
+        let kept = keep_faster(run(2.0), Some(run(1.0)));
+        assert_eq!(kept.mbps, 2.0);
+        assert_eq!(kept.load.other_mbps, Some(1.0));
+    }
+
+    #[test]
+    fn of_two_runs_with_the_same_speed_the_first_is_kept() {
+        let mut first = run(2.0);
+        first.load.ended = 1;
+        let kept = keep_faster(first, Some(run(2.0)));
+        assert_eq!(kept.load.ended, 1);
+        assert_eq!(kept.load.other_mbps, Some(2.0));
+    }
+
+    #[test]
+    fn a_second_run_that_no_server_answered_keeps_the_first_with_no_other_speed() {
+        let kept = keep_faster(run(2.0), None);
+        assert_eq!(kept.mbps, 2.0);
+        assert_eq!(kept.load.other_mbps, None);
+    }
 }
