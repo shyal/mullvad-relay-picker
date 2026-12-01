@@ -72,17 +72,21 @@ pub fn state() -> Res<State> {
 }
 
 /// `mullvad status -j`. Off counts as off only with `locked_down` false: a
-/// state that this program does not know is never taken for off.
+/// state that this program does not know is never taken for off. The text of
+/// `State::Unsettled` follows "Mullvad is" in an error: see `unsettled`.
 fn parse_state(status_json: &str) -> Res<State> {
     let v: serde_json::Value = serde_json::from_str(status_json)?;
-    let state = v["state"].as_str().unwrap_or("in an unknown state");
+    let state = v["state"].as_str().unwrap_or("");
     let hostname = v["details"]["location"]["hostname"].as_str();
     Ok(match (state, hostname) {
         ("connected", Some(hostname)) => State::Connected(hostname.to_owned()),
         ("connected", None) => State::Unsettled("connected, with no relay name yet".into()),
         ("disconnected", _) if v["details"]["locked_down"] == false => State::Disconnected,
         ("disconnected", _) => State::Unsettled("disconnected with lockdown mode on".into()),
-        _ => State::Unsettled(state.to_owned()),
+        ("connecting" | "disconnecting", _) => State::Unsettled(state.to_owned()),
+        ("error", _) => State::Unsettled("in an error state that blocks traffic".into()),
+        ("", _) => State::Unsettled("in an unknown state".into()),
+        _ => State::Unsettled(format!("in the unknown state \"{state}\"")),
     })
 }
 
@@ -430,10 +434,20 @@ mod tests {
         // No "locked_down": not known, so not off.
         let unknown = r#"{"state":"disconnected","details":{}}"#;
         assert!(matches!(parse_state(unknown).unwrap(), State::Unsettled(_)));
-        for state in ["connecting", "disconnecting", "error"] {
-            let text = format!(r#"{{"state":"{state}","details":{{"location":{{"hostname":"ph-mnl-wg-002"}}}}}}"#);
-            assert_eq!(parse_state(&text).unwrap(), State::Unsettled(state.into()));
+        let between = [
+            ("connecting", "connecting"),
+            ("disconnecting", "disconnecting"),
+            ("error", "in an error state that blocks traffic"),
+            ("paused", "in the unknown state \"paused\""),
+        ];
+        for (state, text) in between {
+            let status = format!(r#"{{"state":"{state}","details":{{"location":{{"hostname":"ph-mnl-wg-002"}}}}}}"#);
+            assert_eq!(parse_state(&status).unwrap(), State::Unsettled(text.into()));
         }
+        assert_eq!(
+            parse_state("{}").unwrap(),
+            State::Unsettled("in an unknown state".into())
+        );
         let no_name = r#"{"state":"connected","details":{"location":{}}}"#;
         assert!(matches!(parse_state(no_name).unwrap(), State::Unsettled(_)));
         assert!(matches!(parse_state("{}").unwrap(), State::Unsettled(_)));
@@ -464,6 +478,11 @@ mod tests {
         );
         let locked = unsettled("disconnected with lockdown mode on", "scan");
         assert!(locked.ends_with("connect it, then run scan again"), "{locked}");
+        let error = unsettled("in an error state that blocks traffic", "test");
+        assert!(
+            error.starts_with("Mullvad is in an error state that blocks traffic: wait"),
+            "{error}"
+        );
     }
 
     #[test]

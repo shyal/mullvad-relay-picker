@@ -103,8 +103,12 @@ in Mullvad.
   removes the old one first; if the new one then fails, the old key file
   moves to `key.json.removed`, so the next setup makes a new key. During the
   add, the new private key is in `key.json.new`. If the reply of the add is
-  lost, the next setup finds the device of that key on the account and keeps
-  it, so a retry adds no second device.
+  lost, the file stays, and the next `setup`, with or without `--new-key` (the
+  macOS app runs `setup` at each start), looks for the device of that key on
+  the account. If it is there, it becomes the device of this program and the
+  old device is removed; if not, the file is deleted. So a retry adds no
+  second device. A plain `setup` with a key makes no other change to the
+  devices.
 - It adds this program to the Mullvad split tunnel list. With Mullvad
   connected, the test tunnels must go around the tunnel of the current relay.
 - The calls to the Mullvad API that make the device carry your account
@@ -126,15 +130,17 @@ the computer, not through Mullvad:
   that is tested. What runs inside a test tunnel (DNS lookups, connects to
   1.1.1.1, 8.8.8.8 and 9.9.9.9, and the download of the full test) leaves the
   internet at that relay, as with Mullvad.
-- The ping: a TCP connect to each relay that is pinged. A pool of up to 50
-  relays is pinged whole. A larger pool (Mullvad set to any location, `all`,
-  or many countries) first gets the scout ping, one relay in each city of the
-  pool (about 80 for all countries), then a ping of the 50 relays nearest to
-  the fastest scout, the relays with a test in the last 7 days, and the
-  current relay (see [How watch selects relays](#how-watch-selects-relays)).
-  `scan` pings once, and up to two times more if less than half answer.
-  `watch` pings at most once an hour and when the pool changes; after a ping
-  that less than half answered, it pings again only after 10 minutes.
+- The ping: TCP connects to each relay that is pinged, on ports 443 and 5001
+  (two connects), and both again for a relay that answered neither (four). A
+  pool of up to 50 relays is pinged whole. A larger pool (Mullvad set to any
+  location, `all`, or many countries) is pinged in two rounds: the scout ping,
+  one relay in each city of the pool (about 80 for all countries), then a ping
+  of the relays of the cities nearest to the fastest scout (50 or a few more),
+  the relays with a test in the last 7 days, and the current relay (see
+  [How watch selects relays](#how-watch-selects-relays)). If less than half of
+  the scouts, or of the relays, answer a round, `scan` runs that round up to
+  two times more, 10 s apart, and `watch` tests nothing and pings again after
+  10 minutes. `watch` pings at most once an hour and when the pool changes.
 - With Mullvad connected, a request to `https://1.1.1.1/cdn-cgi/trace`, to
   check where the packets of the program exit: at each `scan` and `test`, in
   `setup` before the calls to the Mullvad API, and in `watch` at the start,
@@ -153,8 +159,8 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
 
 1. **Ping**: a TCP connect to each relay gives the round trip. No key is used.
    A large pool is pinged in part: see [How watch selects relays](#how-watch-selects-relays).
-   If less than half of the relays answer, the ping runs again: in `scan`
-   after 10 s, in `watch` after 10 minutes.
+   If less than half of the relays (or of the scouts) answer, the ping runs
+   again: in `scan` after 10 s, in `watch` after 10 minutes.
 2. **Full test**, in a tunnel to the relay:
    - `handshake`: round trip of the WireGuard handshake
    - `dns`: median lookup time at the resolver of the relay
@@ -177,12 +183,14 @@ Mullvad set to any location or with `all`, is pinged in two steps, in `scan`
 too. First the scout ping: one relay in each city of the pool, a relay with a
 recent test if the city has one. All countries have about 80 cities, so about
 80 scouts. The city of the fastest scout is the center. Then the ping of the
-50 relays of the pool nearest to that city, the relays with a test in the last
-7 days, and the current relay: about 50 to 150 relays, and only these are
-tested. The center follows you: on a trip from Europe to New York, the next
-ping puts the center in New York. `watch` does this at most once an hour and
-when the pool changes, not after a relay change. If no scout answers, the
-network is not stable (see below).
+relays of the cities of the pool nearest to that city, whole cities until
+there are 50 or more (the last city can add up to about 20 more), the relays
+with a test in the last 7 days, and the current relay: about 50 to 150
+relays, and only these are tested. The center follows you: on a trip from
+Europe to New York, the next ping puts the center in New York. `watch` does
+this at most once an hour and when the pool changes, not after a relay
+change. If less than half of the scouts answer, the network is not stable
+(see below): with few answers, the fastest scout can be far from you.
 
 The tests
 alternate between the current relay and one other relay. The other relay is
@@ -197,8 +205,11 @@ If the current relay is not in the pool, for example after you remove its
 country from the menu, `watch` changes to the first relay of the pool that
 passes the full test. This includes a relay that Mullvad picked for a country, a
 city or any location. A relay that you select yourself in Mullvad (the location
-setting is that one relay) stays: while it is outside the pool, `watch` tests nothing. If the network looks unstable
-(less than half of the pool answers the ping), `watch` skips that interval.
+setting is that one relay) stays: while it is outside the pool, `watch` tests nothing.
+
+If the network looks unstable (less than half of the pinged relays, or of the
+scouts, answer the ping), `watch` tests nothing and pings again after 10
+minutes.
 
 ## History page and menu bar item
 
@@ -318,6 +329,11 @@ container tests the Linux form.
 ## Files
 
 - `~/.config/mullvad-relay-picker/key.json`: the key of this program
+- `~/.config/mullvad-relay-picker/key.json.new`: the private key of a new
+  device while setup adds it; after an add that failed or lost its reply, it
+  stays until the next setup
+- `~/.config/mullvad-relay-picker/key.json.removed`: an old key whose device
+  was removed before an add that failed; the key is dead, so the file can be deleted
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests
 - The relay list is the one that the Mullvad app stores on disk.
 

@@ -152,9 +152,31 @@ impl Route {
         Ok(Route::Tunnel(Box::new(tunnel)))
     }
 
-    /// One call to the Mullvad API, as the account of the Mullvad app.
-    /// Returns the body of the reply.
-    fn api(&mut self, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Res<String> {
+    /// How to run setup again after the old key moved aside: see `again`.
+    fn again(&self, exe: &str) -> String {
+        again(matches!(self, Route::Tunnel(_)), exe)
+    }
+}
+
+/// How to run setup again after the old key moved aside (see `set_aside`).
+/// With the key aside, the next setup has no key for a tunnel: after a call
+/// through a tunnel (`tunnel`), setup must run inside Mullvad.
+fn again(tunnel: bool, exe: &str) -> String {
+    if tunnel {
+        leave_split_tunnel(exe, "setup")
+    } else {
+        "Run setup again.".to_owned()
+    }
+}
+
+/// One call to the Mullvad API, as the account of the Mullvad app. Returns the
+/// body of the reply. `Route` makes the real calls; a test gives its own replies.
+trait Api {
+    fn call(&mut self, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Res<String>;
+}
+
+impl Api for Route {
+    fn call(&mut self, token: Option<&str>, method: &str, path: &str, body: Option<Value>) -> Res<String> {
         let (status, text) = match self {
             Route::Direct => direct(token, method, path, body)?,
             Route::Tunnel(tunnel) => {
@@ -275,8 +297,8 @@ fn unchunk(mut data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn token(route: &mut Route) -> Res<String> {
-    let text = route.api(
+fn token(api: &mut dyn Api) -> Res<String> {
+    let text = api.call(
         None,
         "POST",
         "/auth/v1/token",
@@ -329,22 +351,22 @@ fn device_id(devices: &[Value], pubkey: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn devices(route: &mut Route, token: &str) -> Res<Vec<Value>> {
-    match json_reply(&route.api(Some(token), "GET", DEVICES, None)?, "the devices")? {
+fn devices(api: &mut dyn Api, token: &str) -> Res<Vec<Value>> {
+    match json_reply(&api.call(Some(token), "GET", DEVICES, None)?, "the devices")? {
         Value::Array(devices) => Ok(devices),
         other => Err(format!("the Mullvad API gave no list of devices: {other}").into()),
     }
 }
 
-fn remove(route: &mut Route, token: &str, id: &str) -> Res<()> {
-    route.api(Some(token), "DELETE", &format!("{DEVICES}/{id}"), None)?;
+fn remove(api: &mut dyn Api, token: &str, id: &str) -> Res<()> {
+    api.call(Some(token), "DELETE", &format!("{DEVICES}/{id}"), None)?;
     Ok(())
 }
 
 /// Remove the old device when the new one is on the account: an old device
 /// that stays is only a used slot.
-fn remove_or_warn(route: &mut Route, token: &str, id: &str) {
-    if let Err(e) = remove(route, token, id) {
+fn remove_or_warn(api: &mut dyn Api, token: &str, id: &str) {
+    if let Err(e) = remove(api, token, id) {
         eprintln!("The old device of this program stays on the Mullvad account ({e}): remove it in the Mullvad app.");
     }
 }
@@ -352,11 +374,11 @@ fn remove_or_warn(route: &mut Route, token: &str, id: &str) {
 /// Remove the old device before the add, on a full account. If the reply is
 /// lost, the list of devices shows if the device went: then its key is dead,
 /// and the add must follow.
-fn remove_before_add(route: &mut Route, token: &str, id: &str) -> Res<()> {
-    let Err(e) = remove(route, token, id) else {
+fn remove_before_add(api: &mut dyn Api, token: &str, id: &str) -> Res<()> {
+    let Err(e) = remove(api, token, id) else {
         return Ok(());
     };
-    match devices(route, token) {
+    match devices(api, token) {
         Ok(devices) if !has_device(&devices, id) => Ok(()),
         _ => Err(e),
     }
@@ -375,35 +397,74 @@ pub fn create(relays: &Relays, exe: &str) -> Res<Key> {
     let path = path()?;
     let mut route = Route::choose(relays, exe, &path)?;
     let token = token(&mut route)?;
-    let old_pubkey = load_from(&path).and_then(|old| old.public()).ok();
-    let devices = devices(&mut route, &token)?;
-    if let Some(key) = take_pending(&path, &devices)? {
-        let adopted = key.public()?;
-        let old = old_pubkey.filter(|old| *old != adopted);
-        if let Some(id) = old.and_then(|old| device_id(&devices, &old)) {
-            remove_or_warn(&mut route, &token, &id);
-        }
+    let again = route.again(exe);
+    replace(&mut route, &token, &path, &again)
+}
+
+/// The calls of `create`, after the token. `path`: the key file. `again`: see `again`.
+fn replace(api: &mut dyn Api, token: &str, path: &Path, again: &str) -> Res<Key> {
+    let old_pubkey = load_from(path).and_then(|old| old.public()).ok();
+    let devices = devices(api, token)?;
+    if let Some(key) = adopt_pending(api, token, path, &devices, old_pubkey.as_deref())? {
         return Ok(key);
     }
     match plan(&devices, old_pubkey.as_deref())? {
-        Plan::Add => add(&mut route, &token, &path),
+        Plan::Add => add(api, token, path),
         Plan::AddThenRemove(id) => {
-            let key = add(&mut route, &token, &path)?;
-            remove_or_warn(&mut route, &token, &id);
+            let key = add(api, token, path)?;
+            remove_or_warn(api, token, &id);
             Ok(key)
         }
         // A tunnel with the old key still works for the add: the relays learn
         // of a removed key only some time later.
         Plan::RemoveThenAdd(id) => {
-            remove_before_add(&mut route, &token, &id)?;
-            // With the key aside, the next setup has no key for a tunnel.
-            let again = match route {
-                Route::Direct => "Run setup again.".to_owned(),
-                Route::Tunnel(_) => leave_split_tunnel(exe, "setup"),
-            };
-            add(&mut route, &token, &path).map_err(|e| set_aside(&path, e, &again))
+            remove_before_add(api, token, &id)?;
+            add(api, token, path).map_err(|e| set_aside(path, e, again))
         }
     }
+}
+
+/// `setup` with a key: a key in ".new" from a `setup --new-key` whose reply was
+/// lost is adopted or deleted, as in `create` (see `take_pending`), and no new
+/// key is made. The macOS app runs only `setup`, so this is where its ".new"
+/// goes. Returns the adopted key; `None` if there was none, or its device is
+/// not on the account. With no ".new", no call to the Mullvad API.
+pub fn recover(relays: &Relays, exe: &str) -> Res<Option<Key>> {
+    let path = path()?;
+    if !with_suffix(&path, ".new").exists() {
+        return Ok(None);
+    }
+    let mut route = Route::choose(relays, exe, &path)?;
+    let token = token(&mut route)?;
+    recover_with(&mut route, &token, &path)
+}
+
+/// The calls of `recover`, after the token. `path`: the key file.
+fn recover_with(api: &mut dyn Api, token: &str, path: &Path) -> Res<Option<Key>> {
+    let old_pubkey = load_from(path).and_then(|old| old.public()).ok();
+    let devices = devices(api, token)?;
+    adopt_pending(api, token, path, &devices, old_pubkey.as_deref())
+}
+
+/// The key in ".new", if its device is on the account: see `take_pending`. It
+/// replaces the old key (`old_pubkey`), so the old device is removed, unless
+/// it has the same key (the key file was saved and ".new" stayed).
+fn adopt_pending(
+    api: &mut dyn Api,
+    token: &str,
+    path: &Path,
+    devices: &[Value],
+    old_pubkey: Option<&str>,
+) -> Res<Option<Key>> {
+    let Some(key) = take_pending(path, devices)? else {
+        return Ok(None);
+    };
+    let adopted = key.public()?;
+    let old = old_pubkey.filter(|old| *old != adopted);
+    if let Some(id) = old.and_then(|old| device_id(devices, old)) {
+        remove_or_warn(api, token, &id);
+    }
+    Ok(Some(key))
 }
 
 /// A key in ".new" is from an add whose reply did not come (see `add`). If its
@@ -435,8 +496,8 @@ fn adopt(pending: &str, devices: &[Value]) -> Option<Key> {
 /// Add a new key to the account as a device, and save it in `path`. During the
 /// call its private key is in a file next to the key file (".new"): if the
 /// reply is lost, the device can be on the account with that key. The next
-/// setup then finds it: see `take_pending`.
-fn add(route: &mut Route, token: &str, path: &Path) -> Res<Key> {
+/// setup, with or without --new-key, then finds it: see `take_pending`.
+fn add(api: &mut dyn Api, token: &str, path: &Path) -> Res<Key> {
     let secret = StaticSecret::random_from_rng(rand_core::OsRng);
     let private_key = BASE64.encode(secret.to_bytes());
     let public = BASE64.encode(PublicKey::from(&secret).as_bytes());
@@ -446,10 +507,16 @@ fn add(route: &mut Route, token: &str, path: &Path) -> Res<Key> {
         &json!({ "private_key": private_key, "pubkey": public }).to_string(),
     )?;
     let body = json!({ "pubkey": public, "hijack_dns": false });
-    let key = route
-        .api(Some(token), "POST", DEVICES, Some(body))
+    let key = api
+        .call(Some(token), "POST", DEVICES, Some(body))
         .and_then(|text| key_from_reply(private_key, &json_reply(&text, "the new device")?))
-        .map_err(|e| format!("{e} (the private key of the new device is in {})", pending.display()))?;
+        .map_err(|e| {
+            format!(
+                "{e} (the key of the new device is in {}: the next setup keeps that device if the \
+                 add happened, or deletes the file)",
+                pending.display()
+            )
+        })?;
     write_private(path, &serde_json::to_string_pretty(&key)?)?;
     let _ = std::fs::remove_file(&pending);
     Ok(key)
@@ -603,7 +670,7 @@ mod tests {
         for state in [
             "connecting",
             "disconnecting",
-            "error",
+            "in an error state that blocks traffic",
             "disconnected with lockdown mode on",
         ] {
             let error = way(&State::Unsettled(state.into()), not_asked, true, "/x")
@@ -767,6 +834,178 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// The Mullvad API of a test: its replies in order, and the calls it got,
+    /// as "GET /accounts/v1/devices".
+    struct Script {
+        replies: std::collections::VecDeque<Res<String>>,
+        calls: Vec<String>,
+    }
+
+    impl Api for Script {
+        fn call(&mut self, token: Option<&str>, method: &str, path: &str, _: Option<Value>) -> Res<String> {
+            assert_eq!(token, Some("t0k"));
+            self.calls.push(format!("{method} {path}"));
+            self.replies.pop_front().expect("a reply for each call")
+        }
+    }
+
+    /// `replies`: the text of each reply, or `None` for a call that fails.
+    fn script(replies: Vec<Option<Value>>) -> Script {
+        let reply = |r: Option<Value>| r.map(|v| v.to_string()).ok_or_else(|| "no reply".into());
+        Script {
+            replies: replies.into_iter().map(reply).collect(),
+            calls: Vec::new(),
+        }
+    }
+
+    const LIST: &str = "GET /accounts/v1/devices";
+    const ADD: &str = "POST /accounts/v1/devices";
+
+    /// A key file with `private_key` in a new directory for one test.
+    fn key_file(name: &str, private_key: Option<&str>) -> PathBuf {
+        let path = temp_dir(name).join("key.json");
+        if let Some(private_key) = private_key {
+            let key = json!({ "private_key": private_key, "address": "10.64.0.2", "name": "old" });
+            write_private(&path, &key.to_string()).unwrap();
+        }
+        path
+    }
+
+    fn saved_key(path: &Path) -> String {
+        load_from(path).unwrap().private_key
+    }
+
+    /// Four devices of other programs, and `more`: a full account with one more.
+    fn others_and(more: Value) -> Value {
+        let mut devices: Vec<Value> = (1..5).map(|i| device(&i.to_string(), "x")).collect();
+        devices.push(more);
+        Value::Array(devices)
+    }
+
+    #[test]
+    fn create_adds_a_device_and_saves_its_key() {
+        let path = key_file("add", None);
+        let mut api = script(vec![Some(json!([device("1", "a")])), Some(device("9", "new"))]);
+        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        assert_eq!(api.calls, [LIST, ADD]);
+        assert_eq!(saved_key(&path), key.private_key);
+        assert!(!with_suffix(&path, ".new").exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn create_adds_the_new_device_then_removes_the_old_one() {
+        let path = key_file("add-remove", Some(ALICE));
+        let devices = json!([device("1", "a"), device("2", ALICE_PUBLIC)]);
+        let mut api = script(vec![Some(devices), Some(device("9", "new")), Some(json!({}))]);
+        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        assert_eq!(api.calls, [LIST, ADD, "DELETE /accounts/v1/devices/2"]);
+        assert_ne!(key.private_key, ALICE);
+        assert_eq!(saved_key(&path), key.private_key);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_failed_add_on_a_full_account_moves_the_dead_key_aside() {
+        let path = key_file("full", Some(ALICE));
+        let mut api = script(vec![Some(others_and(device("5", ALICE_PUBLIC))), Some(json!({})), None]);
+        let error = replace(&mut api, "t0k", &path, &again(true, "/x"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/5", ADD]);
+        assert!(!path.exists() && with_suffix(&path, ".removed").exists());
+        // The key of the add stays for the next setup, which can find its device.
+        assert!(with_suffix(&path, ".new").exists());
+        assert!(error.contains("the next setup keeps that device"), "{error}");
+        assert!(!error.contains('\n'), "{error}");
+        if cfg!(target_os = "macos") {
+            assert!(error.ends_with("mullvad split-tunnel app remove '/x'"), "{error}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_advice_after_a_dead_key_follows_the_route() {
+        assert_eq!(again(false, "/x"), "Run setup again.");
+        let tunnel = again(true, "/x");
+        assert!(
+            tunnel.contains("then run setup again") || tunnel.contains("Run setup from a shell"),
+            "{tunnel}"
+        );
+    }
+
+    #[test]
+    fn a_lost_reply_of_the_remove_counts_if_the_device_went() {
+        let path = key_file("lost-remove", Some(ALICE));
+        let full = others_and(device("5", ALICE_PUBLIC));
+        let gone = others_and(device("6", "y"));
+        let mut api = script(vec![Some(full.clone()), None, Some(gone), Some(device("9", "new"))]);
+        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        let delete = "DELETE /accounts/v1/devices/5";
+        assert_eq!(api.calls, [LIST, delete, LIST, ADD]);
+        assert_eq!(saved_key(&path), key.private_key);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        // The device is still there: no add, and the key file stays.
+        let path = key_file("kept-remove", Some(ALICE));
+        let mut api = script(vec![Some(full.clone()), None, Some(full)]);
+        let error = replace(&mut api, "t0k", &path, "Run setup again.")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(error, "no reply");
+        assert_eq!(api.calls, [LIST, delete, LIST]);
+        assert_eq!(saved_key(&path), ALICE);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_adopted_key_removes_the_old_device_only_if_it_is_a_different_key() {
+        let other = BASE64.encode([9u8; 32]);
+        let other_public = public_key(&other).unwrap();
+        let path = key_file("adopt", Some(&other));
+        let pending = with_suffix(&path, ".new");
+        std::fs::write(&pending, pending_text()).unwrap();
+        let devices = json!([device("2", &other_public), device("3", ALICE_PUBLIC)]);
+        let mut api = script(vec![Some(devices.clone()), Some(json!({}))]);
+        let key = replace(&mut api, "t0k", &path, "Run setup again.").unwrap();
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/2"]);
+        assert_eq!((key.private_key.as_str(), saved_key(&path).as_str()), (ALICE, ALICE));
+        assert!(!pending.exists());
+        // The key file has the key of ".new" already: no device to remove.
+        std::fs::write(&pending, pending_text()).unwrap();
+        let mut api = script(vec![Some(devices)]);
+        assert_eq!(replace(&mut api, "t0k", &path, "").unwrap().private_key, ALICE);
+        assert_eq!(api.calls, [LIST]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn setup_with_a_key_adopts_or_deletes_the_new_key_and_makes_none() {
+        let other = BASE64.encode([9u8; 32]);
+        let other_public = public_key(&other).unwrap();
+        let path = key_file("recover", Some(&other));
+        let pending = with_suffix(&path, ".new");
+        // The add did not happen: ".new" goes, and the key file stays.
+        std::fs::write(&pending, pending_text()).unwrap();
+        let mut api = script(vec![Some(json!([device("2", &other_public)]))]);
+        assert!(recover_with(&mut api, "t0k", &path).unwrap().is_none());
+        assert_eq!(api.calls, [LIST]);
+        assert_eq!(saved_key(&path), other);
+        assert!(!pending.exists());
+        // It happened: the new key replaces the old one, and the old device goes.
+        std::fs::write(&pending, pending_text()).unwrap();
+        let devices = json!([device("2", &other_public), device("3", ALICE_PUBLIC)]);
+        let mut api = script(vec![Some(devices), Some(json!({}))]);
+        assert_eq!(
+            recover_with(&mut api, "t0k", &path).unwrap().unwrap().private_key,
+            ALICE
+        );
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/2"]);
+        assert_eq!(saved_key(&path), ALICE);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

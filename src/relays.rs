@@ -93,10 +93,13 @@ impl Relays {
         Some((location.latitude?, location.longitude?))
     }
 
-    /// The `count` relays of `pool` nearest to `center`, by the great-circle
-    /// distance between their cities, and the relays for which `keep` is true,
-    /// in the order of `pool`. With no place for the city of `center`, the
-    /// relays of its country take the place of the nearest.
+    /// The relays of the cities of `pool` nearest to `center`, by the
+    /// great-circle distance between the cities, and the relays for which
+    /// `keep` is true, in the order of `pool`. The cities count whole, until
+    /// they have `count` relays or more: the last city can take the number over
+    /// `count`, by less than the relays of that city. Thus no relay of a city is
+    /// always left out of the tests. With no place for the city of `center`,
+    /// the relays of its country take the place of the nearest.
     pub fn near<'a>(
         &self,
         pool: Vec<&'a Relay>,
@@ -108,12 +111,9 @@ impl Relays {
             Some(from) => {
                 let distance = |r: &Relay| self.coordinates(r).map_or(f64::INFINITY, |to| distance_km(from, to));
                 let mut by_distance: Vec<(&'a Relay, f64)> = pool.iter().map(|r| (*r, distance(r))).collect();
-                by_distance.sort_by(|a, b| a.1.total_cmp(&b.1));
-                by_distance
-                    .iter()
-                    .take(count)
-                    .map(|(r, _)| r.hostname.as_str())
-                    .collect()
+                // The relays of one city stay together, also next to a city at the same distance.
+                by_distance.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.location.cmp(&b.0.location)));
+                whole_cities(&by_distance, count)
             }
             None => pool
                 .iter()
@@ -158,6 +158,22 @@ impl Relays {
             .filter(|r| filters.iter().any(|f| matches(r, f)))
             .collect())
     }
+}
+
+/// The hostnames of the first relays of `sorted`, with the relays of a city
+/// together, until there are `count` or more: the city that reaches `count`
+/// comes whole.
+fn whole_cities<'a>(sorted: &[(&'a Relay, f64)], count: usize) -> Vec<&'a str> {
+    let mut hostnames = Vec::new();
+    let mut city = "";
+    for (relay, _) in sorted {
+        if hostnames.len() >= count && relay.location != city {
+            break;
+        }
+        city = &relay.location;
+        hostnames.push(relay.hostname.as_str());
+    }
+    hostnames
 }
 
 /// The great-circle distance between two places (latitude, longitude, in
@@ -322,6 +338,23 @@ mod tests {
             names(relays.near(all(), got, 1, &fra)),
             ["se-got-wg-001", "de-fra-wg-001"]
         );
+    }
+
+    #[test]
+    fn the_city_that_reaches_the_count_comes_whole() {
+        let relays = cities(&[
+            ("se-got", 57.7, 11.9, 3),
+            ("se-sto", 59.3, 18.0, 4),
+            ("de-fra", 50.1, 8.6, 2),
+        ]);
+        let got = relays.get("se-got-wg-001").unwrap();
+        let near = |count| relays.near(relays.matching(&[]).unwrap(), got, count, &|_| false);
+        // 3 of Gothenburg, then all 4 of Stockholm, not 1 or 2 of them.
+        assert_eq!(near(4).len(), 7);
+        assert_eq!(near(5).len(), 7);
+        assert_eq!(near(3).len(), 3);
+        assert_eq!(near(8).len(), 9);
+        assert!(near(0).is_empty());
     }
 
     #[test]
