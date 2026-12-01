@@ -533,7 +533,7 @@ impl Tunnel {
                 sample.load = Some(busy.load);
                 sample
             }
-            // No server sent a file: the line was not busy, and the speed is unknown.
+            // No file gave a result (see `Sample::skipped`): the speed is unknown.
             None => Sample::new(relay, self.handshake_ms, dns, idle.ms, (idle.ms, 0.0)),
         };
         sample.skipped = skipped;
@@ -957,6 +957,8 @@ mod tests {
 
     #[test]
     fn a_download_goes_on_while_its_head_is_not_whole_or_its_status_is_200() {
+        // No reply yet (the TLS handshake), then a part of the status line.
+        assert_eq!(after_pass(&mut got(b""), 0, false), Ok(()));
         let mut download = got(b"HTTP/1.1 4");
         assert_eq!(after_pass(&mut download, 0, false), Ok(()));
         let mut download = got(b"HTTP/1.1 200 OK\r\n\r\n");
