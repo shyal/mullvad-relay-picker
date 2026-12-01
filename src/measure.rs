@@ -32,9 +32,10 @@ pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 /// head of a reply of 200 (see `Tunnel::loaded`).
 /// On the direct line, each download asks for the other file after a request
 /// that fails (see `direct_download`).
-/// Cloudflare answers 403 to `bytes` of 100000000 or more (seen 2026-12-01).
-/// 90 MB in each of the `LOAD_STREAMS` downloads lasts the whole test up to
-/// about 480 Mbps.
+/// Cloudflare answers 200 to `bytes=99999999` and 403 from 100000000 (seen
+/// 2026-12-01). The limit is not documented and may move, so 90 MB keeps a
+/// margin below it. This caps the measured speed at about 480 Mbps: 4
+/// downloads (`LOAD_STREAMS`) of 90 MB each over the 6 s of the test.
 pub const LOAD_FILES: [(&str, &str); 2] = [
     ("speed.cloudflare.com", "/__down?bytes=90000000"),
     ("mensura.cdn-apple.com", "/api/v1/gm/large"),
@@ -45,7 +46,9 @@ pub const LOAD_TIME: Duration = Duration::from_secs(5);
 /// A download speed below this part of the usual speed of the relay (see
 /// `store::usual_mbps`) is slow: the full test downloads again, and keeps the
 /// faster of the two runs. A run can be too slow (the line busy with something
-/// else, a server that sends little), not too fast.
+/// else, a server that sends little), not too fast. Only a relay with at
+/// least 3 recent full tests has a usual speed, so a relay with fewer tests
+/// keeps its single run.
 pub const SLOW_RATIO: f64 = 0.25;
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -64,9 +67,13 @@ pub struct Sample {
     pub loaded_ms: f64,
     pub down_mbps: f64,
     /// What the downloads got, to explain `down_mbps`. Not in samples of
-    /// earlier versions, nor when no download got a reply of 200 from a
-    /// server of `LOAD_FILES` (each one refused or gave no reply, or the
-    /// lookup of its name failed).
+    /// earlier versions. Through a relay, not there when no file of
+    /// `LOAD_FILES` gave a result: for each file, the lookup of its name
+    /// failed, one download of it was refused (a TLS error or a status that
+    /// is not 200, even if other downloads got a 200), or no download got the
+    /// whole head of a reply of 200 (see `Tunnel::loaded`). On the direct
+    /// line, not there when no request of a download got a reply (ureq takes
+    /// a status of 400 or more as no reply; see `direct_download`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
 }

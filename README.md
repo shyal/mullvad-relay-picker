@@ -286,7 +286,8 @@ tested. The key is encrypted on the line, but Mullvad's relays see it.
      result of the last 7 days, with 3 at least; of the two in the middle, the
      faster) is slow: the downloads run again, and the faster run is kept. A
      run can come out too slow (the line busy with something else, a server
-     that sends little), not too fast.
+     that sends little), not too fast. A relay with fewer than 3 such tests
+     has no usual speed, so it keeps its single run.
 3. **Score** = `dns` + `loaded`, in ms. Lower is better. A relay with less than
    half of the median download speed is not selected.
 
@@ -478,8 +479,12 @@ container tests the Linux form.
 - `~/.local/share/mullvad-relay-picker/samples.jsonl`: all full tests. A
   test of this version or later has `load` with what its downloads got, to
   explain a low speed (see `down` in [How a relay is tested](#how-a-relay-is-tested)). A test
-  where no download got a reply of 200 has no `load`: each server refused or
-  gave no reply, or the lookup of its name failed. `load` has these fields:
+  through a relay has no `load` when neither file gave a result: for each
+  file, the lookup of its name failed, one download of it was refused (an
+  HTTPS error or a status other than 200, even if other downloads got a 200),
+  or no download got the whole head of a reply of 200. A test of the direct
+  line has no `load` when no download got a reply (a status of 400 or more
+  counts as no reply). `load` has these fields:
   - `hosts`: the servers that sent the file. One through a relay, one or both
     for the direct line.
   - `stream_bytes`: the bytes of the file that each download got in the timed
