@@ -87,7 +87,8 @@ enum Way {
 /// any other case, an error: never direct in a state that is not known.
 /// `exits_through_mullvad` makes a request, so it runs only when Mullvad is
 /// connected, with the hostname of the relay. `exe`: the path of this program,
-/// and `command`: `NEW_KEY` or `SETUP`, for the advice in an error.
+/// and `command`: `NEW_KEY`, `SETUP`, `UNINSTALL` or `UNINSTALL_APP`, for the
+/// advice in an error.
 fn way(
     state: &State,
     exits_through_mullvad: impl FnOnce(&str) -> Res<bool>,
@@ -104,23 +105,36 @@ fn way(
         return Ok(Way::Direct);
     }
     if !has_key {
+        // With no key there is no tunnel. Uninstall can have a key in ".new" only.
+        let (what, again) = if is_uninstall(command) {
+            ("the calls to remove its device", command)
+        } else {
+            ("a new key", "setup")
+        };
         return Err(format!(
-            "this program goes around Mullvad and has no key, and a new key from here would show \
+            "this program goes around Mullvad and has no key, and {what} from here would show \
              the address of this computer to Mullvad. {}",
-            leave_split_tunnel(exe, "setup")
+            leave_split_tunnel(exe, again)
         )
         .into());
     }
     Ok(Way::Tunnel(hostname.clone()))
 }
 
-/// How to make setup run inside Mullvad, for an error. One line: the menu bar
-/// app shows only the last line of the output. `command`: the command to run
-/// then, for example "setup --new-key".
+/// How to make setup (or uninstall) run inside Mullvad, for an error. One
+/// line: the menu bar app shows only the last line of the output. `command`:
+/// the command to run then, for example "setup --new-key".
 fn leave_split_tunnel(exe: &str, command: &str) -> String {
     if cfg!(target_os = "linux") {
         // On Linux the list has processes: setup excludes none, but a shell can.
         format!("Run {command} from a shell that Mullvad does not exclude (not under mullvad-exclude).")
+    } else if is_uninstall(command) {
+        // Uninstall takes the program out of the list before its calls (see
+        // `remove_device`): only this process can still go around Mullvad.
+        format!(
+            "The program has left the Mullvad split tunnel list now: {}.",
+            run_again(command)
+        )
     } else {
         format!(
             "Remove the program from the Mullvad split tunnel list, then run {command} again (it \
@@ -140,13 +154,33 @@ pub const NEW_KEY: &str = "setup --new-key";
 /// Plain `setup`, for the advice in an error: with a key it makes no key (see
 /// `recover`), with no key it makes one (see `create`).
 pub const SETUP: &str = "setup";
+/// `uninstall --remove-device`, for the advice in an error: see `remove_device`.
+pub const UNINSTALL: &str = "uninstall --remove-device";
+/// `uninstall --remove-device --from-app`: the menu bar app runs it, so the
+/// advice names its menu item, not a command (see `run_again`).
+pub const UNINSTALL_APP: &str = "\"Uninstall…\" in the menu";
+
+/// True for `UNINSTALL` and `UNINSTALL_APP`.
+fn is_uninstall(command: &str) -> bool {
+    command == UNINSTALL || command == UNINSTALL_APP
+}
+
+/// The advice to run `command` again, to follow a colon or "then". For
+/// `UNINSTALL_APP`, the user chooses the menu item of the app again.
+pub fn run_again(command: &str) -> String {
+    if command == UNINSTALL_APP {
+        format!("choose {command} again, with the check box for the device")
+    } else {
+        format!("run {command} again")
+    }
+}
 
 impl Route {
     /// `exe` is the path of this program, as in the split tunnel list. `path`:
     /// the key file. A tunnel needs the old key, so it runs only with a key:
     /// for `setup --new-key`, and for plain `setup` through `recover`. With no
-    /// key, `way` gives an error. `command`: `NEW_KEY` or `SETUP`, for the
-    /// advice in an error (see `tunnel_advice`).
+    /// key, `way` gives an error. `command`: `NEW_KEY`, `SETUP`, `UNINSTALL` or
+    /// `UNINSTALL_APP`, for the advice in an error (see `tunnel_advice`).
     fn choose(relays: &Relays, exe: &str, path: &Path, command: &str) -> Res<Route> {
         let old = load_from(path).ok();
         let hostname = match way(
@@ -243,7 +277,7 @@ fn not_listed(hostname: &str, exe: &str, command: &str) -> String {
         "Select a different relay in Mullvad and run {command} again. {}",
         leave_split_tunnel(exe, command)
     );
-    tunnel_advice(error, command, &advice)
+    tunnel_advice(error, command, exe, &advice)
 }
 
 /// The error when the old key gives no tunnel to the current relay. One line:
@@ -258,16 +292,20 @@ fn no_tunnel(hostname: &str, error: &str, exe: &str, command: &str) -> String {
          computer). Or: {}",
         leave_split_tunnel(exe, command)
     );
-    tunnel_advice(error, command, &advice)
+    tunnel_advice(error, command, exe, &advice)
 }
 
 /// `error` with `advice` after it, for `command`. Plain `setup` (`SETUP`, see
 /// `recover`) gets no advice: it does not run again outside Mullvad, nor make a
 /// key that the user did not ask for. Its error says that the next setup
-/// tries again (see `setup` in main.rs).
-fn tunnel_advice(error: String, command: &str, advice: &str) -> String {
+/// tries again (see `setup` in main.rs). On macOS, uninstall has taken the
+/// program out of the split tunnel list: its next run goes through the VPN with
+/// no tunnel, so the only advice is to run it again (see `leave_split_tunnel`).
+fn tunnel_advice(error: String, command: &str, exe: &str, advice: &str) -> String {
     if command == SETUP {
         error
+    } else if is_uninstall(command) && cfg!(target_os = "macos") {
+        format!("{error}. {}", leave_split_tunnel(exe, command))
     } else {
         format!("{error}. {advice}")
     }
@@ -442,10 +480,10 @@ fn remove_or_warn(api: &mut dyn Api, token: &str, id: &str) {
     }
 }
 
-/// Remove the old device before the add, on a full account. If the reply is
-/// lost, the list of devices shows if the device went: then its key is dead,
-/// and the add must follow.
-fn remove_before_add(api: &mut dyn Api, token: &str, id: &str) -> Res<()> {
+/// Remove a device. If the reply is lost, the list of devices shows if the
+/// device went. Before the add on a full account: if it went, its key is dead
+/// and the add must follow. For `uninstall`: if it went, it is done.
+fn remove_checked(api: &mut dyn Api, token: &str, id: &str) -> Res<()> {
     let Err(e) = remove(api, token, id) else {
         return Ok(());
     };
@@ -494,9 +532,113 @@ fn replace(api: &mut dyn Api, token: &str, path: &Path, again: &str, command: &s
         // A tunnel with the old key still works for the add: the relays learn
         // of a removed key only some time later.
         Plan::RemoveThenAdd(id) => {
-            remove_before_add(api, token, &id)?;
+            remove_checked(api, token, &id)?;
             add(api, token, path).map_err(|e| set_aside(path, e, again))
         }
+    }
+}
+
+/// `uninstall --remove-device`: remove the device of mullvad-relay-picker from
+/// the Mullvad account (all its copies on this computer share the key file),
+/// and the device of a key in ".new" (see `take_pending`), then delete the key
+/// files. On macOS `uninstall` takes this program out of the split tunnel list
+/// first: then its calls exit through Mullvad and go direct, inside the VPN. If
+/// Mullvad still sends this process around the VPN, they go through a tunnel
+/// with key.json, as in `create` (see `Route`). Returns what was done, in words.
+/// `command`: `UNINSTALL`, or `UNINSTALL_APP` from the menu bar app, for the
+/// advice in an error.
+pub fn remove_device(relays: &Relays, exe: &str, command: &str) -> Res<String> {
+    remove_device_at(&path()?, command, |path| Route::choose(relays, exe, path, command))
+}
+
+/// `remove_device` with the key file `path`. `choose` gives the way to the
+/// Mullvad API (see `Route::choose`): it runs only if there is a key. A key
+/// file that is there but gives no key is an error, and stays: its device may
+/// be on the account, and only the key shows which device it is. An error
+/// after that check gets the advice to run it again: see `may_stay`.
+fn remove_device_at<A: Api>(path: &Path, command: &str, choose: impl FnOnce(&Path) -> Res<A>) -> Res<String> {
+    for file in [path.to_path_buf(), with_suffix(path, ".new")] {
+        if !matches!(file.try_exists(), Ok(false)) && file_public_key(&file).is_none() {
+            return Err(format!(
+                "{} gives no key that this program can read, so it cannot tell which device on the \
+                 Mullvad account is its own: remove the device of mullvad-relay-picker in the \
+                 Mullvad app, delete that file, then {}",
+                file.display(),
+                run_again(command)
+            )
+            .into());
+        }
+    }
+    if file_public_key(path).is_none() && file_public_key(&with_suffix(path, ".new")).is_none() {
+        delete_key_files(path);
+        return Ok("mullvad-relay-picker has no key on this computer, so it has no device to remove.".to_owned());
+    }
+    let removed = choose(path).and_then(|mut api| {
+        let token = token(&mut api)?;
+        remove_devices(&mut api, &token, path)
+    });
+    removed.map_err(|e| may_stay(&e.to_string(), command).into())
+}
+
+/// The error of a device removal that failed (see `remove_device_at`), with the
+/// advice to run `command` again. A part can have gone before the error (the
+/// device of ".new", or a removal whose reply was lost), so the device "may"
+/// still be there. An error that has this advice already (see `way`,
+/// `tunnel_advice`) stays as it is. An error that ends with "." gets no second one.
+fn may_stay(error: &str, command: &str) -> String {
+    let again = run_again(command);
+    if error.contains(&again) {
+        error.to_owned()
+    } else {
+        let error = error.trim_end_matches('.');
+        format!("{error}. The device of mullvad-relay-picker may still be on the Mullvad account: {again}")
+    }
+}
+
+/// The public key of the private key in a key file, or in a ".new" file (which
+/// has no address: see `add`). `None` if there is no file or no key in it.
+fn file_public_key(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let key: Value = serde_json::from_str(&text).ok()?;
+    public_key(key["private_key"].as_str()?).ok()
+}
+
+/// The calls of `remove_device`, after the token. `path`: the key file. Each
+/// key file goes right after its device, or at once if its device is not on the
+/// account: after an error the files of the devices that stay are kept, so that
+/// `uninstall --remove-device` can run again, and no file has a dead key.
+/// ".new" comes first: key.json can carry the calls through a tunnel (see
+/// `Route`) if this has to run again. Both files can hold the same key: its
+/// device goes once.
+fn remove_devices(api: &mut dyn Api, token: &str, path: &Path) -> Res<String> {
+    let devices = devices(api, token)?;
+    let mut done: Vec<String> = Vec::new();
+    let mut removed = Vec::new();
+    for file in [with_suffix(path, ".new"), path.to_path_buf()] {
+        let Some(pubkey) = file_public_key(&file) else { continue };
+        let device = devices.iter().find(|d| d["pubkey"] == pubkey.as_str());
+        if let Some(device) = device.filter(|_| !done.contains(&pubkey)) {
+            remove_checked(api, token, device["id"].as_str().ok_or("a device has no id")?)?;
+            removed.push(format!("\"{}\"", device["name"].as_str().unwrap_or_default()));
+        }
+        done.push(pubkey);
+        std::fs::remove_file(&file)?;
+    }
+    delete_key_files(path);
+    Ok(if removed.is_empty() {
+        "The device of mullvad-relay-picker was not on the Mullvad account. Its key is deleted.".to_owned()
+    } else {
+        format!(
+            "Removed the device {} of mullvad-relay-picker from the Mullvad account, and deleted its key.",
+            removed.join(" and ")
+        )
+    })
+}
+
+/// Delete the key file and its ".new" and ".removed" files, if they exist.
+fn delete_key_files(path: &Path) {
+    for suffix in ["", ".new", ".removed"] {
+        let _ = std::fs::remove_file(with_suffix(path, suffix));
     }
 }
 
@@ -1241,5 +1383,239 @@ mod tests {
             name: String::new(),
         };
         assert_eq!(key.public().unwrap(), ALICE_PUBLIC);
+    }
+
+    #[test]
+    fn uninstall_removes_the_device_then_the_key_files() {
+        let path = key_file("uninstall", Some(ALICE));
+        write_private(&with_suffix(&path, ".removed"), "{}").unwrap();
+        let mut api = script(vec![
+            Some(json!([device("1", "x"), device("2", ALICE_PUBLIC)])),
+            Some(json!({})),
+        ]);
+        let said = remove_devices(&mut api, "t0k", &path).unwrap();
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/2"]);
+        assert!(said.starts_with("Removed the device \"quiet otter\""), "{said}");
+        for suffix in ["", ".new", ".removed"] {
+            assert!(!with_suffix(&path, suffix).exists(), "{suffix}");
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_with_no_device_on_the_account_only_deletes_the_key() {
+        let path = key_file("uninstall-none", Some(ALICE));
+        let mut api = script(vec![Some(json!([device("1", "x")]))]);
+        let said = remove_devices(&mut api, "t0k", &path).unwrap();
+        assert_eq!(api.calls, [LIST]);
+        assert!(said.contains("was not on the Mullvad account"), "{said}");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_keeps_the_key_if_the_device_stays() {
+        let path = key_file("uninstall-fail", Some(ALICE));
+        // The removal fails and the list still has the device.
+        let list = json!([device("2", ALICE_PUBLIC)]);
+        let mut api = script(vec![Some(list.clone()), None, Some(list)]);
+        assert!(remove_devices(&mut api, "t0k", &path).is_err());
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/2", LIST]);
+        assert!(
+            path.exists(),
+            "the key stays, so uninstall --remove-device can run again"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_removes_the_device_of_a_new_key_first() {
+        // ".new" has no address (see `add`), only the private key.
+        let other = BASE64.encode([9u8; 32]);
+        let other_public = public_key(&other).unwrap();
+        let path = key_file("uninstall-new", Some(&other));
+        let pending = with_suffix(&path, ".new");
+        std::fs::write(&pending, pending_text()).unwrap();
+        let devices = json!([device("2", &other_public), device("3", ALICE_PUBLIC)]);
+        let mut api = script(vec![Some(devices.clone()), Some(json!({})), Some(json!({}))]);
+        let said = remove_devices(&mut api, "t0k", &path).unwrap();
+        let delete = |id: &str| format!("DELETE /accounts/v1/devices/{id}");
+        assert_eq!(api.calls, [LIST.to_owned(), delete("3"), delete("2")]);
+        assert!(said.contains("\"quiet otter\" and \"quiet otter\""), "{said}");
+        assert!(!pending.exists() && !path.exists());
+        // The device of key.json stays after an error: ".new" is gone with its
+        // device, and key.json, whose device still works, stays.
+        let path = key_file("uninstall-new-fail", Some(&other));
+        let pending = with_suffix(&path, ".new");
+        std::fs::write(&pending, pending_text()).unwrap();
+        let mut api = script(vec![Some(devices.clone()), Some(json!({})), None, Some(devices)]);
+        assert!(remove_devices(&mut api, "t0k", &path).is_err());
+        assert!(!pending.exists());
+        assert_eq!(saved_key(&path), other);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_with_only_a_new_key_removes_its_device() {
+        let path = key_file("uninstall-only-new", None);
+        let pending = with_suffix(&path, ".new");
+        std::fs::write(&pending, pending_text()).unwrap();
+        assert_eq!(file_public_key(&pending).as_deref(), Some(ALICE_PUBLIC));
+        let mut api = script(vec![Some(json!([device("3", ALICE_PUBLIC)])), Some(json!({}))]);
+        let said = remove_devices(&mut api, "t0k", &path).unwrap();
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/3"]);
+        assert!(said.starts_with("Removed the device"), "{said}");
+        assert!(!pending.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        // Around Mullvad, no key for a tunnel: the advice is for uninstall.
+        let error = way(&connected(), |_| Ok(false), false, "/x", UNINSTALL)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("the calls to remove its device"), "{error}");
+        assert!(!error.contains("a new key"), "{error}");
+        if cfg!(target_os = "macos") {
+            assert!(
+                error.ends_with("has left the Mullvad split tunnel list now: run uninstall --remove-device again."),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn uninstall_advice_is_to_run_it_again() {
+        // Uninstall has taken the program out of the list before its calls.
+        let advice = leave_split_tunnel("/x/mullvad-relay-picker", UNINSTALL);
+        if cfg!(target_os = "macos") {
+            assert!(advice.contains("run uninstall --remove-device again."), "{advice}");
+            assert!(!advice.contains("app remove"), "{advice}");
+            assert!(leave_split_tunnel("/x", NEW_KEY).contains("(it adds the program back)"));
+        }
+    }
+
+    #[test]
+    fn uninstall_with_the_same_key_in_both_files_removes_its_device_once() {
+        let path = key_file("uninstall-same", Some(ALICE));
+        std::fs::write(with_suffix(&path, ".new"), pending_text()).unwrap();
+        let mut api = script(vec![Some(json!([device("3", ALICE_PUBLIC)])), Some(json!({}))]);
+        let said = remove_devices(&mut api, "t0k", &path).unwrap();
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/3"]);
+        assert!(said.starts_with("Removed the device \"quiet otter\" of"), "{said}");
+        assert!(!path.exists() && !with_suffix(&path, ".new").exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_with_no_key_makes_no_call_and_deletes_the_removed_file() {
+        let path = key_file("uninstall-no-key", None);
+        let removed = with_suffix(&path, ".removed");
+        write_private(&removed, "{}").unwrap();
+        let said = remove_device_at(&path, UNINSTALL, |_| -> Res<Script> { panic!("no call without a key") }).unwrap();
+        assert_eq!(
+            said,
+            "mullvad-relay-picker has no key on this computer, so it has no device to remove."
+        );
+        assert!(!removed.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_keeps_a_key_file_that_gives_no_key() {
+        // Its device may be on the account: the user removes it in the Mullvad app.
+        let (bad_json, bad_key) = ("{", r#"{"private_key":"x"}"#);
+        for (file, text) in [
+            ("key.json", bad_json),
+            ("key.json", bad_key),
+            ("key.json.new", bad_json),
+            ("key.json.new", bad_key),
+        ] {
+            let path = key_file(&format!("uninstall-unreadable-{file}-{}", text.len()), None);
+            let bad = path.with_file_name(file);
+            std::fs::write(&bad, text).unwrap();
+            let error = remove_device_at(&path, UNINSTALL_APP, |_| -> Res<Script> { panic!("no call") })
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.contains("remove the device of mullvad-relay-picker in the Mullvad app"),
+                "{error}"
+            );
+            assert!(
+                error.ends_with("then choose \"Uninstall…\" in the menu again, with the check box for the device"),
+                "{error}"
+            );
+            assert!(bad.exists(), "{file}");
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_removal_says_to_run_it_again() {
+        // A key, and the list of devices gets no reply: the device may still be there.
+        let path = key_file("uninstall-list-fails", Some(ALICE));
+        let mut api = script(vec![None]);
+        let error = remove_devices(&mut api, "t0k", &path).err().unwrap().to_string();
+        let error = may_stay(&error, UNINSTALL_APP);
+        assert_eq!(
+            error,
+            "no reply. The device of mullvad-relay-picker may still be on the Mullvad account: choose \
+             \"Uninstall…\" in the menu again, with the check box for the device"
+        );
+        assert!(path.exists(), "the key stays for the next run");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        // The error of `choose` (no change yet) gets the advice too.
+        let path = key_file("uninstall-no-route", Some(ALICE));
+        let error = remove_device_at(&path, UNINSTALL, |_| -> Res<Script> { Err("no internet".into()) })
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.ends_with("may still be on the Mullvad account: run uninstall --remove-device again"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        // An error with the advice already gets it once.
+        let unsettled = mullvad::unsettled("connecting", UNINSTALL);
+        assert_eq!(may_stay(&unsettled, UNINSTALL), unsettled);
+        // An error that ends with a full stop, as the advice for Linux does, gets one.
+        assert_eq!(
+            may_stay("Run it from a shell (not under mullvad-exclude).", UNINSTALL),
+            "Run it from a shell (not under mullvad-exclude). The device of mullvad-relay-picker may still \
+             be on the Mullvad account: run uninstall --remove-device again"
+        );
+    }
+
+    #[test]
+    fn the_app_gets_advice_for_its_menu() {
+        let unsettled = mullvad::unsettled("connecting", UNINSTALL_APP);
+        assert!(
+            unsettled.ends_with("then choose \"Uninstall…\" in the menu again, with the check box for the device"),
+            "{unsettled}"
+        );
+        assert!(mullvad::unsettled("connecting", UNINSTALL).ends_with("then run uninstall --remove-device again"));
+        let error = way(&connected(), |_| Ok(false), false, "/x", UNINSTALL_APP)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("the calls to remove its device"), "{error}");
+        if cfg!(target_os = "macos") {
+            for error in [
+                error,
+                no_tunnel("se-got-wg-001", "no handshake", "/x", UNINSTALL_APP),
+                not_listed("se-got-wg-001", "/x", UNINSTALL_APP),
+            ] {
+                assert!(
+                    !error.contains("uninstall --remove-device") && !error.contains("run "),
+                    "{error}"
+                );
+                assert!(
+                    error.ends_with(
+                        "has left the Mullvad split tunnel list now: choose \"Uninstall…\" in the menu again, with \
+                         the check box for the device."
+                    ),
+                    "{error}"
+                );
+            }
+        }
     }
 }

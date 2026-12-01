@@ -12,6 +12,7 @@ use measure::{quantile, Sample};
 use rand_core::{OsRng, RngCore};
 use relays::{Relay, Relays};
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tunnel::Tunnel;
 
@@ -70,6 +71,10 @@ enum Cmd {
         /// Replace the key of this program with a new one
         #[arg(long)]
         new_key: bool,
+        /// The menu bar app runs this first: with no key, add no device but exit
+        /// with `ASK_FIRST` (see `key_step`), so that the app can ask the user
+        #[arg(long, hide = true, conflicts_with = "new_key")]
+        no_new_key: bool,
     },
     /// Test the relays with the fastest ping in separate tunnels and select the best
     Scan(ScanArgs),
@@ -103,6 +108,17 @@ enum Cmd {
     },
     /// `watch` and `ui` in one process. The menu bar app starts this
     Run(RunArgs),
+    /// Undo setup. macOS: remove this program from the Mullvad split tunnel list, with
+    /// the paths of copies that no longer exist. Delete the program yourself after this
+    Uninstall {
+        /// Also remove the device of mullvad-relay-picker, which all its copies on this
+        /// computer share, from your Mullvad account, and delete its key
+        #[arg(long)]
+        remove_device: bool,
+        /// The menu bar app runs this: advice for the app, not for the command line
+        #[arg(long, hide = true)]
+        from_app: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -135,7 +151,7 @@ fn main() {
 fn run(command: Cmd) -> Res<()> {
     let relays = relays::load()?;
     match command {
-        Cmd::Setup { new_key } => setup(&relays, new_key)?,
+        Cmd::Setup { new_key, no_new_key } => setup(&relays, new_key, no_new_key)?,
         Cmd::Scan(args) => {
             scan(&relays, &args, &args.locations)?;
         }
@@ -174,25 +190,64 @@ fn run(command: Cmd) -> Res<()> {
             watch(&relays, Duration::from_secs(interval), countries, dry_run)?
         }
         Cmd::Run(args) => run_both(&relays, &args)?,
+        Cmd::Uninstall {
+            remove_device,
+            from_app,
+        } => uninstall(&relays, remove_device, from_app)?,
     }
     Ok(())
+}
+
+/// The exit code of `setup --no-new-key` when setup would add a device to the
+/// Mullvad account (see `KeyStep::AskFirst`). The menu bar app then asks the
+/// user, and after a yes runs plain `setup`. Any other error exits with 1.
+const ASK_FIRST: i32 = 3;
+
+/// What `setup` does with the key, before anything else.
+#[derive(Debug, PartialEq)]
+enum KeyStep {
+    /// Make a new key, and so a new device on the account (see `key::create`).
+    Create,
+    /// Keep the key, and adopt or delete a key in ".new" (see `key::recover`).
+    Recover,
+    /// `--no-new-key` and setup would make a key: no call to the Mullvad API
+    /// and no change, only the exit code `ASK_FIRST`.
+    AskFirst,
+}
+
+/// The `KeyStep` of `setup`. `has_key`: `key::load` gives a key. A new key is
+/// made with `--new-key` or with no key that loads; `--no-new-key` turns that
+/// into `AskFirst`.
+fn key_step(new_key: bool, no_new_key: bool, has_key: bool) -> KeyStep {
+    match (new_key || !has_key, no_new_key) {
+        (true, true) => KeyStep::AskFirst,
+        (true, false) => KeyStep::Create,
+        (false, _) => KeyStep::Recover,
+    }
 }
 
 /// The key and the split tunnel list: see "What setup does" in the README.
 /// With a key and no --new-key, no new key, but a key of an earlier `setup
 /// --new-key` whose reply was lost is adopted or deleted (see `key::recover`).
 /// If that fails, the old key still works: setup goes on, and tries again the
-/// next time.
-fn setup(relays: &Relays, new_key: bool) -> Res<()> {
+/// next time. With `no_new_key` and no key, it stops first: see `KeyStep::AskFirst`.
+fn setup(relays: &Relays, new_key: bool, no_new_key: bool) -> Res<()> {
     let exe = exe()?;
-    let key = if new_key || key::load().is_err() {
-        let command = if new_key { key::NEW_KEY } else { key::SETUP };
-        Some(key::create(relays, &exe, command)?)
-    } else {
-        key::recover(relays, &exe).unwrap_or_else(|e| {
+    let key = match key_step(new_key, no_new_key, key::load().is_ok()) {
+        KeyStep::AskFirst => {
+            println!(
+                "No key: setup would add a device to your Mullvad account, so it made no change. Run setup to add it."
+            );
+            std::process::exit(ASK_FIRST);
+        }
+        KeyStep::Create => {
+            let command = if new_key { key::NEW_KEY } else { key::SETUP };
+            Some(key::create(relays, &exe, command)?)
+        }
+        KeyStep::Recover => key::recover(relays, &exe).unwrap_or_else(|e| {
             eprintln!("The key of an earlier setup --new-key stays in key.json.new ({e}): the next setup tries again.");
             None
-        })
+        }),
     };
     if let Some(key) = key {
         println!(
@@ -201,12 +256,191 @@ fn setup(relays: &Relays, new_key: bool) -> Res<()> {
         );
         println!("A new key needs about 2 minutes to reach all relays. Before that, some relays give no handshake.");
     }
-    if cfg!(target_os = "macos") && !mullvad::is_excluded(&exe)? {
-        mullvad::exclude(&exe)?;
-        println!("Added {exe} to the Mullvad split tunnel list.");
+    if cfg!(target_os = "macos") {
+        if !mullvad::is_excluded(&exe)? {
+            mullvad::exclude(&exe)?;
+            println!("Added {exe} to the Mullvad split tunnel list.");
+        }
+        remove_stale(&mullvad::excluded_paths()?)?;
+        if user_writable(Path::new(&exe)) {
+            println!("{}", writable_warning(&exe));
+        }
     }
     println!("Setup is complete.");
     Ok(())
+}
+
+/// The file name of this program. A path in the split tunnel list with this
+/// name and no file is left from a copy that was deleted or moved.
+const PROGRAM: &str = "mullvad-relay-picker";
+
+/// True if the path is a copy of this program, by its file name.
+fn is_copy(path: &str) -> bool {
+    Path::new(path).file_name().is_some_and(|n| n == PROGRAM)
+}
+
+/// The paths in `excluded` of copies of this program that are `gone`.
+fn stale(excluded: &[String], gone: impl Fn(&str) -> bool) -> Vec<String> {
+    excluded.iter().filter(|p| is_copy(p) && gone(p)).cloned().collect()
+}
+
+/// True only if the path surely does not exist. A path that this user may not
+/// look at (an error) can be a copy that still runs: it is not gone.
+fn surely_gone(path: &str) -> bool {
+    matches!(Path::new(path).try_exists(), Ok(false))
+}
+
+/// macOS: remove the stale paths of this program (see `stale`) from the split tunnel list.
+fn remove_stale(excluded: &[String]) -> Res<()> {
+    for path in stale(excluded, surely_gone) {
+        mullvad::include(&path)?;
+        println!("Removed {path} from the Mullvad split tunnel list: that copy no longer exists.");
+    }
+    Ok(())
+}
+
+/// True if this user can replace the program at `exe`: write to the file, or
+/// to any folder on its path up to `/`, or own one of them (the owner can give
+/// itself the right to write). With a folder that the user can write to, they
+/// can rename the folder below it and make the same path again. Only asks the
+/// system (access(2), stat(2)): nothing opens the program to write, as macOS
+/// kills a program that starts while a file handle can write to it. A sticky
+/// folder that the user can write to (such as /private/tmp) counts too,
+/// although only the owner of a folder in it can rename that folder: a false
+/// alarm there is better than a missed one.
+fn user_writable(exe: &Path) -> bool {
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    exe.ancestors().any(|path| replaceable(path, me))
+}
+
+/// True if the user `uid` (this user) may write to the path, or owns it. The
+/// owner of a path that it cannot look at (an error) counts as another user.
+fn replaceable(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    can_write(path) || std::fs::metadata(path).is_ok_and(|m| m.uid() == uid)
+}
+
+/// access(2) with W_OK: true if this user may write to the path. A path that
+/// cannot go to the system (a zero byte in it) counts as writable.
+fn can_write(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(text) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `text` is a C string that lives until the call returns.
+    unsafe { libc::access(text.as_ptr(), libc::W_OK) == 0 }
+}
+
+/// The warning of `setup` for a program that this user can replace. Any
+/// program at that path goes around the VPN.
+fn writable_warning(exe: &str) -> String {
+    let advice = if exe.contains(".app/Contents/MacOS/") {
+        "macOS protects an app in /Applications from other programs only if the app is signed \
+         with a Developer ID and notarized."
+    } else {
+        "Install it in a folder that root owns, with no folder above it that you can write to: \
+         see \"What setup does\" in the README."
+    };
+    format!(
+        "Warning: you can write to {exe} or a folder above it, so any program of yours can put a \
+         different program there, and that program goes around the VPN too. {advice}"
+    )
+}
+
+/// Undo `setup`: the split tunnel list (macOS), then the device (with
+/// `remove_device`). The program leaves the list first, so that the calls to
+/// the Mullvad API go through the VPN with no tunnel of its own (see
+/// `key::remove_device`): they work with a key that is no longer on the
+/// account, or with only a key in ".new". If the device removal fails, run
+/// uninstall again. `from_app`: the menu bar app runs this, so the advice is
+/// for the app, and there is no last line "Uninstall is complete.": the app
+/// gives its own.
+fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()> {
+    let exe = exe()?;
+    let others = if cfg!(target_os = "macos") {
+        leave_split_tunnel_list(&exe)?
+    } else {
+        Vec::new()
+    };
+    // Before the device: its removal can fail.
+    print_staying(&others, remove_device, from_app);
+    if remove_device {
+        let command = if from_app { key::UNINSTALL_APP } else { key::UNINSTALL };
+        println!("{}", key::remove_device(relays, &exe, command)?);
+    } else if let Ok(key) = key::load() {
+        let name = if key.name.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", key.name)
+        };
+        let how = if from_app {
+            "remove it in the Mullvad app"
+        } else {
+            "remove it in the Mullvad app, or with uninstall --remove-device"
+        };
+        println!(
+            "The device{name} of mullvad-relay-picker, which all its copies on this computer \
+             share, stays on your Mullvad account: {how}."
+        );
+    }
+    if from_app {
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        println!("Uninstall is complete. Delete the program now: a later setup adds it back to the split tunnel list.");
+    } else {
+        println!("Uninstall is complete. Delete the program now.");
+    }
+    Ok(())
+}
+
+/// For `uninstall`: name the other copies of this program that stay in the
+/// split tunnel list (`others`, see `staying`). With `remove_device` their key
+/// goes too; without it they keep the same key. `from_app`: see `uninstall`.
+fn print_staying(others: &[String], remove_device: bool, from_app: bool) {
+    if others.is_empty() {
+        return;
+    }
+    let key = if remove_device {
+        ""
+    } else {
+        ", and they use the same key"
+    };
+    let how = if from_app {
+        "Remove them in the split tunneling settings of the Mullvad app."
+    } else {
+        "Run uninstall with each of them."
+    };
+    println!(
+        "These copies stay in the Mullvad split tunnel list, so they still go around the \
+         VPN{key}: {}. {how}",
+        others.join(", ")
+    );
+}
+
+/// macOS, for `uninstall`: remove `exe` and the stale copies from the split
+/// tunnel list. Returns the other copies, which stay in it (see `staying`).
+fn leave_split_tunnel_list(exe: &str) -> Res<Vec<String>> {
+    let excluded = mullvad::excluded_paths()?;
+    if excluded.iter().any(|p| p == exe) {
+        mullvad::include(exe)?;
+        println!("Removed {exe} from the Mullvad split tunnel list.");
+    } else {
+        println!("{exe} was not in the Mullvad split tunnel list.");
+    }
+    remove_stale(&excluded)?;
+    Ok(staying(&excluded, exe, surely_gone))
+}
+
+/// The paths in `excluded` of the other copies of this program (not `exe`)
+/// that are not `gone`: `uninstall` leaves them in the list.
+fn staying(excluded: &[String], exe: &str, gone: impl Fn(&str) -> bool) -> Vec<String> {
+    excluded
+        .iter()
+        .filter(|p| is_copy(p) && *p != exe && !gone(p))
+        .cloned()
+        .collect()
 }
 
 /// The test loop and the history page in one process.
@@ -1486,5 +1720,77 @@ mod tests {
         }
         // The first item is the most probable one: about half of the picks, with RANK_DECAY 0.5.
         assert!(first > 100, "the first item was picked {first} times of 400");
+    }
+
+    #[test]
+    fn setup_with_no_new_key_asks_first_where_setup_would_make_a_key() {
+        // Plain setup: a key only if none loads.
+        assert_eq!(key_step(false, false, false), KeyStep::Create);
+        assert_eq!(key_step(false, false, true), KeyStep::Recover);
+        assert_eq!(key_step(true, false, true), KeyStep::Create);
+        // The app: no key that loads gives the exit code, a key the normal setup.
+        assert_eq!(key_step(false, true, false), KeyStep::AskFirst);
+        assert_eq!(key_step(false, true, true), KeyStep::Recover);
+        assert_ne!(ASK_FIRST, 1, "1 is any other error");
+    }
+
+    #[test]
+    fn stale_paths_are_copies_of_this_program_that_are_gone() {
+        let excluded = [
+            "/Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker".to_owned(),
+            "/old/target/release/mullvad-relay-picker".to_owned(),
+            "/old/other-program".to_owned(),
+        ];
+        let gone = |p: &str| !p.starts_with("/Applications/");
+        assert_eq!(stale(&excluded, gone), ["/old/target/release/mullvad-relay-picker"]);
+        // Uninstall: the other copies that are there stay, and no other program is named.
+        let (app, old) = (&excluded[0], &excluded[1]);
+        assert_eq!(staying(&excluded, old, gone), [app.as_str()]);
+        assert!(staying(&excluded, app, gone).is_empty(), "the old copy is gone");
+        assert_eq!(staying(&excluded, app, |_| false), [old.as_str()]);
+        // Only a path that surely does not exist is gone.
+        assert!(surely_gone("/no/such/folder/mullvad-relay-picker"));
+        assert!(!surely_gone("/bin/sh"));
+    }
+
+    #[test]
+    fn a_program_that_this_user_can_replace_is_writable() {
+        let dir = std::env::temp_dir().join(format!("mullvad-relay-picker-writable-{}", std::process::id()));
+        let folder = dir.join("bin");
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join(PROGRAM);
+        std::fs::write(&program, "x").unwrap();
+        assert!(user_writable(&program));
+        // The file and its folder are read-only, but the folder above is not:
+        // the user can rename the folder and make the path again.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        mode(&program, 0o555).unwrap();
+        mode(&folder, 0o555).unwrap();
+        assert!(user_writable(&program));
+        // With no right to write, the owner can still give it to itself.
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if me != 0 {
+            for path in [&program, &folder] {
+                assert!(!can_write(path) && replaceable(path, me), "{}", path.display());
+            }
+            assert!(!replaceable(Path::new("/"), me), "root owns /");
+        }
+        mode(&folder, 0o755).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A system program in folders that root owns (not as root).
+        // SAFETY: getuid has no arguments and cannot fail.
+        if unsafe { libc::getuid() } != 0 {
+            assert!(!user_writable(Path::new("/bin/sh")));
+        }
+    }
+
+    #[test]
+    fn the_warning_for_the_app_names_what_macos_protects() {
+        let app = writable_warning("/Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker");
+        assert!(app.contains("Developer ID") && app.contains("notarized"), "{app}");
+        let program = writable_warning("/Users/me/.cargo/bin/mullvad-relay-picker");
+        assert!(program.contains("a folder that root owns"), "{program}");
     }
 }

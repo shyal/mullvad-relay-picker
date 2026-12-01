@@ -36,10 +36,14 @@ setting of Mullvad, when a better relay is found.
    xattr -dr com.apple.quarantine /Applications/MullvadRelayPicker.app
    ```
 
-The Mullvad VPN app must be installed and logged in. At the first start
-MullvadRelayPicker asks before it adds one device to your Mullvad account (see
-[What setup does](#what-setup-does)). Then it tests relays in the background,
-as `watch` below, and shows them in the menu bar. Quit stops the tests.
+The Mullvad VPN app must be installed and logged in. At the first start, and
+at any later start with no key that it can read (see
+[What setup does](#what-setup-does)), MullvadRelayPicker asks before it adds
+one device to your Mullvad account. "Add the Device" is a yes for that one
+setup: if it fails, the menu shows the error, and the tests stay stopped until
+"Try again" in the menu (which asks again) or the next start of the app.
+Then it tests relays in the background, as `watch` below, and shows them in
+the menu bar. Quit stops the tests.
 The menu has "Start at login" and "Show the log" (`~/Library/Logs/MullvadRelayPicker.log`).
 "Countries" in the menu sets where a relay change can go: by default only the
 country set in Mullvad. Check other countries to add them, or select "All countries".
@@ -104,13 +108,42 @@ in Mullvad.
   moves to `key.json.removed`, so the next setup makes a new key. During the
   add, the new private key is in `key.json.new`. If the reply of the add is
   lost, the file stays, and the next `setup`, with or without `--new-key` (the
-  macOS app runs `setup` at each start), looks for the device of that key on
+  macOS app runs a `setup` at each start), looks for the device of that key on
   the account. If it is there, it becomes the device of this program and the
   old device is removed; if not, the file is deleted. So a retry adds no
   second device. A plain `setup` with a key makes no other change to the
   devices.
 - It adds this program to the Mullvad split tunnel list. With Mullvad
   connected, the test tunnels must go around the tunnel of the current relay.
+  Mullvad knows the program by its path: any program at that path goes around
+  the VPN, whatever it is. If you can write to the program, or to any folder
+  on its path, or own one of them, any process of yours can put a different
+  program there. That
+  is the case with `target/release/` and `~/.cargo/bin/`, and with the app in
+  `/Applications` too: the app is signed ad hoc and not notarized, and an
+  admin user can write to `/Applications`. macOS protects an app there from
+  other apps only if it is signed with a Developer ID and notarized (issue #3
+  tracks that for the release). On the command line, `setup` warns each time
+  you can write to (or own) the program or a folder above it. The app shows
+  the output of `setup` only after an error, so it says this once, in its
+  first question, before it adds the device. To lower the risk for the
+  command line program, install it in a folder that root owns, with no
+  folder above it that you can write to, and run `setup` from there:
+
+  ```
+  ls -ld / /usr /usr/local /usr/local/libexec  # each owned by root, and not writable by you
+  sudo mkdir -p /usr/local/libexec/mullvad-relay-picker
+  sudo install -m 755 target/release/mullvad-relay-picker /usr/local/libexec/mullvad-relay-picker/
+  /usr/local/libexec/mullvad-relay-picker/mullvad-relay-picker setup
+  ```
+
+  Check the folders on your Mac first: Homebrew on Intel makes some folders
+  in `/usr/local` yours. If `/usr/local/libexec` exists and is yours, or
+  `setup` still warns, choose another folder. A
+  link to the program from a folder that you can write to is fine: Mullvad
+  gets the real path. Then run `uninstall` with the old copy. `setup` also
+  removes the paths of copies of this program that no longer exist from the
+  list.
 - The calls to the Mullvad API that make the device carry your account
   number, so they go through Mullvad when the VPN is on: directly before
   the program is in the split tunnel list, and after that through a test
@@ -120,6 +153,36 @@ in Mullvad.
   of the computer, as all its traffic does. While Mullvad connects,
   disconnects, blocks after an error or is off in lockdown mode, setup makes
   no call and says what to do (`scan` and `test` too).
+
+### Uninstall
+
+```
+mullvad-relay-picker uninstall                  # leave the split tunnel list
+mullvad-relay-picker uninstall --remove-device  # also remove the device from the account
+```
+
+On macOS, `uninstall` first removes this program from the Mullvad split
+tunnel list, with the paths of copies that no longer exist, and names the
+other copies that stay in the list: they still go around the VPN. With
+`--remove-device` it then removes the device of mullvad-relay-picker, which
+all its copies on this computer share (the key is in
+`~/.config/mullvad-relay-picker/key.json`), from your Mullvad account, and
+deletes its key files. The program is out of the list by then, so with the
+VPN on the calls go through Mullvad with no tunnel of its own: this works
+also when the device is already gone from the account. If Mullvad still
+sends the running program around the VPN, the calls go through a test
+tunnel with its key, as in `setup`. If the removal fails, run `uninstall
+--remove-device` again. If a key file is there but holds no key that it can
+read, it removes no device and keeps the file: remove the device in the
+Mullvad app, delete the file, and run it again. Without `--remove-device`, the device stays: remove
+it in the Mullvad app, or run `uninstall --remove-device` later. Delete the
+program yourself after this: on macOS a later `setup` adds it back to the
+list. On Linux `setup` adds no path to the list, so `uninstall` only removes
+the device (with `--remove-device`). In the macOS app, "Uninstall…" in the
+menu does the same, after a question with a check box for the device; then
+move the app to the Trash. If it fails, the tests stay stopped until "Try
+again" in the menu or the next start of the app (with "Start at login" on,
+the next login), whose setup adds the app back to the list.
 
 ### What goes around the VPN
 

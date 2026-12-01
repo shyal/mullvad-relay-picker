@@ -47,12 +47,14 @@ pub enum State {
 }
 
 /// The error for a command that needs Mullvad connected or off, in the
-/// `State::Unsettled` with this text. `again`: the command, for example "setup".
+/// `State::Unsettled` with this text. `again`: the command, for example "setup"
+/// (see `key::run_again`).
 pub fn unsettled(state: &str, again: &str) -> String {
+    let again = crate::key::run_again(again);
     if state.contains("lockdown") {
-        format!("Mullvad is {state}: connect it, then run {again} again")
+        format!("Mullvad is {state}: connect it, then {again}")
     } else {
-        format!("Mullvad is {state}: wait until it is connected (or disconnected), then run {again} again")
+        format!("Mullvad is {state}: wait until it is connected (or disconnected), then {again}")
     }
 }
 
@@ -253,6 +255,25 @@ pub fn exclude(exe: &str) -> Res<()> {
     run(&["split-tunnel", "app", "add", exe]).map(|_| ())
 }
 
+/// macOS: remove a program from the split tunnel list.
+pub fn include(exe: &str) -> Res<()> {
+    run(&["split-tunnel", "app", "remove", exe]).map(|_| ())
+}
+
+/// macOS: the programs in the split tunnel list, by path.
+pub fn excluded_paths() -> Res<Vec<String>> {
+    Ok(parse_paths(&run(&["split-tunnel", "get"])?))
+}
+
+/// `mullvad split-tunnel get`: the lines that are a path.
+fn parse_paths(list: &str) -> Vec<String> {
+    list.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('/'))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Linux: the split tunnel list has processes, not programs.
 pub fn exclude_process(pid: u32) -> Res<()> {
     run(&["split-tunnel", "add", &pid.to_string()]).map(|_| ())
@@ -402,6 +423,16 @@ fn exit_address(status_json: &str, hostname: &str) -> Res<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_tunnel_paths_are_the_lines_with_a_path() {
+        let list = "Split tunneling state: on\nExcluded applications:\n/Applications/A.app/Contents/MacOS/a\n  /x/mullvad-relay-picker  \n";
+        assert_eq!(
+            parse_paths(list),
+            ["/Applications/A.app/Contents/MacOS/a", "/x/mullvad-relay-picker"]
+        );
+        assert!(parse_paths("Split tunneling state: off\n").is_empty());
+    }
 
     #[test]
     fn connected_relay_only_in_the_connected_state() {

@@ -749,6 +749,7 @@ dependencies = [
  "boringtun",
  "chrono",
  "clap",
+ "libc",
  "rand_core",
  "rustls",
  "serde",
