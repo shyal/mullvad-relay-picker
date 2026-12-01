@@ -482,8 +482,8 @@ container tests the Linux form.
   explain a low speed (see `down` in [How a relay is tested](#how-a-relay-is-tested)). A test
   through a relay has no `load` when neither file gave a result: for each
   file, the lookup of its name failed; the server refused one download (a
-  status other than 200, or an HTTPS error before the whole head of a reply
-  of 200), even if other downloads got a 200; no download got the whole head
+  status other than 200), even if other downloads got a 200; one download had
+  an HTTPS error, at any time; no download got the whole head
   of a reply of 200 by the end of the test (no connect, no TLS handshake, or
   no whole head); or the program was paused during the test. `skipped`, below,
   has the reason of each file. A test of the direct
@@ -494,15 +494,12 @@ container tests the Linux form.
   - `stream_bytes`: the bytes of the file that each download got in the timed
     part: about 5 s, but on the direct line it can be up to about 2 s longer,
     as the time is checked only between probes. The speed divides the bytes
-    by the real time. The head of the reply is not counted. Through a relay,
-    an HTTPS error in a download after the server started to send the file
-    stops that download: the bytes it got count, and the others go on to the
-    end.
+    by the real time. The head of the reply is not counted.
   - `ended`: the downloads whose file ended before the end of the test, the
     first 1 s included. The whole file arrived, or the server closed the
-    connection. A download that timed out, or that an HTTPS error stopped, is
-    not counted. Through a relay a download gets the file only once, so a
-    download that ended means the speed may be too low.
+    connection. A download that timed out is not counted. Through a relay a
+    download gets the file only once, so a download that ended means the
+    speed may be too low.
   - `other_mbps`: only after a slow run that ran again and got a result. The
     speed of the run that was not kept.
 
@@ -515,16 +512,19 @@ container tests the Linux form.
     429"` (the server limits how much one address downloads): the server
     refused one download, even if the others got a 200. The test of that
     file stops at once.
-  - `"TLS error"`: an HTTPS error in one download before the whole head of a
-    reply of 200. The test of that file stops at once too.
+  - `"TLS error"`: an HTTPS error in one download, at any time. The test of
+    that file stops at once too, as its downloads did not all run in the
+    same way.
   - `"no reply"`: no download got the whole head of a reply of 200 by the end
     of the test: no connect, no TLS handshake, or no whole head.
   - `"no warm-up"` or `"no probe result"`: the test ended before the end of
     the first 1 s, or before a round trip of the busy line ended. The test
-    runs its whole 6 s unless a download is refused, so these happen only
-    when the program was paused during the test.
-  - `"not a valid host name"` or `"TLS setup failed"`: these cannot happen
-    with the two files of this version.
+    runs its whole 6 s unless it stops at once for one of the two reasons
+    above, so these happen only when the program was paused during the test.
+  - `"not a valid host name"`: this cannot happen with the two files of this
+    version.
+  - `"TLS setup failed"`: this should not happen (only if the system gives no
+    random bytes).
 
   Only the first run of each file is in `skipped`, not the second run of a
   slow run.

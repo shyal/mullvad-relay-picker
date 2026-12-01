@@ -188,34 +188,29 @@ struct Download {
 }
 
 /// What one download got so far.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default)]
 struct Got {
     /// The head of the reply that arrived: the status line and the headers,
     /// up to and with the empty line that ends them. See `body_bytes`.
     head: Vec<u8>,
     /// The bytes of the file that arrived: the body of the reply, not its head.
     bytes: u64,
-    /// A TLS error after the whole head of a reply of 200 stopped this
-    /// download. Its bytes count, and the other downloads go on.
-    stopped: bool,
 }
 
 /// Update `got` after one pass of its download (see `move_data`), which got
 /// `received` bytes of the file, and a TLS error if `tls_error`. An error,
-/// with the reason, if the server refused the download: a status that is not
-/// 200 ("status 429", for example), or a TLS error before the whole head of a
-/// reply of 200 ("TLS error"). Then the run of the file has no result (see
-/// `run_result`). A TLS error after that head is not a refusal: it stops the
-/// download (`stopped`), and its bytes, of this pass too, count.
+/// with the reason, if the run of the file must stop at once with no result
+/// (see `run_result`): the server refused the download, with a status that is
+/// not 200 ("status 429", for example), or a TLS error, at any time ("TLS
+/// error"). Then the bytes of this pass do not count.
 fn after_pass(got: &mut Got, received: u64, tls_error: bool) -> Result<(), String> {
     if status_refused(&got.head) {
         return Err(format!("status {}", String::from_utf8_lossy(&got.head[9..12])));
     }
-    if tls_error && !replied(&got.head) {
+    if tls_error {
         return Err("TLS error".into());
     }
     got.bytes += received;
-    got.stopped |= tls_error;
     Ok(())
 }
 
@@ -251,16 +246,14 @@ fn replied(head: &[u8]) -> bool {
 /// True if the file of a download ended (see `Load::ended`): it got a reply
 /// of 200, so it was connected, and now its socket can receive no more
 /// (`may_recv` false). A socket that never connected cannot receive either.
-/// A download that a TLS error stopped is not passed here: its socket is
-/// closed, but its file did not end.
 fn download_ended(head: &[u8], may_recv: bool) -> bool {
     replied(head) && !may_recv
 }
 
 /// Whether the run of the downloads of one file has a result, from what it
 /// got by its end, or else why not, in this order:
-/// - `refusal`: the reason of the first download that the server refused
-///   (see `after_pass`). The run stops at once;
+/// - `refusal`: the reason of the first download that stopped the run at
+///   once (see `after_pass`);
 /// - "no reply": no download got the whole head of a reply of 200 (`sent`)
 ///   by the end of the test: no connect, no TLS handshake, or no whole head;
 /// - "no warm-up": the test ended before the end of `LOAD_WARMUP`
@@ -351,9 +344,10 @@ fn rerun_if_slow(
 const LOW_PORT: u16 = 49152;
 const HIGH_PORT: u16 = 65000;
 
-/// The first local port of a tunnel, from the random number `r`: from
-/// `LOW_PORT` to `HIGH_PORT`.
-fn first_port(r: u32) -> u16 {
+/// The local port a tunnel starts from, from the random number `r`: from
+/// `LOW_PORT` to `HIGH_PORT`. It is the port before the first one used, as
+/// `next_port` moves on first.
+fn start_port(r: u32) -> u16 {
     LOW_PORT + (r % u32::from(HIGH_PORT - LOW_PORT + 1)) as u16
 }
 
@@ -401,11 +395,11 @@ impl Tunnel {
             sockets: SocketSet::new(vec![]),
             opened: now,
             timers_at: now,
-            // A random first port: each test then uses other connections
-            // (address and ports) than the test before it, so what the relay
-            // or the server still knows of an old connection does not hit a
-            // new one.
-            local_port: first_port(rand_core::RngCore::next_u32(&mut rand_core::OsRng)),
+            // A random start: each test then almost always uses other
+            // connections (address and ports) than the test before it, so
+            // what the relay or the server still knows of an old connection
+            // does not hit a new one.
+            local_port: start_port(rand_core::RngCore::next_u32(&mut rand_core::OsRng)),
             dns,
             handshake_ms,
         })
@@ -594,18 +588,15 @@ impl Tunnel {
 
     /// `LOAD_STREAMS` downloads of `file`, and probes while they run. They
     /// run for `LOAD_WARMUP` plus `LOAD_TIME`, unless the server refuses one
-    /// of them: then the run stops at once and has no result (see
-    /// `after_pass`). A TLS error after the whole head of a reply of 200 stops
-    /// only its own download: its socket is closed at once, its bytes count,
-    /// and the others go on to the end. An error, with the reason, if the run
-    /// has no result: "lookup failed", or one of `run_result`.
+    /// of them or one has a TLS error: then the run stops at once and has no
+    /// result (see `after_pass`). An error, with the reason, if the run has no
+    /// result: one of the reasons in `Sample::skipped`, the one full list.
     fn loaded(&mut self, tls: &Arc<ClientConfig>, file: (&'static str, &'static str)) -> Result<Busy, String> {
         let (host, path) = file;
         // The TLS connections first, so that no socket is open when one of
         // them fails. `ServerName` fails only on a name that is not a valid
-        // DNS name, and a connection only on a TLS setup with no protocol
-        // version. Neither happens with the names of `LOAD_FILES` and
-        // `tls_config`.
+        // DNS name, which no name of `LOAD_FILES` is. A connection should not
+        // fail (only if the system gives no random bytes).
         let name = ServerName::try_from(host.to_owned()).map_err(|_| "not a valid host name")?;
         let mut connections = Vec::new();
         for _ in 0..LOAD_STREAMS {
@@ -635,15 +626,15 @@ impl Tunnel {
             opened_at: start,
             times: Vec::new(),
         };
-        // The reason of the first download that the server refused.
+        // The reason of the first download that stopped the run (see `after_pass`).
         let mut refusal: Option<String> = None;
         let mut plain = vec![0u8; 64 * 1024];
 
         while start.elapsed() < LOAD_WARMUP + LOAD_TIME && refusal.is_none() {
             self.pump();
-            for d in downloads.iter_mut().filter(|d| !d.got.stopped) {
-                let result = self.step(d, request.as_bytes(), &mut plain);
-                refusal = refusal.or(result.err());
+            for d in &mut downloads {
+                let (received, tls_error) = self.move_data(d, request.as_bytes(), &mut plain);
+                refusal = refusal.or(after_pass(&mut d.got, received, tls_error).err());
             }
             if warm.is_none() && start.elapsed() >= LOAD_WARMUP {
                 warm = Some((Instant::now(), downloads.iter().map(|d| d.got.bytes).collect()));
@@ -654,9 +645,7 @@ impl Tunnel {
 
         let ended = downloads
             .iter()
-            .filter(|d| {
-                !d.got.stopped && download_ended(&d.got.head, self.sockets.get::<tcp::Socket>(d.socket).may_recv())
-            })
+            .filter(|d| download_ended(&d.got.head, self.sockets.get::<tcp::Socket>(d.socket).may_recv()))
             .count();
         let sent = downloads.iter().any(|d| replied(&d.got.head));
         let result = run_result(refusal.as_deref(), sent, warm.is_some(), !probes.times.is_empty());
@@ -687,23 +676,10 @@ impl Tunnel {
         })
     }
 
-    /// One pass for one download that goes on: see `move_data` and
-    /// `after_pass`. When a TLS error stops the download, its socket is
-    /// closed at once, so that the server stops sending into a buffer that is
-    /// not read. An error, with the reason, if the server refused the download.
-    fn step(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> Result<(), String> {
-        let (received, tls_error) = self.move_data(d, request, plain);
-        after_pass(&mut d.got, received, tls_error)?;
-        if d.got.stopped {
-            self.sockets.get_mut::<tcp::Socket>(d.socket).abort();
-        }
-        Ok(())
-    }
-
     /// One pass for one download: take the data that arrived, send the request
     /// one time, and send what TLS has to send. Returns the bytes of the file
     /// that arrived (the body of the reply, not its head), and true if TLS
-    /// failed. `after_pass` then updates what the download got (see `step`).
+    /// failed. `after_pass` then updates what the download got.
     fn move_data(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> (u64, bool) {
         let socket = self.sockets.get_mut::<tcp::Socket>(d.socket);
         let mut bytes = 0u64;
@@ -962,12 +938,19 @@ mod tests {
     }
 
     #[test]
-    fn a_tls_error_before_the_whole_head_of_a_reply_of_200_is_a_refusal() {
-        let mut download = got(b"HTTP/1.1 200 OK\r\n");
-        assert_eq!(after_pass(&mut download, 0, true), Err("TLS error".into()));
+    fn a_tls_error_at_any_time_stops_the_run() {
         // In the TLS handshake, before any head.
         let mut download = got(b"");
         assert_eq!(after_pass(&mut download, 0, true), Err("TLS error".into()));
+        // Before the whole head of a reply of 200.
+        let mut download = got(b"HTTP/1.1 200 OK\r\n");
+        assert_eq!(after_pass(&mut download, 0, true), Err("TLS error".into()));
+        // After the whole head, while the file arrives: the bytes of this
+        // pass do not count.
+        let mut download = got(b"HTTP/1.1 200 OK\r\n\r\n");
+        assert_eq!(after_pass(&mut download, 100, false), Ok(()));
+        assert_eq!(after_pass(&mut download, 20, true), Err("TLS error".into()));
+        assert_eq!(download.bytes, 100);
     }
 
     #[test]
@@ -978,16 +961,6 @@ mod tests {
         assert_eq!(after_pass(&mut download, 70, false), Ok(()));
         assert_eq!(after_pass(&mut download, 30, false), Ok(()));
         assert_eq!(download.bytes, 100);
-        assert!(!download.stopped);
-    }
-
-    #[test]
-    fn a_tls_error_after_a_reply_of_200_stops_the_download_and_its_bytes_count() {
-        let mut download = got(b"HTTP/1.1 200 OK\r\n\r\n");
-        assert_eq!(after_pass(&mut download, 100, false), Ok(()));
-        assert_eq!(after_pass(&mut download, 20, true), Ok(()));
-        assert_eq!(download.bytes, 120);
-        assert!(download.stopped);
     }
 
     #[test]
@@ -1066,10 +1039,10 @@ mod tests {
     }
 
     #[test]
-    fn the_first_port_is_from_49152_to_65000() {
-        assert_eq!(first_port(0), 49152);
-        assert!((49152..=65000).contains(&first_port(u32::MAX)));
-        assert_eq!(first_port(65000 - 49152), 65000);
+    fn the_port_a_tunnel_starts_from_is_from_49152_to_65000() {
+        assert_eq!(start_port(0), 49152);
+        assert!((49152..=65000).contains(&start_port(u32::MAX)));
+        assert_eq!(start_port(65000 - 49152), 65000);
     }
 
     #[test]

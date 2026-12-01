@@ -27,12 +27,8 @@ pub const DNS_NAMES: [&str; 5] = ["google.com", "github.com", "wikipedia.org", "
 pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Large HTTPS files (host, path) that make the line busy.
-/// Through a relay, the second is used if the first gives no result (each
-/// reason is in `Sample::skipped`): the lookup of its name fails; its server
-/// refuses one download (a status that is not 200, or a TLS error before the
-/// whole head of a reply of 200), even if other downloads got a 200; or no
-/// download gets the whole head of a reply of 200 by the end of the test (no
-/// connect, no TLS handshake, or no whole head). See `Tunnel::loaded`.
+/// Through a relay, the second is used if the first gives no result: the
+/// reasons are in `Sample::skipped`. See `Tunnel::loaded`.
 /// On the direct line, each download asks for the other file after a request
 /// that fails (see `direct_download`).
 /// Cloudflare answers 200 to `bytes=99999999` and 403 from 100000000 (seen
@@ -91,19 +87,19 @@ pub struct Sample {
     ///   host;
     /// - "status 429", or another status that is not 200: the server refused
     ///   a download, even if other downloads got a 200. The run stops at once;
-    /// - "TLS error": a TLS error in a download before the whole head of a
-    ///   reply of 200. The run stops at once too. A TLS error after that head
-    ///   is not a refusal: it stops only its own download, and its bytes
-    ///   count;
+    /// - "TLS error": a TLS error in a download, at any time. The run stops at
+    ///   once too, as its downloads did not all run in the same way;
     /// - "no reply": no download got the whole head of a reply of 200 by the
     ///   end of the test: no connect, no TLS handshake, or no whole head;
     /// - "no warm-up" or "no probe result": the test ended before the end of
     ///   `LOAD_WARMUP`, or before a probe of the busy line ended. The test
-    ///   runs its whole time unless a download is refused, so these happen
-    ///   only when the program did not run for seconds in the test (it was
+    ///   runs its whole time unless a run stops at once, so these happen only
+    ///   when the program did not run for seconds in the test (it was
     ///   paused);
-    /// - "not a valid host name" or "TLS setup failed": these cannot happen
-    ///   with the hosts of `LOAD_FILES` and the TLS setup of the program.
+    /// - "not a valid host name": this cannot happen with the hosts of
+    ///   `LOAD_FILES`;
+    /// - "TLS setup failed": this should not happen (only if the system gives
+    ///   no random bytes).
     ///
     /// Only the first run of each file is there, not a second run of a slow
     /// run (see `SLOW_RATIO`). Not there when the first file gave a result,
@@ -124,15 +120,12 @@ pub struct Load {
     /// about 2 s longer, as `direct_loaded` checks the time only between
     /// probes, and a probe can take `PROBE_TIMEOUT` plus `PROBE_GAP`. The
     /// speed divides the bytes by the real time. The head of the HTTP reply is not counted.
-    /// Through a relay, a download that a TLS error stopped after the head
-    /// of a reply of 200 keeps the bytes it got before it stopped.
     pub stream_bytes: Vec<u64>,
     /// The downloads whose file ended before the end of the test, warm-up
     /// included: after a reply of 200, the whole file arrived or the server
-    /// closed the connection. A download that the client gave up (a timeout,
-    /// or a TLS error in the tunnel), or that got no reply of 200, is not
-    /// counted. Each download counts once: a direct one then gets the file
-    /// again, one in the tunnel stops.
+    /// closed the connection. A download that the client gave up (a timeout),
+    /// or that got no reply of 200, is not counted. Each download counts once:
+    /// a direct one then gets the file again, one in the tunnel stops.
     pub ended: usize,
     /// The download ran two times (see `SLOW_RATIO`): the speed of the run
     /// that was not kept. Not there if the second run had no result (for one
