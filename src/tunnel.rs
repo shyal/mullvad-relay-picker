@@ -189,6 +189,9 @@ struct Download {
     head: Vec<u8>,
     /// The bytes of the file that arrived: the body of the reply, not its head.
     bytes: u64,
+    /// Why the server refused this download (see `refusal`). It then stops,
+    /// and the other downloads go on.
+    refused: Option<String>,
 }
 
 /// The end of the head of an HTTP reply: an empty line.
@@ -212,6 +215,23 @@ fn body_bytes(head: &mut Vec<u8>, piece: &[u8]) -> u64 {
 /// True if the status line in `head` is there and its status is not 200.
 fn status_refused(head: &[u8]) -> bool {
     head.len() >= 12 && &head[9..12] != b"200"
+}
+
+/// Why the server refused a download, from its head: "status 429", for
+/// example. `None` while the status is 200 or not there yet.
+fn refusal(head: &[u8]) -> Option<String> {
+    status_refused(head).then(|| format!("status {}", String::from_utf8_lossy(&head[9..12])))
+}
+
+/// Why a run of the downloads of one file gave no result, or `None` if it has
+/// one: at least one download got the whole head of a reply of 200 (`sent`).
+/// The reason is the first refusal (`refused`), or "no reply" if the server
+/// refused none (no connect, or no TLS handshake, in the time of the test).
+fn no_result(sent: bool, refused: &[&str]) -> Option<String> {
+    if sent {
+        return None;
+    }
+    Some(refused.first().map_or("no reply".to_owned(), |r| (*r).to_owned()))
 }
 
 /// True if the whole head of the reply arrived, with the status 200: the
@@ -307,7 +327,11 @@ impl Tunnel {
             sockets: SocketSet::new(vec![]),
             opened: now,
             timers_at: now,
-            local_port: 49152,
+            // A random first port: each test then uses other connections
+            // (address and ports) than the test before it, so what the relay
+            // or the server still knows of an old connection does not hit a
+            // new one.
+            local_port: 49152 + (rand_core::RngCore::next_u32(&mut rand_core::OsRng) % (65000 - 49152)) as u16,
             dns,
             handshake_ms,
         })
@@ -432,8 +456,15 @@ impl Tunnel {
     pub fn sample(&mut self, relay: &str, tls: &Arc<ClientConfig>, usual: Option<f64>) -> Sample {
         let dns = self.dns_ms();
         let idle = self.idle();
-        let first = LOAD_FILES.iter().find_map(|&file| self.loaded(tls, file));
-        match rerun_if_slow(first, usual, |file| self.loaded(tls, file)) {
+        let mut skipped = Vec::new();
+        let first = LOAD_FILES.iter().find_map(|&file| match self.loaded(tls, file) {
+            Ok(busy) => Some(busy),
+            Err(why) => {
+                skipped.push(format!("{}: {why}", file.0));
+                None
+            }
+        });
+        let mut sample = match rerun_if_slow(first, usual, |file| self.loaded(tls, file).ok()) {
             Some(busy) => {
                 let mut sample = Sample::new(
                     relay,
@@ -447,7 +478,9 @@ impl Tunnel {
             }
             // No server sent a file: the line was not busy, and the speed is unknown.
             None => Sample::new(relay, self.handshake_ms, dns, idle.ms, (idle.ms, 0.0)),
-        }
+        };
+        sample.skipped = skipped;
+        sample
     }
 
     /// One HTTPS request through the tunnel. `request` is a whole HTTP/1.0
@@ -496,13 +529,15 @@ impl Tunnel {
         }
     }
 
-    /// `LOAD_STREAMS` downloads of `file`, and probes while they run. `None`
-    /// if the server is not seen to send the file: the lookup of its name
-    /// failed, it refused, or no download got the whole head of a reply of
-    /// 200 by the end (no connect, or no TLS handshake).
-    fn loaded(&mut self, tls: &Arc<ClientConfig>, file: (&'static str, &'static str)) -> Option<Busy> {
+    /// `LOAD_STREAMS` downloads of `file`, and probes while they run. A
+    /// download that the server refuses stops, and the others go on. An
+    /// error, with the reason, if the server is not seen to send the file:
+    /// the lookup of its name failed, or no download got the whole head of a
+    /// reply of 200 by the end (see `no_result`).
+    fn loaded(&mut self, tls: &Arc<ClientConfig>, file: (&'static str, &'static str)) -> Result<Busy, String> {
         let (host, path) = file;
-        let address = self.lookup(host).1?;
+        let address = self.lookup(host).1.ok_or("lookup failed")?;
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| "bad name")?;
         // `Connection: close`: the server closes the connection after the
         // whole file, so a download whose file ended can be seen.
         let request = format!(
@@ -512,10 +547,11 @@ impl Tunnel {
         for _ in 0..LOAD_STREAMS {
             downloads.push(Download {
                 socket: self.tcp_open(address, 512 * 1024, 64 * 1024),
-                tls: ClientConnection::new(tls.clone(), ServerName::try_from(host.to_owned()).ok()?).ok()?,
+                tls: ClientConnection::new(tls.clone(), name.clone()).map_err(|e| e.to_string())?,
                 requested: false,
                 head: Vec::new(),
                 bytes: 0,
+                refused: None,
             });
         }
 
@@ -527,15 +563,16 @@ impl Tunnel {
             opened_at: start,
             times: Vec::new(),
         };
-        let mut refused = false;
         let mut plain = vec![0u8; 64 * 1024];
 
-        while start.elapsed() < LOAD_WARMUP + LOAD_TIME && !refused {
+        while start.elapsed() < LOAD_WARMUP + LOAD_TIME && downloads.iter().any(|d| d.refused.is_none()) {
             self.pump();
-            for d in &mut downloads {
-                let (received, bad) = self.move_data(d, request.as_bytes(), &mut plain);
-                d.bytes += received;
-                refused |= bad;
+            for d in downloads.iter_mut().filter(|d| d.refused.is_none()) {
+                match self.move_data(d, request.as_bytes(), &mut plain) {
+                    (received, None) => d.bytes += received,
+                    // The bytes of this pass are not the file.
+                    (_, why) => d.refused = why,
+                }
             }
             if warm.is_none() && start.elapsed() >= LOAD_WARMUP {
                 warm = Some((Instant::now(), downloads.iter().map(|d| d.bytes).collect()));
@@ -548,12 +585,19 @@ impl Tunnel {
             .filter(|d| download_ended(&d.head, self.sockets.get::<tcp::Socket>(d.socket).may_recv()))
             .count();
         let sent = downloads.iter().any(|d| replied(&d.head));
+        let refused: Vec<&str> = downloads.iter().filter_map(|d| d.refused.as_deref()).collect();
+        let why = no_result(sent, &refused);
+        let refused = refused.len();
         for socket in downloads.iter().map(|d| d.socket).chain(probes.open.map(|p| p.0)) {
             self.tcp_close(socket);
         }
-        let (warm_at, warm_bytes) = warm?;
-        if refused || !sent || probes.times.is_empty() {
-            return None;
+        if let Some(why) = why {
+            return Err(why);
+        }
+        // The loop ran its whole time, as a download got a reply of 200.
+        let (warm_at, warm_bytes) = warm.ok_or("no reply")?;
+        if probes.times.is_empty() {
+            return Err("no probe result".into());
         }
         let stream_bytes: Vec<u64> = downloads.iter().zip(&warm_bytes).map(|(d, w)| d.bytes - w).collect();
         let mbps = stream_bytes.iter().sum::<u64>() as f64 * 8.0 / 1e6 / warm_at.elapsed().as_secs_f64();
@@ -562,8 +606,9 @@ impl Tunnel {
             stream_bytes,
             ended,
             other_mbps: None,
+            refused,
         };
-        Some(Busy {
+        Ok(Busy {
             probes: probes.times,
             mbps,
             load,
@@ -573,9 +618,9 @@ impl Tunnel {
 
     /// One pass for one download: take the data that arrived, send the request
     /// one time, and send what TLS has to send. Returns the bytes of the file
-    /// that arrived (the body of the reply, not its head), and true if the
-    /// server refused (a TLS error, or an HTTP status that is not 200).
-    fn move_data(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> (u64, bool) {
+    /// that arrived (the body of the reply, not its head), and why the server
+    /// refused, if it did: a TLS error, or an HTTP status that is not 200.
+    fn move_data(&mut self, d: &mut Download, request: &[u8], plain: &mut [u8]) -> (u64, Option<String>) {
         let socket = self.sockets.get_mut::<tcp::Socket>(d.socket);
         let mut bytes = 0u64;
         let mut refused = false;
@@ -603,8 +648,10 @@ impl Tunnel {
                 break;
             }
         }
-        refused |= status_refused(&d.head);
-        (bytes, refused)
+        if refused {
+            return (bytes, Some("TLS error".into()));
+        }
+        (bytes, refusal(&d.head))
     }
 
     /// The result of an open probe, in ms: the time of the connect, or the
@@ -813,5 +860,23 @@ mod tests {
         // A download that never connected cannot receive either: it got no reply.
         assert!(!download_ended(b"", false));
         assert!(!download_ended(b"HTTP/1.1 403 Forbidden\r\n\r\n", false));
+    }
+
+    #[test]
+    fn a_refusal_is_the_status_that_is_not_200() {
+        assert_eq!(refusal(b"HTTP/1.1 429 Too Many"), Some("status 429".into()));
+        assert_eq!(refusal(b"HTTP/1.1 200 OK"), None);
+        // The status is not there yet.
+        assert_eq!(refusal(b"HTTP/1.1 4"), None);
+    }
+
+    #[test]
+    fn a_run_has_a_result_if_one_download_got_the_file() {
+        assert_eq!(no_result(true, &["status 429"]), None);
+        assert_eq!(
+            no_result(false, &["status 403", "TLS error"]),
+            Some("status 403".into())
+        );
+        assert_eq!(no_result(false, &[]), Some("no reply".into()));
     }
 }

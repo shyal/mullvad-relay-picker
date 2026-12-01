@@ -28,8 +28,8 @@ pub const DNS_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Large HTTPS files (host, path) that make the line busy.
 /// Through a relay, the second is used if the first gives no result: the
-/// lookup of its name fails, its server refuses, or no download gets the whole
-/// head of a reply of 200 (see `Tunnel::loaded`).
+/// lookup of its name fails, or no download gets the whole head of a reply of
+/// 200 (each is refused, or gets no reply; see `Tunnel::loaded`).
 /// On the direct line, each download asks for the other file after a request
 /// that fails (see `direct_download`).
 /// Cloudflare answers 200 to `bytes=99999999` and 403 from 100000000 (seen
@@ -76,13 +76,20 @@ pub struct Sample {
     /// What the downloads got, to explain `down_mbps`. Not in samples of
     /// earlier versions. Through a relay, not there when no file of
     /// `LOAD_FILES` gave a result: for each file, the lookup of its name
-    /// failed, one download of it was refused (a TLS error or a status that
-    /// is not 200, even if other downloads got a 200), or no download got the
-    /// whole head of a reply of 200 (see `Tunnel::loaded`). On the direct
+    /// failed, or no download got the whole head of a reply of 200 (each was
+    /// refused, or got no reply; see `Tunnel::loaded`). On the direct
     /// line, not there when no request of a download got a reply (ureq takes
     /// a status of 400 or more as no reply; see `direct_download`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load: Option<Load>,
+    /// Each file of `LOAD_FILES` that gave no result through the relay (those
+    /// before the one in `load`, or all of them when there is no `load`), as
+    /// "host: reason": "lookup failed", "status 429" (or
+    /// another status that is not 200), "TLS error", or "no reply" (no
+    /// connect or no TLS handshake in the time of the test). Not there when
+    /// the first file gave a result, nor on the direct line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
 }
 
 /// What the downloads of a full test got.
@@ -110,6 +117,15 @@ pub struct Load {
     /// run is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub other_mbps: Option<f64>,
+    /// Through a relay: the downloads that the server refused (a status that
+    /// is not 200, or a TLS error). Each stops and gets no bytes, and the
+    /// others go on. Not there when it is 0, and always 0 on the direct line.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub refused: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// True if `mbps` is slow for a relay with the usual speed `usual`: see `SLOW_RATIO`.
@@ -129,6 +145,7 @@ impl Sample {
             loaded_ms,
             down_mbps,
             load: None,
+            skipped: Vec::new(),
         }
     }
 
@@ -294,6 +311,7 @@ fn direct_loaded() -> (Vec<(usize, f64)>, f64, Load) {
             stream_bytes,
             ended,
             other_mbps: None,
+            refused: 0,
         };
         (times, mbps, load)
     })
@@ -470,18 +488,39 @@ mod tests {
         let sample: Sample = serde_json::from_str(line).unwrap();
         assert_eq!(sample.load, None);
         // A sample with no load is written as before.
-        assert!(!serde_json::to_string(&sample).unwrap().contains(r#""load""#));
+        let written = serde_json::to_string(&sample).unwrap();
+        assert!(!written.contains(r#""load""#) && !written.contains("skipped"));
         let mut sample = sample;
         sample.load = Some(Load {
             hosts: vec!["speed.cloudflare.com".into()],
             stream_bytes: vec![1, 2],
             ended: 1,
             other_mbps: Some(0.5),
+            refused: 0,
         });
         let line = serde_json::to_string(&sample).unwrap();
         assert!(line.ends_with(
             r#""load":{"hosts":["speed.cloudflare.com"],"stream_bytes":[1,2],"ended":1,"other_mbps":0.5}}"#
         ));
         assert_eq!(serde_json::from_str::<Sample>(&line).unwrap().load, sample.load);
+    }
+
+    #[test]
+    fn refused_downloads_and_skipped_files_are_written_only_when_there_are_some() {
+        let mut sample = Sample::new("r", 5.0, 6.0, 7.0, (30.0, 90.0));
+        sample.load = Some(Load {
+            hosts: vec!["mensura.cdn-apple.com".into()],
+            stream_bytes: vec![1, 0],
+            ended: 0,
+            other_mbps: None,
+            refused: 1,
+        });
+        sample.skipped = vec!["speed.cloudflare.com: status 429".into()];
+        let line = serde_json::to_string(&sample).unwrap();
+        assert!(line.contains(r#""ended":0,"refused":1}"#));
+        assert!(line.ends_with(r#""skipped":["speed.cloudflare.com: status 429"]}"#));
+        let back: Sample = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.load, sample.load);
+        assert_eq!(back.skipped, sample.skipped);
     }
 }

@@ -481,9 +481,8 @@ container tests the Linux form.
   test of this version or later has `load` with what its downloads got, to
   explain a low speed (see `down` in [How a relay is tested](#how-a-relay-is-tested)). A test
   through a relay has no `load` when neither file gave a result: for each
-  file, the lookup of its name failed, one download of it was refused (an
-  HTTPS error or a status other than 200, even if other downloads got a 200),
-  or no download got the whole head of a reply of 200. A test of the direct
+  file, the lookup of its name failed, or no download got the whole head of
+  a reply of 200 (each was refused, or got no reply). A test of the direct
   line has no `load` when no download got a reply (a status of 400 or more
   counts as no reply). `load` has these fields:
   - `hosts`: the servers that sent the file. One through a relay, one or both
@@ -499,6 +498,15 @@ container tests the Linux form.
     speed may be too low.
   - `other_mbps`: only after a slow run that ran again and got a result. The
     speed of the run that was not kept.
+  - `refused`: through a relay, the downloads that the server refused (an
+    HTTPS error or a status other than 200). Each stops with no bytes, and
+    the others go on. Not there when it is 0.
+
+  A test through a relay also has `skipped` when the first file gave no
+  result: each file before the one in `load` (all of them when there is no
+  `load`), with the reason, for example
+  `"speed.cloudflare.com: status 429"` (the server limits how much one
+  address downloads), `"lookup failed"`, `"TLS error"` or `"no reply"`.
 - The relay list is the one that the Mullvad app stores on disk.
 
 ## Release
