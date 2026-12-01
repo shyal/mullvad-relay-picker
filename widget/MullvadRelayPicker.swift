@@ -518,8 +518,13 @@ final class Job {
     private var starting = false
     private var stopping = false
     private var restarting = false
-    /// The user said yes to the new device in this run of the app.
+    /// The user said yes to a new device that no setup has made yet. A setup that
+    /// leaves a key file uses it up: with the key file gone later (an uninstall of
+    /// the command line program can delete it), the next start asks again.
     private var agreed = false
+    /// Counts the failures: a retry that `fail` set up runs only if no later
+    /// failure (or failed uninstall) came after it.
+    private var failures = 0
     /// An uninstall runs: no start until it fails, and no second uninstall.
     private(set) var uninstalling = false
 
@@ -534,7 +539,7 @@ final class Job {
         return env
     }
 
-    /// `setup`, then `run`. With no key yet, the user is asked first. `setup` runs at each
+    /// `setup`, then `run`. With no key, the user is asked first. `setup` runs at each
     /// start because Mullvad excludes a program by its path: if the app was moved, the new
     /// path must go in the split tunnel list.
     func start() {
@@ -544,7 +549,7 @@ final class Job {
             return fail("The mullvad command is not found. Install the Mullvad VPN app and log in to it.")
         }
         if !agreed && !FileManager.default.fileExists(atPath: keyPath) {
-            let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN."
+            let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see the README)."
             guard ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"]) else {
                 NSApp.terminate(nil)
                 return
@@ -571,6 +576,7 @@ final class Job {
             }
             DispatchQueue.main.async {
                 self.starting = false
+                if FileManager.default.fileExists(atPath: keyPath) { self.agreed = false }
                 if passed { self.launch() } else { self.fail("The setup failed. " + lastLine(output)) }
             }
         }
@@ -611,8 +617,12 @@ final class Job {
 
     private func fail(_ text: String) {
         problem = text
+        failures += 1
+        let failure = failures
         onChange()
-        DispatchQueue.main.asyncAfter(deadline: .now() + retrySeconds) { if self.problem != nil { self.start() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + retrySeconds) {
+            if self.problem != nil && self.failures == failure { self.start() }
+        }
     }
 
     func stop() {
@@ -623,7 +633,8 @@ final class Job {
     /// Stop the job, then `mullvad-relay-picker uninstall` (with `--remove-device`
     /// if `removeDevice`), once a setup that runs has ended and the test process has
     /// exited. `done` gets true if it passed, and its output. After a failure the job
-    /// starts again, and asks again before a new device: the key may be gone.
+    /// stays stopped, with the failure as its problem: "Try again" in the menu starts
+    /// it, and asks before a new device, as the key may be gone.
     func uninstall(removeDevice: Bool, done: @escaping (Bool, String) -> Void) {
         guard !uninstalling else { return }
         uninstalling = true
@@ -637,7 +648,10 @@ final class Job {
                         self.uninstalling = false
                         self.stopping = false
                         self.agreed = false
-                        self.start()
+                        // No retry: an earlier one that is still to come does not run either.
+                        self.failures += 1
+                        self.problem = "The uninstall failed: " + lastLine(output)
+                        self.onChange()
                     }
                     done(passed, output)
                 }
@@ -660,7 +674,7 @@ final class Job {
         let uninstall = Process()
         let pipe = Pipe()
         uninstall.executableURL = URL(fileURLWithPath: picker)
-        uninstall.arguments = ["uninstall"] + (removeDevice ? ["--remove-device"] : [])
+        uninstall.arguments = ["uninstall", "--from-app"] + (removeDevice ? ["--remove-device"] : [])
         uninstall.environment = environment
         uninstall.standardOutput = pipe
         uninstall.standardError = pipe
@@ -835,10 +849,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.target = self
             return item
         }
+        let uninstalling = job?.uninstalling == true
         if let text = job?.problem {
             menu.addItem(textRow(styled("The relays are not tested.", weight: .semibold), width: width))
             menu.addItem(textRow(styled(text, size: 11, dim: true), width: width))
-            menu.addItem(command("Try again", #selector(startJob)))
+            if !uninstalling { menu.addItem(command("Try again", #selector(startJob))) }
             menu.addItem(.separator())
         }
         menuRows(history, problem: problem, width: width).forEach { menu.addItem($0) }
@@ -849,13 +864,14 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(command("Open the full history", #selector(openPage)))
         if job != nil {
             menu.addItem(command("Show the log", #selector(openLog)))
-            let login = command("Start at login", #selector(toggleLogin))
-            login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            menu.addItem(login)
-            if job?.uninstalling == true {
-                // No action: the menu shows it dimmed.
+            if uninstalling {
+                // No action: the menu shows it dimmed. "Start at login" is left out: the
+                // uninstall turns it off at its end.
                 menu.addItem(NSMenuItem(title: "Uninstalling…", action: nil, keyEquivalent: ""))
             } else {
+                let login = command("Start at login", #selector(toggleLogin))
+                login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+                menu.addItem(login)
                 menu.addItem(command("Uninstall…", #selector(uninstall)))
             }
         }
@@ -978,9 +994,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             try? SMAppService.mainApp.unregister()
-            // The last line of the program says to delete it: the advice below is for the app.
-            let said = output.split(separator: "\n").filter { !$0.hasPrefix("Uninstall is complete.") }.joined(separator: "\n")
-            _ = ask("MullvadRelayPicker is uninstalled", said + "\n\nNow move MullvadRelayPicker to the Trash. If you open it again, it sets itself up again.", buttons: ["Quit"])
+            // With --from-app the program words its lines for the app, and the advice to
+            // delete it is below.
+            let said = output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            let advice = "Now move MullvadRelayPicker to the Trash. If you open it again, it sets itself up again."
+            _ = ask("MullvadRelayPicker is uninstalled", (said + [advice]).joined(separator: "\n\n"), buttons: ["Quit"])
             NSApp.terminate(nil)
         }
     }

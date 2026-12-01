@@ -113,25 +113,29 @@ in Mullvad.
   connected, the test tunnels must go around the tunnel of the current relay.
   Mullvad knows the program by its path: any program at that path goes around
   the VPN, whatever it is. If you can write to the program, or to any folder
-  on its path, any process of yours can put a different program there. That
+  on its path, or own one of them, any process of yours can put a different
+  program there. That
   is the case with `target/release/` and `~/.cargo/bin/`, and with the app in
   `/Applications` too: the app is signed ad hoc and not notarized, and an
   admin user can write to `/Applications`. macOS protects an app there from
   other apps only if it is signed with a Developer ID and notarized (issue #3
-  tracks that for the release). `setup` warns each time you can write to the
-  program or a folder above it. To lower the risk for the command line
-  program, install it in a folder that root owns, with no folder above it
-  that you can write to, and run `setup` from there:
+  tracks that for the release). On the command line, `setup` warns each time
+  you can write to (or own) the program or a folder above it. The app shows
+  the output of `setup` only after an error, so it says this once, in its
+  first question, before it adds the device. To lower the risk for the
+  command line program, install it in a folder that root owns, with no
+  folder above it that you can write to, and run `setup` from there:
 
   ```
-  ls -ld / /usr /usr/local    # each owned by root, and not writable by you
+  ls -ld / /usr /usr/local /usr/local/libexec  # each owned by root, and not writable by you
   sudo mkdir -p /usr/local/libexec/mullvad-relay-picker
   sudo install -m 755 target/release/mullvad-relay-picker /usr/local/libexec/mullvad-relay-picker/
   /usr/local/libexec/mullvad-relay-picker/mullvad-relay-picker setup
   ```
 
   Check the folders on your Mac first: Homebrew on Intel makes some folders
-  in `/usr/local` yours. If `setup` still warns, choose another folder. A
+  in `/usr/local` yours. If `/usr/local/libexec` exists and is yours, or
+  `setup` still warns, choose another folder. A
   link to the program from a folder that you can write to is fine: Mullvad
   gets the real path. Then run `uninstall` with the old copy. `setup` also
   removes the paths of copies of this program that no longer exist from the
@@ -153,19 +157,25 @@ mullvad-relay-picker uninstall                  # leave the split tunnel list
 mullvad-relay-picker uninstall --remove-device  # also remove the device from the account
 ```
 
-On macOS, `uninstall` removes this program from the Mullvad split tunnel
-list, with the paths of copies that no longer exist, and names the other
-copies that stay in the list: they still go around the VPN. With
-`--remove-device` it also removes the device of mullvad-relay-picker, which
+On macOS, `uninstall` first removes this program from the Mullvad split
+tunnel list, with the paths of copies that no longer exist, and names the
+other copies that stay in the list: they still go around the VPN. With
+`--remove-device` it then removes the device of mullvad-relay-picker, which
 all its copies on this computer share (the key is in
-`~/.config/mullvad-relay-picker/key.json`), from your Mullvad account, first,
-through Mullvad as `setup` does, and then deletes its key files. Without it,
-the device stays: remove it in the Mullvad app, or run `uninstall
---remove-device` later. Delete the program yourself after this: on macOS a
-later `setup` adds it back to the list. On Linux `setup` adds no path to the
-list, so `uninstall` only removes the device (with `--remove-device`). In the
-macOS app, "Uninstall…" in the menu does the same, after a question with a
-check box for the device; then move the app to the Trash.
+`~/.config/mullvad-relay-picker/key.json`), from your Mullvad account, and
+deletes its key files. The program is out of the list by then, so with the
+VPN on the calls go through Mullvad with no tunnel of its own: this works
+also when the device is already gone from the account. If Mullvad still
+sends the running program around the VPN, the calls go through a test
+tunnel with its key, as in `setup`. If the removal fails, run `uninstall
+--remove-device` again. Without `--remove-device`, the device stays: remove
+it in the Mullvad app, or run `uninstall --remove-device` later. Delete the
+program yourself after this: on macOS a later `setup` adds it back to the
+list. On Linux `setup` adds no path to the list, so `uninstall` only removes
+the device (with `--remove-device`). In the macOS app, "Uninstall…" in the
+menu does the same, after a question with a check box for the device; then
+move the app to the Trash. If it fails, the tests stay stopped until "Try
+again" in the menu.
 
 ### What goes around the VPN
 

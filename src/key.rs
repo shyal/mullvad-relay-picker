@@ -120,23 +120,21 @@ fn way(
     Ok(Way::Tunnel(hostname.clone()))
 }
 
-/// How to make setup run inside Mullvad, for an error. One line: the menu bar
-/// app shows only the last line of the output. `command`: the command to run
-/// then, for example "setup --new-key".
+/// How to make setup (or uninstall) run inside Mullvad, for an error. One
+/// line: the menu bar app shows only the last line of the output. `command`:
+/// the command to run then, for example "setup --new-key".
 fn leave_split_tunnel(exe: &str, command: &str) -> String {
     if cfg!(target_os = "linux") {
         // On Linux the list has processes: setup excludes none, but a shell can.
         format!("Run {command} from a shell that Mullvad does not exclude (not under mullvad-exclude).")
+    } else if command == UNINSTALL {
+        // Uninstall takes the program out of the list before its calls (see
+        // `remove_device`): only this process can still go around Mullvad.
+        format!("The program has left the Mullvad split tunnel list now: run {command} again.")
     } else {
-        // Setup adds the program back to the list; uninstall does not need it there.
-        let back = if command.starts_with("setup") {
-            " (it adds the program back)"
-        } else {
-            ""
-        };
         format!(
-            "Remove the program from the Mullvad split tunnel list, then run {command} again{back}: \
-             mullvad split-tunnel app remove {}",
+            "Remove the program from the Mullvad split tunnel list, then run {command} again (it \
+             adds the program back): mullvad split-tunnel app remove {}",
             shell_quote(exe)
         )
     }
@@ -517,17 +515,24 @@ fn replace(api: &mut dyn Api, token: &str, path: &Path, again: &str, command: &s
 /// `uninstall --remove-device`: remove the device of mullvad-relay-picker from
 /// the Mullvad account (all its copies on this computer share the key file),
 /// and the device of a key in ".new" (see `take_pending`), then delete the key
-/// files. The calls go through Mullvad when the VPN is on, as in `create` (see
-/// `Route`). Returns what was done, in words.
+/// files. On macOS `uninstall` takes this program out of the split tunnel list
+/// first: then its calls exit through Mullvad and go direct, inside the VPN. If
+/// Mullvad still sends this process around the VPN, they go through a tunnel
+/// with key.json, as in `create` (see `Route`). Returns what was done, in words.
 pub fn remove_device(relays: &Relays, exe: &str) -> Res<String> {
-    let path = path()?;
-    if file_public_key(&path).is_none() && file_public_key(&with_suffix(&path, ".new")).is_none() {
-        delete_key_files(&path);
+    remove_device_at(&path()?, |path| Route::choose(relays, exe, path, UNINSTALL))
+}
+
+/// `remove_device` with the key file `path`. `choose` gives the way to the
+/// Mullvad API (see `Route::choose`): it runs only if there is a key.
+fn remove_device_at<A: Api>(path: &Path, choose: impl FnOnce(&Path) -> Res<A>) -> Res<String> {
+    if file_public_key(path).is_none() && file_public_key(&with_suffix(path, ".new")).is_none() {
+        delete_key_files(path);
         return Ok("mullvad-relay-picker has no key on this computer, so it has no device to remove.".to_owned());
     }
-    let mut route = Route::choose(relays, exe, &path, UNINSTALL)?;
-    let token = token(&mut route)?;
-    remove_devices(&mut route, &token, &path)
+    let mut api = choose(path)?;
+    let token = token(&mut api)?;
+    remove_devices(&mut api, &token, path)
 }
 
 /// The public key of the private key in a key file, or in a ".new" file (which
@@ -543,16 +548,20 @@ fn file_public_key(file: &Path) -> Option<String> {
 /// account: after an error the files of the devices that stay are kept, so that
 /// `uninstall --remove-device` can run again, and no file has a dead key.
 /// ".new" comes first: key.json can carry the calls through a tunnel (see
-/// `Route`) if this has to run again.
+/// `Route`) if this has to run again. Both files can hold the same key: its
+/// device goes once.
 fn remove_devices(api: &mut dyn Api, token: &str, path: &Path) -> Res<String> {
     let devices = devices(api, token)?;
+    let mut done: Vec<String> = Vec::new();
     let mut removed = Vec::new();
     for file in [with_suffix(path, ".new"), path.to_path_buf()] {
         let Some(pubkey) = file_public_key(&file) else { continue };
-        if let Some(device) = devices.iter().find(|d| d["pubkey"] == pubkey.as_str()) {
+        let device = devices.iter().find(|d| d["pubkey"] == pubkey.as_str());
+        if let Some(device) = device.filter(|_| !done.contains(&pubkey)) {
             remove_checked(api, token, device["id"].as_str().ok_or("a device has no id")?)?;
             removed.push(format!("\"{}\"", device["name"].as_str().unwrap_or_default()));
         }
+        done.push(pubkey);
         std::fs::remove_file(&file)?;
     }
     delete_key_files(path);
@@ -1407,22 +1416,46 @@ mod tests {
         assert!(!error.contains("a new key"), "{error}");
         if cfg!(target_os = "macos") {
             assert!(
-                error.contains("then run uninstall --remove-device again: mullvad split-tunnel app remove '/x'"),
+                error.ends_with("has left the Mullvad split tunnel list now: run uninstall --remove-device again."),
                 "{error}"
             );
         }
     }
 
     #[test]
-    fn uninstall_advice_does_not_say_that_it_adds_the_program_back() {
+    fn uninstall_advice_is_to_run_it_again() {
+        // Uninstall has taken the program out of the list before its calls.
         let advice = leave_split_tunnel("/x/mullvad-relay-picker", UNINSTALL);
         if cfg!(target_os = "macos") {
-            assert!(
-                advice.contains("then run uninstall --remove-device again: "),
-                "{advice}"
-            );
-            assert!(!advice.contains("adds the program back"), "{advice}");
+            assert!(advice.contains("run uninstall --remove-device again."), "{advice}");
+            assert!(!advice.contains("app remove"), "{advice}");
             assert!(leave_split_tunnel("/x", NEW_KEY).contains("(it adds the program back)"));
         }
+    }
+
+    #[test]
+    fn uninstall_with_the_same_key_in_both_files_removes_its_device_once() {
+        let path = key_file("uninstall-same", Some(ALICE));
+        std::fs::write(with_suffix(&path, ".new"), pending_text()).unwrap();
+        let mut api = script(vec![Some(json!([device("3", ALICE_PUBLIC)])), Some(json!({}))]);
+        let said = remove_devices(&mut api, "t0k", &path).unwrap();
+        assert_eq!(api.calls, [LIST, "DELETE /accounts/v1/devices/3"]);
+        assert!(said.starts_with("Removed the device \"quiet otter\" of"), "{said}");
+        assert!(!path.exists() && !with_suffix(&path, ".new").exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn uninstall_with_no_key_makes_no_call_and_deletes_the_removed_file() {
+        let path = key_file("uninstall-no-key", None);
+        let removed = with_suffix(&path, ".removed");
+        write_private(&removed, "{}").unwrap();
+        let said = remove_device_at(&path, |_| -> Res<Script> { panic!("no call without a key") }).unwrap();
+        assert_eq!(
+            said,
+            "mullvad-relay-picker has no key on this computer, so it has no device to remove."
+        );
+        assert!(!removed.exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

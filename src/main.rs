@@ -111,6 +111,9 @@ enum Cmd {
         /// computer share, from your Mullvad account, and delete its key
         #[arg(long)]
         remove_device: bool,
+        /// The menu bar app runs this: advice for the app, not for the command line
+        #[arg(long, hide = true)]
+        from_app: bool,
     },
 }
 
@@ -183,7 +186,10 @@ fn run(command: Cmd) -> Res<()> {
             watch(&relays, Duration::from_secs(interval), countries, dry_run)?
         }
         Cmd::Run(args) => run_both(&relays, &args)?,
-        Cmd::Uninstall { remove_device } => uninstall(&relays, remove_device)?,
+        Cmd::Uninstall {
+            remove_device,
+            from_app,
+        } => uninstall(&relays, remove_device, from_app)?,
     }
     Ok(())
 }
@@ -255,12 +261,25 @@ fn remove_stale(excluded: &[String]) -> Res<()> {
 }
 
 /// True if this user can replace the program at `exe`: write to the file, or
-/// to any folder on its path up to `/`. With a folder that the user can write
-/// to, they can rename the folder below it and make the same path again. Only
-/// asks the system (access(2)): nothing opens the program to write, as macOS
-/// kills a program that starts while a file handle can write to it.
+/// to any folder on its path up to `/`, or own one of them (the owner can give
+/// itself the right to write). With a folder that the user can write to, they
+/// can rename the folder below it and make the same path again. Only asks the
+/// system (access(2), stat(2)): nothing opens the program to write, as macOS
+/// kills a program that starts while a file handle can write to it. A sticky
+/// folder that the user can write to (such as /private/tmp) counts too,
+/// although only the owner of a folder in it can rename that folder: a false
+/// alarm there is better than a missed one.
 fn user_writable(exe: &Path) -> bool {
-    exe.ancestors().any(can_write)
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    exe.ancestors().any(|path| replaceable(path, me))
+}
+
+/// True if the user `uid` (this user) may write to the path, or owns it. The
+/// owner of a path that it cannot look at (an error) counts as another user.
+fn replaceable(path: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    can_write(path) || std::fs::metadata(path).is_ok_and(|m| m.uid() == uid)
 }
 
 /// access(2) with W_OK: true if this user may write to the path. A path that
@@ -278,8 +297,8 @@ fn can_write(path: &Path) -> bool {
 /// program at that path goes around the VPN.
 fn writable_warning(exe: &str) -> String {
     let advice = if exe.contains(".app/Contents/MacOS/") {
-        "macOS protects only an app that is signed with a Developer ID and notarized, and this \
-         app is not (issue #3)."
+        "macOS protects an app in /Applications from other programs only if the app is signed \
+         with a Developer ID and notarized."
     } else {
         "Install it in a folder that root owns, with no folder above it that you can write to: \
          see \"What setup does\" in the README."
@@ -290,32 +309,58 @@ fn writable_warning(exe: &str) -> String {
     )
 }
 
-/// Undo `setup`: the device (with `remove_device`), then the split tunnel list.
-/// The device goes first: while the program is in the list, the calls to the
-/// Mullvad API need a tunnel with its key (see `key::remove_device`). The last
-/// line starts with "Uninstall is complete.": the menu bar app leaves it out
-/// and gives its own advice.
-fn uninstall(relays: &Relays, remove_device: bool) -> Res<()> {
+/// Undo `setup`: the split tunnel list (macOS), then the device (with
+/// `remove_device`). The program leaves the list first, so that the calls to
+/// the Mullvad API go through the VPN with no tunnel of its own (see
+/// `key::remove_device`): they work with a key that is no longer on the
+/// account, or with only a key in ".new". If the device removal fails, run
+/// uninstall again. `from_app`: the menu bar app runs this, so the advice is
+/// for the app, and there is no last line "Uninstall is complete.": the app
+/// gives its own.
+fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()> {
     let exe = exe()?;
+    let others = if cfg!(target_os = "macos") {
+        leave_split_tunnel_list(&exe)?
+    } else {
+        Vec::new()
+    };
     if remove_device {
         println!("{}", key::remove_device(relays, &exe)?);
+    } else if let Ok(key) = key::load() {
+        let name = if key.name.is_empty() {
+            String::new()
+        } else {
+            format!(" \"{}\"", key.name)
+        };
+        let how = if from_app {
+            "remove it in the Mullvad app"
+        } else {
+            "remove it in the Mullvad app, or with uninstall --remove-device"
+        };
+        println!(
+            "The device{name} of mullvad-relay-picker, which all its copies on this computer \
+             share, stays on your Mullvad account: {how}."
+        );
     }
-    if cfg!(target_os = "macos") {
-        leave_split_tunnel_list(&exe, remove_device)?;
+    if !others.is_empty() {
+        let key = if remove_device {
+            ""
+        } else {
+            ", and they use the same key"
+        };
+        let how = if from_app {
+            "Remove them in the split tunneling settings of the Mullvad app."
+        } else {
+            "Run uninstall with each of them."
+        };
+        println!(
+            "These copies stay in the Mullvad split tunnel list, so they still go around the \
+             VPN{key}: {}. {how}",
+            others.join(", ")
+        );
     }
-    if !remove_device {
-        if let Ok(key) = key::load() {
-            let name = if key.name.is_empty() {
-                String::new()
-            } else {
-                format!(" \"{}\"", key.name)
-            };
-            println!(
-                "The device{name} of mullvad-relay-picker, which all its copies on this computer \
-                 share, stays on your Mullvad account: remove it in the Mullvad app, or with \
-                 uninstall --remove-device."
-            );
-        }
+    if from_app {
+        return Ok(());
     }
     if cfg!(target_os = "macos") {
         println!("Uninstall is complete. Delete the program now: a later setup adds it back to the split tunnel list.");
@@ -326,29 +371,27 @@ fn uninstall(relays: &Relays, remove_device: bool) -> Res<()> {
 }
 
 /// macOS, for `uninstall`: remove `exe` and the stale copies from the split
-/// tunnel list, and name the other copies that stay in it. `key_removed`: the
-/// shared key is gone (see `key::remove_device`).
-fn leave_split_tunnel_list(exe: &str, key_removed: bool) -> Res<()> {
+/// tunnel list. Returns the other copies, which stay in it (see `staying`).
+fn leave_split_tunnel_list(exe: &str) -> Res<Vec<String>> {
     let excluded = mullvad::excluded_paths()?;
     if excluded.iter().any(|p| p == exe) {
         mullvad::include(exe)?;
         println!("Removed {exe} from the Mullvad split tunnel list.");
+    } else {
+        println!("{exe} was not in the Mullvad split tunnel list.");
     }
     remove_stale(&excluded)?;
-    let others: Vec<&str> = excluded
+    Ok(staying(&excluded, exe, surely_gone))
+}
+
+/// The paths in `excluded` of the other copies of this program (not `exe`)
+/// that are not `gone`: `uninstall` leaves them in the list.
+fn staying(excluded: &[String], exe: &str, gone: impl Fn(&str) -> bool) -> Vec<String> {
+    excluded
         .iter()
-        .filter(|p| is_copy(p) && *p != exe && !surely_gone(p))
-        .map(String::as_str)
-        .collect();
-    if !others.is_empty() {
-        let key = if key_removed { "" } else { ", and they use the same key" };
-        println!(
-            "These copies stay in the Mullvad split tunnel list, so they still go around the \
-             VPN{key}: {}. Run uninstall with each of them.",
-            others.join(", ")
-        );
-    }
-    Ok(())
+        .filter(|p| is_copy(p) && *p != exe && !gone(p))
+        .cloned()
+        .collect()
 }
 
 /// The test loop and the history page in one process.
@@ -1639,6 +1682,11 @@ mod tests {
         ];
         let gone = |p: &str| !p.starts_with("/Applications/");
         assert_eq!(stale(&excluded, gone), ["/old/target/release/mullvad-relay-picker"]);
+        // Uninstall: the other copies that are there stay, and no other program is named.
+        let (app, old) = (&excluded[0], &excluded[1]);
+        assert_eq!(staying(&excluded, old, gone), [app.as_str()]);
+        assert!(staying(&excluded, app, gone).is_empty(), "the old copy is gone");
+        assert_eq!(staying(&excluded, app, |_| false), [old.as_str()]);
         // Only a path that surely does not exist is gone.
         assert!(surely_gone("/no/such/folder/mullvad-relay-picker"));
         assert!(!surely_gone("/bin/sh"));
@@ -1659,6 +1707,15 @@ mod tests {
         mode(&program, 0o555).unwrap();
         mode(&folder, 0o555).unwrap();
         assert!(user_writable(&program));
+        // With no right to write, the owner can still give it to itself.
+        // SAFETY: geteuid has no arguments and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if me != 0 {
+            for path in [&program, &folder] {
+                assert!(!can_write(path) && replaceable(path, me), "{}", path.display());
+            }
+            assert!(!replaceable(Path::new("/"), me), "root owns /");
+        }
         mode(&folder, 0o755).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         // A system program in folders that root owns (not as root).
@@ -1671,7 +1728,7 @@ mod tests {
     #[test]
     fn the_warning_for_the_app_names_what_macos_protects() {
         let app = writable_warning("/Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker");
-        assert!(app.contains("Developer ID") && app.contains("#3"), "{app}");
+        assert!(app.contains("Developer ID") && app.contains("notarized"), "{app}");
         let program = writable_warning("/Users/me/.cargo/bin/mullvad-relay-picker");
         assert!(program.contains("a folder that root owns"), "{program}");
     }
