@@ -300,11 +300,18 @@ The test does not assume that Mullvad works:
 - A watchdog process, separate from the test, stops the test at the limit, or
   earlier if the test process dies.
 - At the end, in each case, Mullvad goes back to its first state: connected
-  or not, and its relay. Then the internet is checked: a request to an IP
-  address and a DNS lookup. The check repeats until it passes.
+  or not, its relay, and lockdown mode. Then the internet is checked: a
+  request to an IP address and a DNS lookup. The check repeats until it
+  passes.
 - Each failed check disconnects Mullvad. If lockdown mode is on, it is set to
   off. Each eighth failed check, Wi-Fi goes off and on.
-- The test never sets lockdown mode to on.
+- Once the internet works, lockdown mode goes back to on if it was on at the
+  start (or if the test set it to off). If it cannot be set to on, or there
+  is no internet with it on (Mullvad does not connect), the test fails with a
+  notification. Lockdown mode then stays as it is: on, or off with the
+  command to set it to on.
+- Lockdown mode on and Mullvad disconnected at the start: there is no
+  internet by design. The test stops at once and changes nothing.
 - A daemon that gives no answer in 5 s is restarted. That is a root
   operation. `tests/allow-daemon-restart.sh` (one time, in a terminal, with
   your password) installs a sudo rule for three commands and no other:
