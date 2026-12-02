@@ -15,18 +15,19 @@ people to read, so the program reads that text line by line and a new version
 of Mullvad could change it. `tests/fixtures/mullvad-relay-get` keeps the output
 of `mullvad relay get` for each Mullvad version the program has been checked
 against, in a file named after the version that `mullvad --version` gives
-(`2026.5.txt` for `mullvad-cli 2026.5`), and `cargo test` reads each one and
-checks it against its row in the table in
-`every_checked_version_of_relay_get_can_be_read` in `src/mullvad.rs`. When a
-new version changes the format, add its output as a new file with a row of its
-own in that table, and keep the old ones, since anyone who hasn't updated
-Mullvad yet still has the old format.
+(`2026.5.txt` for `mullvad-cli 2026.5`), and `cargo test` checks each one
+against its row in the table of the test
+`every_checked_version_of_relay_get_can_be_read`, which is in `src/mullvad.rs`.
+When you check the program against a new version of Mullvad, add its output as
+a new file with a row of its own in that table, even if nothing changed, and
+keep the old ones, since anyone who hasn't updated Mullvad yet still has the
+old format.
 
 If the program can't read the output when it runs, `scan` stops with an error
 that names the installed Mullvad version and says the format may have changed,
 while `watch` logs that error once and then tests only the current relay until
 it can read the output again, or tests nothing at all, without a scan, if
-Mullvad has no relay selected that the program knows.
+Mullvad is neither connected to nor set to a relay that the program knows.
 
 ### `tests/macos.sh`
 

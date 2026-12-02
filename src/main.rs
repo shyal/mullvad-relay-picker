@@ -1001,7 +1001,8 @@ struct Watch<'a> {
     /// gives it with `mullvad::error_key`, so that the same line isn't logged
     /// again at every step, for example when the output of `mullvad relay get`
     /// can't be read after a Mullvad update. It is cleared once the pool can be
-    /// read again.
+    /// read again, which lets `step` also read it as whether this step has a
+    /// pool: `Some` means that the pool couldn't be read, so there is no scan.
     no_pool: Option<String>,
 }
 
@@ -1044,8 +1045,8 @@ fn is_new_error(last: &mut Option<String>, error: Option<String>) -> bool {
     new
 }
 
-/// The line in the log when `watch` has no pool, with the `error` and what
-/// `step` does then: if Mullvad has a relay that `tested` says is in the list of
+/// The line in the log when `watch` has no pool, with what `step` does then and
+/// the `error` last: if Mullvad has a relay that `tested` says is in the list of
 /// relays, it tests that relay alone, and otherwise it tests nothing.
 fn no_pool_line(error: &str, tested: bool) -> String {
     let then = if tested {
@@ -1053,7 +1054,7 @@ fn no_pool_line(error: &str, tested: bool) -> String {
     } else {
         "no relay is tested until Mullvad has one that is known here"
     };
-    format!("no pool ({error}): {then}")
+    format!("no pool, so {then}: {error}")
 }
 
 impl<'r> Watch<'r> {
@@ -1529,9 +1530,12 @@ mod tests {
         assert!(is_new_error(&mut last, Some(no_pool_line("a", false))));
         assert_eq!(
             no_pool_line("a", false),
-            "no pool (a): no relay is tested until Mullvad has one that is known here"
+            "no pool, so no relay is tested until Mullvad has one that is known here: a"
         );
-        assert_eq!(no_pool_line("a", true), "no pool (a): the current relay only is tested");
+        assert_eq!(
+            no_pool_line("a", true),
+            "no pool, so the current relay only is tested: a"
+        );
     }
 
     #[test]
@@ -1541,7 +1545,13 @@ mod tests {
             providers: None,
             owned: None,
         };
-        assert!(pool_names(&[], &list).is_err());
+        // An `Unreadable::Location`, so that `watch` can compare it with
+        // `mullvad::error_key` without running `mullvad --version` at each step.
+        let e = pool_names(&[], &list).unwrap_err();
+        assert!(
+            matches!(e.downcast_ref::<mullvad::Unreadable>(), Some(mullvad::Unreadable::Location(l)) if l == "custom list fast"),
+            "{e:?}"
+        );
         assert_eq!(pool_names(&["de"], &list).unwrap(), ["de-fra-wg-001"]);
     }
 

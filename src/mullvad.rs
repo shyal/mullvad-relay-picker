@@ -225,6 +225,8 @@ fn origin(relay_get: &str, saved: Option<&(String, String)>) -> Res<String> {
 }
 
 /// The value of the first line that starts with `name` in `mullvad relay get`.
+/// Its error says what the output has, as the other errors of
+/// `parse_constraints` do, since `Unreadable::Output` puts it after "which has".
 fn setting<'a>(relay_get: &'a str, name: &str) -> Res<&'a str> {
     Ok(relay_get
         .lines()
@@ -248,7 +250,8 @@ fn unreadable(reason: &dyn std::fmt::Display) -> Box<dyn std::error::Error> {
 /// compares errors with `error_key`.
 #[derive(Debug)]
 pub enum Unreadable {
-    /// The output cannot be read, for this reason.
+    /// The output cannot be read, because it has this, for example `no
+    /// "Location:" line`.
     Output(String),
     /// A location setting in none of the forms this program knows, which is
     /// either a custom list or a new format.
@@ -262,7 +265,8 @@ impl Unreadable {
         let version = version.unwrap_or("the installed version of Mullvad");
         match self {
             Unreadable::Output(reason) => format!(
-                "cannot read the output of mullvad relay get ({reason}): its format may have changed in {version}"
+                "cannot read the output of mullvad relay get, which has {reason}, so its format may have changed in \
+                 {version}"
             ),
             Unreadable::Location(location) => format!(
                 "the location \"{location}\" of Mullvad is not known here: it's a custom list, or mullvad relay get \
@@ -443,7 +447,7 @@ fn parse_constraints(relay_get: &str, saved: Option<&(String, String)>) -> Res<C
         o if o == "any" => None,
         o if o.contains("rented") => Some(false),
         o if o.contains("owned") => Some(true),
-        _ => return Err(format!("the ownership \"{ownership}\" of Mullvad is not known here").into()),
+        _ => return Err(format!("an ownership \"{ownership}\" that is not known here").into()),
     };
     Ok(Constraints {
         location,
@@ -627,9 +631,10 @@ mod tests {
 
     #[test]
     fn every_checked_version_of_relay_get_can_be_read() {
-        // One file for each version of Mullvad, named after `mullvad --version`,
-        // with what the program should read from it in this table. A new format
-        // gets a file and a row of its own, and the old ones stay.
+        // One file for each version of Mullvad that the program was checked
+        // against, named after `mullvad --version`, with what the program should
+        // read from it in this table. Each newly checked version gets a file and a
+        // row of its own even if its output is the same, and the old ones stay.
         let expected = [(
             "2026.5.txt",
             Constraints {
@@ -686,12 +691,12 @@ mod tests {
         );
         assert_eq!(
             unreadable.message(Some("mullvad-cli 2027.1")),
-            "cannot read the output of mullvad relay get (no \"Location:\" line): its format may have changed in mullvad-cli 2027.1"
+            "cannot read the output of mullvad relay get, which has no \"Location:\" line, so its format may have changed in mullvad-cli 2027.1"
         );
         // `mullvad --version` failed.
         assert_eq!(
             unreadable.message(None),
-            "cannot read the output of mullvad relay get (no \"Location:\" line): its format may have changed in the installed version of Mullvad"
+            "cannot read the output of mullvad relay get, which has no \"Location:\" line, so its format may have changed in the installed version of Mullvad"
         );
         assert_eq!(
             Unreadable::Location("Sweden".into()).message(Some("mullvad-cli 2027.1")),
