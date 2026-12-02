@@ -116,13 +116,17 @@ replaced by the best one a scan finds. A scan measures from outside the
 tunnel, so it waits while Mullvad is reconnecting or stuck in an error, and
 `watch` says so once in its log and tries again at each step. When Mullvad
 picked the relay because you chose a country, a city or "any location",
-Mullvad can connect to another relay there, so the scan runs once Mullvad is
-connected or off. When this program picked it, though, that relay is the
-location setting itself, and Mullvad can't connect to a relay that isn't in
-its list, so connecting only takes Mullvad back to the error: the scan waits
-until you disconnect Mullvad, and then picks the new relay. Off with lockdown
-mode on blocks the scan too, until you turn lockdown mode off (or, when
-Mullvad picked the relay, connect Mullvad), and the log says which.
+Mullvad can connect to another relay there, so nothing is tested until
+Mullvad is either connected, in which case its new relay is tested as usual,
+or off, in which case a scan picks one. When this program picked it, though,
+that relay is the location setting itself, and Mullvad can't connect to a
+relay that isn't in its list, so connecting only takes Mullvad back to the
+error. Instead, disconnect Mullvad and leave it off until `watch` has picked
+a new relay at its next step (up to `--interval` later, plus the time the
+scan takes), then connect it again: the log says when the scan has set the
+relay and that Mullvad is still off. Off with lockdown mode on blocks the
+scan too, until you turn lockdown mode off (or, when Mullvad picked the
+relay, connect Mullvad), and the log says which.
 
 ### When the network seems unstable
 

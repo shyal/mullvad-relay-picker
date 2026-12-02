@@ -1108,12 +1108,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Add or remove one country. The first change from "Only the country set in
     /// Mullvad" keeps Mullvad's countries; the first change from "All countries"
-    /// keeps the others. The last country is not removed. When the countries with
-    /// a check mark are again Mullvad's countries, the menu goes back to "Only the
-    /// country set in Mullvad". The saved countries with no relay right now stay
-    /// saved in their place either way, and since the menu doesn't show them, they
-    /// don't count in that comparison; a country checked for the first time goes
-    /// at the end.
+    /// keeps the others. The last country is not removed. The saved countries with
+    /// no relay right now aren't in the menu, so a toggle keeps them saved in their
+    /// place, and a country checked for the first time goes at the end. When the
+    /// countries with a check mark are Mullvad's countries again, though, the menu
+    /// goes back to "Only the country set in Mullvad", which saves no country at
+    /// all, so the countries with no relay are dropped too: one saved list can't
+    /// mean both Mullvad's country and a country that the menu doesn't show.
     @objc func toggleCountry(_ sender: NSMenuItem) {
         guard let code = sender.representedObject as? String, let h = history else { return }
         var checked = h.checkedCountries
@@ -1124,7 +1125,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let countries = saved.filter { checked.contains($0) || unknown.contains($0) }
             + checked.filter { !saved.contains($0) }
         let mullvad = h.mullvadCountries
-        setCountries(!mullvad.isEmpty && Set(checked) == Set(mullvad) ? unknown : countries)
+        setCountries(!mullvad.isEmpty && Set(checked) == Set(mullvad) ? [] : countries)
     }
 
     @objc func startJob() {

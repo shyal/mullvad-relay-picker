@@ -1216,13 +1216,16 @@ fn unlisted(
 /// while Mullvad reconnects or fails to find a relay, the step waits for the
 /// next one instead of failing with advice to run `scan` again. With `None`,
 /// Mullvad is set to a location such as a country, so it can connect to another
-/// relay there, but `Some` while Mullvad isn't connected is the relay set in
-/// Mullvad itself, one that this program set and that has since left the list,
-/// and since Mullvad can't connect to a relay that isn't in its list, the line
-/// asks for Mullvad to be turned off instead. Off with lockdown mode on looks
-/// like off to the user but blocks the scan as well, and it lasts until the user
-/// changes something, so the line says what to change; every other state gives
-/// the same line, so that it's logged once while Mullvad moves between them.
+/// relay there, and once it does, `step` tests that relay instead of scanning.
+/// `Some` while Mullvad isn't connected is the relay set in Mullvad itself, one
+/// that this program set and that has since left the list, and since Mullvad
+/// can't connect to a relay that isn't in its list, the line asks for Mullvad to
+/// be turned off and left off until the next step has picked a relay, because
+/// connecting before that only takes Mullvad back to the error. Off with
+/// lockdown mode on looks like off to the user but blocks the scan as well, and
+/// it lasts until the user changes something, so the line says what to change;
+/// every other state gives the same line, so that it's logged once while Mullvad
+/// moves between them.
 fn scan_wait_line(selected: Option<&str>, state: &mullvad::State) -> Option<String> {
     let mullvad::State::Unsettled(state) = state else {
         return None;
@@ -1236,20 +1239,27 @@ fn scan_wait_line(selected: Option<&str>, state: &mullvad::State) -> Option<Stri
     Some(match selected {
         Some(hostname) => {
             let off = if locked_down {
-                "off with lockdown mode off"
+                "off with lockdown mode off: turn lockdown mode off and leave Mullvad off"
             } else {
-                "off (disconnect it)"
+                "off: disconnect it and leave it off"
             };
             format!(
                 "{hostname} is not an active relay in Mullvad's list and {not_connected}: Mullvad can't \
-                 connect to a relay that isn't in its list, so a scan waits until Mullvad is {off}"
+                 connect to a relay that isn't in its list, so a scan waits until Mullvad is {off} until \
+                 watch has picked a relay at its next step, then connect it again"
             )
         }
-        None if locked_down => format!(
-            "no relay is selected and {not_connected}: a scan waits until Mullvad is connected, \
-             or off with lockdown mode off"
-        ),
-        None => format!("no relay is selected and {not_connected}: a scan waits until Mullvad is connected or off"),
+        None => {
+            let off = if locked_down {
+                "off with lockdown mode off"
+            } else {
+                "off"
+            };
+            format!(
+                "no relay is selected and {not_connected}: nothing is tested until Mullvad is connected \
+                 (then its relay is tested) or {off} (then a scan picks one)"
+            )
+        }
     })
 }
 
@@ -1407,7 +1417,8 @@ impl Watch<'_> {
                 }
             }
         }
-        if let Some(line) = scan_wait_line(selected.as_deref(), &mullvad::state()?) {
+        let state = mullvad::state()?;
+        if let Some(line) = scan_wait_line(selected.as_deref(), &state) {
             if waited.as_ref() != Some(&line) {
                 log(line.clone());
             }
@@ -1418,7 +1429,7 @@ impl Watch<'_> {
             Some(hostname) => format!("{hostname} is not an active relay in Mullvad's list: scan"),
             None => "no relay is selected: scan".into(),
         });
-        scan(
+        let best = scan(
             relays,
             &ScanArgs {
                 locations: split_locations(relays, &self.countries).0,
@@ -1427,6 +1438,11 @@ impl Watch<'_> {
             },
             &[],
         )?;
+        // The scan said that Mullvad uses the new relay, but with Mullvad off,
+        // nothing goes through it until the user connects Mullvad again.
+        if state == mullvad::State::Disconnected && !self.dry_run {
+            log(format!("Mullvad is off: connect it again to use {best}"));
+        }
         if let Some(hostname) = selected.filter(|_| self.dry_run) {
             log(format!("no more scans while Mullvad has {hostname}"));
             self.left_alone = Some((hostname, Reason::ScanShown));
@@ -1983,15 +1999,20 @@ mod tests {
             Some(
                 "se-got-wg-001 is not an active relay in Mullvad's list and Mullvad is not connected: \
                  Mullvad can't connect to a relay that isn't in its list, so a scan waits until \
-                 Mullvad is off (disconnect it)"
+                 Mullvad is off: disconnect it and leave it off until watch has picked a relay at its \
+                 next step, then connect it again"
             )
         );
         let error = State::Unsettled("in an error state that blocks traffic".into());
         assert_eq!(scan_wait_line(dead, &error), line);
-        // Set to a location, Mullvad can connect to another relay there.
+        // Set to a location, Mullvad can connect to another relay there, which
+        // is then tested instead.
         assert_eq!(
             scan_wait_line(None, &error).as_deref(),
-            Some("no relay is selected and Mullvad is not connected: a scan waits until Mullvad is connected or off")
+            Some(
+                "no relay is selected and Mullvad is not connected: nothing is tested until Mullvad is \
+                 connected (then its relay is tested) or off (then a scan picks one)"
+            )
         );
         // Off with lockdown mode on looks off, so the line says what to change.
         let locked = State::Unsettled("disconnected with lockdown mode on".into());
@@ -2000,14 +2021,16 @@ mod tests {
             Some(
                 "se-got-wg-001 is not an active relay in Mullvad's list and Mullvad is disconnected \
                  with lockdown mode on: Mullvad can't connect to a relay that isn't in its list, so a \
-                 scan waits until Mullvad is off with lockdown mode off"
+                 scan waits until Mullvad is off with lockdown mode off: turn lockdown mode off and leave \
+                 Mullvad off until watch has picked a relay at its next step, then connect it again"
             )
         );
         assert_eq!(
             scan_wait_line(None, &locked).as_deref(),
             Some(
-                "no relay is selected and Mullvad is disconnected with lockdown mode on: a scan waits \
-                 until Mullvad is connected, or off with lockdown mode off"
+                "no relay is selected and Mullvad is disconnected with lockdown mode on: nothing is \
+                 tested until Mullvad is connected (then its relay is tested) or off with lockdown mode \
+                 off (then a scan picks one)"
             )
         );
     }
