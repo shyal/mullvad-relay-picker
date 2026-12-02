@@ -201,8 +201,9 @@ struct History {
         return location == "all" ? countries.map { $0.code } : [location]
     }
 
-    /// The saved countries that have a relay. The job leaves the others out too
-    /// (`known_locations`), and with none left, uses the country set in Mullvad.
+    /// The saved countries that have a relay. The job leaves the others out too,
+    /// checking the countries again against each new relay list
+    /// (`split_locations`), and with none left, uses the country set in Mullvad.
     var knownSavedCountries: [String] {
         let saved = savedCountries
         if saved == ["all"] { return saved }

@@ -160,8 +160,9 @@ impl Relays {
     }
 
     /// Whether `place` is a location, city code or country code in Mullvad's
-    /// file, even one with no active relay now, which tells a place that has
-    /// lost its relays for a while from a typo.
+    /// file, even one with no active relay now, which tells a place whose relays
+    /// are only deactivated for a while from one that the file doesn't list,
+    /// because Mullvad removed its relays or because it was never there.
     pub fn knows(&self, place: &str) -> bool {
         self.locations.keys().any(|location| in_location(location, place))
     }
@@ -596,9 +597,10 @@ mod tests {
         assert_eq!(key(&first), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
         assert!(first.get("de-fra-wg-001").is_some());
 
-        // In the middle of a write: the list stays. The broken text has the
-        // length of FILE, which then comes with the same modification time, so
-        // that only a read of it would show: the broken version isn't read again.
+        // In the middle of a write: the list stays. A half-written file of the
+        // same length and modification time as the finished one would look the
+        // same to the stat, so once the broken version has failed, the finished
+        // file with that stat isn't read either.
         let broken = FILE.replacen('{', " ", 1);
         write(&path, &broken, start, 20);
         assert!(Arc::ptr_eq(&second, &live.current()));

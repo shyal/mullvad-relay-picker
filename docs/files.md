@@ -81,14 +81,17 @@ listed, not the repeat of a slow run. The reasons are:
 ## The relay list
 
 The program reads the relay list the Mullvad app keeps on disk. Mullvad
-updates that file from time to time, and `watch`, which the menu bar app keeps
-running for weeks, checks its modification time and size before each test and
-reads it again when either has changed, so new relays join the pool, removed
-ones leave it, and a relay with a new key or address counts as untested again
-instead of being judged by a test that used the old one. A country you've given
-with `--countries` that loses its last relay drops out of the pool, with a line
-in the log, while the other countries stay, and it comes back once Mullvad
-lists a relay there again. The history page reads the file the same way each
+updates that file from time to time, and `watch`, and `run`, which the menu bar
+app keeps running for weeks, check its modification time and size before each
+test and read it again when either has changed, so new relays join the pool,
+removed ones leave it, and a relay with a new key or address counts as untested
+again instead of being judged by a test that used the old one. A country you've
+given with `--countries` that loses its last relay drops out of the pool, with a
+line in the log, while the other countries stay, and it comes back once Mullvad
+lists a relay there again. If every one of them loses its relays, which can
+happen in the middle of a run, the pool falls back to the location set in
+Mullvad, which is every country when Mullvad is set to any location, until one
+of yours has a relay again. The history page reads the file the same way each
 time it's asked for data, so the pool it shows follows along. If the file can't
 be read at that moment, for example because Mullvad is halfway through writing
 it, the old list stays in use, the log says so once, and the file is only read

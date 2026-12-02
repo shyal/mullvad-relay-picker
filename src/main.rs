@@ -949,10 +949,12 @@ fn split_locations(relays: &Relays, locations: &[String]) -> (Vec<String>, Vec<S
 }
 
 /// The log line for the locations of `--countries` that have no active relay,
-/// `missing`, with `kept` the others. A place that Mullvad's file knows has
-/// only lost its relays for now, while one it doesn't know at all is likely a
-/// typo, so the two read differently. With `missing` empty, all of them have
-/// a relay again.
+/// `missing`, with `kept` the others. A place that Mullvad's file still lists
+/// has only lost its relays for now, so the line says so, while one it doesn't
+/// list reads as matching nothing, and not as a typo: the file lists only the
+/// places that have a relay, active or not, so a country whose relays Mullvad
+/// removed is missing from it as well. With `missing` empty, all of them have a
+/// relay again.
 fn missing_line(relays: &Relays, missing: &[String], kept: &[String]) -> String {
     if missing.is_empty() {
         return format!("each of {} has a relay again", kept.join(", "));
@@ -963,7 +965,7 @@ fn missing_line(relays: &Relays, missing: &[String], kept: &[String]) -> String 
         why.push(format!("no active relay in {} for now", join(&empty)));
     }
     if !unknown.is_empty() {
-        why.push(format!("no relay, city or country matches {}", join(&unknown)));
+        why.push(format!("nothing in Mullvad's relay list matches {}", join(&unknown)));
     }
     let rest = if kept.is_empty() {
         "the country set in Mullvad".to_owned()
@@ -1042,8 +1044,9 @@ struct Watch<'a> {
     test_current: bool,
     /// The relay that Mullvad was connected to at the last path check.
     connected: Option<Option<String>>,
-    /// A relay outside the pool that `watch` does not change, and has said so in
-    /// the log: one the user selected by hand, or with --dry-run, one it showed a change for.
+    /// A relay that `watch` does not change, and has said so in the log: one
+    /// outside the pool that the user selected by hand, or with --dry-run, one
+    /// it showed a change or a scan for.
     left_alone: Option<String>,
     /// The small tests with no handshake since the last one with a handshake. See `SILENT_HINT`.
     silent: usize,
@@ -1107,6 +1110,15 @@ fn no_pool_line(error: &str, tested: bool) -> String {
     format!("no pool, so {then}: {error}")
 }
 
+/// Whether `step` scans when Mullvad's relay is not an active relay of the
+/// list. `selected`: that relay, or `None` with no relay selected, and
+/// `left_alone`: see `Watch`. With --dry-run Mullvad keeps the relay, so a scan
+/// at every step would only show the same change again: one scan is enough
+/// until Mullvad has another relay.
+fn scan_due(dry_run: bool, selected: Option<&str>, left_alone: Option<&str>) -> bool {
+    !(dry_run && selected.is_some() && selected == left_alone)
+}
+
 /// The relays of `relays` with these hostnames, in their order.
 fn by_hostname<'a>(relays: &'a Relays, hostnames: &[String]) -> Vec<&'a Relay> {
     hostnames.iter().filter_map(|h| relays.get(h)).collect()
@@ -1146,27 +1158,7 @@ impl Watch<'_> {
         }
 
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
-            // Without a pool there is nothing to scan, and a scan would only stop
-            // with the error that the log already has.
-            if self.no_pool.is_some() {
-                return Ok(());
-            }
-            // Mullvad is set to a city or a country, or to a relay that is no
-            // longer in its relay list: start from a scan.
-            log(match selected {
-                Some(hostname) => format!("{hostname} is not an active relay in Mullvad's list: scan"),
-                None => "no relay is selected: scan".into(),
-            });
-            scan(
-                &relays,
-                &ScanArgs {
-                    locations: split_locations(&relays, &self.countries).0,
-                    relays: 10,
-                    dry_run: self.dry_run,
-                },
-                &[],
-            )?;
-            return Ok(());
+            return self.scan_instead(&relays, selected);
         };
 
         let saved = mullvad::saved();
@@ -1212,6 +1204,38 @@ impl Watch<'_> {
         self.full_test_and_change(target, current, outside)
     }
 
+    /// The step when Mullvad's relay, `selected`, is not an active relay of
+    /// `relays`: Mullvad is set to a city or a country, or to a relay that it
+    /// has since deactivated or removed, so the step is a scan. With --dry-run
+    /// Mullvad keeps that relay, so once a scan has shown the change, the relay
+    /// goes to `left_alone` and there is no other scan while Mullvad has it
+    /// (see `scan_due`).
+    fn scan_instead(&mut self, relays: &Relays, selected: Option<String>) -> Res<()> {
+        // Without a pool there is nothing to scan, and a scan would only stop
+        // with the error that the log already has.
+        if self.no_pool.is_some() || !scan_due(self.dry_run, selected.as_deref(), self.left_alone.as_deref()) {
+            return Ok(());
+        }
+        log(match &selected {
+            Some(hostname) => format!("{hostname} is not an active relay in Mullvad's list: scan"),
+            None => "no relay is selected: scan".into(),
+        });
+        scan(
+            relays,
+            &ScanArgs {
+                locations: split_locations(relays, &self.countries).0,
+                relays: 10,
+                dry_run: self.dry_run,
+            },
+            &[],
+        )?;
+        if let Some(hostname) = selected.filter(|_| self.dry_run) {
+            log(format!("no more scans while Mullvad has {hostname}"));
+            self.left_alone = Some(hostname);
+        }
+        Ok(())
+    }
+
     /// Mullvad's relay list, read again if Mullvad has changed it, so that the
     /// pool gains the relays it added and loses the ones it removed. A relay
     /// with a new key or address loses its results here, so that it counts as
@@ -1219,13 +1243,21 @@ impl Watch<'_> {
     /// otherwise keep it at the back for the rest of the run.
     fn follow_list(&mut self) -> Arc<Relays> {
         let relays = self.live.current();
-        if !Arc::ptr_eq(&relays, &self.relays) {
-            for hostname in changed_relays(&self.relays, &relays) {
-                self.results.remove(&hostname);
-                self.refused.remove(&hostname);
-            }
-            self.relays = Arc::clone(&relays);
+        if Arc::ptr_eq(&relays, &self.relays) {
+            return relays;
         }
+        let changed = changed_relays(&self.relays, &relays);
+        // A relay of the pool that gave no answer to the last ping at its old
+        // address is not in `ping_order`, and as the pool keeps the same
+        // hostnames, only a ping now brings it back before `REFRESH`.
+        if changed.iter().any(|h| self.pool.contains(h)) {
+            self.pinged_at = None;
+        }
+        for hostname in changed {
+            self.results.remove(&hostname);
+            self.refused.remove(&hostname);
+        }
+        self.relays = Arc::clone(&relays);
         relays
     }
 
@@ -1674,6 +1706,19 @@ mod tests {
     }
 
     #[test]
+    fn with_dry_run_a_relay_missing_from_the_list_gets_one_scan() {
+        let dead = Some("se-got-wg-001");
+        // Mullvad changes to the relay that the scan found.
+        assert!(scan_due(false, dead, dead));
+        // With --dry-run Mullvad keeps the dead relay: one scan, until Mullvad has another.
+        assert!(scan_due(true, dead, None));
+        assert!(!scan_due(true, dead, dead));
+        assert!(scan_due(true, Some("de-fra-wg-001"), dead));
+        // With no relay selected, there is no relay to remember.
+        assert!(scan_due(true, None, None));
+    }
+
+    #[test]
     fn relay_outside_the_pool_stays_only_if_the_user_selected_it() {
         let relays = relays::example();
         let de = hostnames(&relays.matching(&["de".into()]).unwrap());
@@ -1926,6 +1971,13 @@ mod tests {
             missing_line(&after, &missing, &["se".into()]),
             "no active relay in de for now, so the pool is se"
         );
+        // Mullvad's file drops the places of the relays it removed, so a
+        // country that is gone reads the same as one that never was.
+        after.locations.retain(|l, _| !l.starts_with("de-"));
+        assert_eq!(
+            missing_line(&after, &missing, &["se".into()]),
+            "nothing in Mullvad's relay list matches de, so the pool is se"
+        );
         // And adds one again: Germany is back.
         let (relays, name, missing) = pool(&before);
         assert_eq!(relays.len(), 3);
@@ -1937,11 +1989,11 @@ mod tests {
     }
 
     #[test]
-    fn a_location_that_mullvad_does_not_know_reads_as_a_typo() {
+    fn a_location_that_mullvad_does_not_list_matches_nothing() {
         let relays = relays::example();
         assert_eq!(
             missing_line(&relays, &["xx".into()], &[]),
-            "no relay, city or country matches xx, so the pool is the country set in Mullvad"
+            "nothing in Mullvad's relay list matches xx, so the pool is the country set in Mullvad"
         );
     }
 
