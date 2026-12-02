@@ -95,8 +95,12 @@ own IP address rather than through Mullvad:
   If fewer than half answer, `scan` tries again up to twice more, 10 seconds
   apart, and `watch` waits 10 minutes before pinging again (with fewer than 4
   relays, one answer is enough). `watch` pings whenever the set of countries
-  changes, once an hour, and every 10 minutes while the network seems
-  unstable.
+  changes or Mullvad's relay list adds a relay to the pool, removes one from
+  it or gives one a new key or address, and otherwise once an hour, or every
+  10 minutes while the network seems unstable. On top of that, `watch` runs a
+  full `scan`, with its own ping and up to 10 test tunnels, when Mullvad has
+  no relay selected, or when Mullvad's relay leaves its list and you didn't
+  select that relay by hand.
 - **A check of where traffic exits**: with Mullvad connected, a request to
   `https://1.1.1.1/cdn-cgi/trace`. It runs on every `scan` and `test`, in
   `setup` before calling the Mullvad API, and in `watch` at startup, whenever
@@ -117,7 +121,8 @@ being tested. It's encrypted on the wire, but Mullvad's relays can see it.
 Mullvad stops answering a key that sends handshakes to hundreds of relays
 within a few minutes. The device stays on your account, but no relay will
 answer it. That's why the ping doesn't use the key at all, why `scan` opens
-only 10 tunnels, and why `watch` opens just one every two minutes.
+only 10 tunnels, and why `watch` opens just one every two minutes, apart from
+the scan it runs when Mullvad has no relay or loses its relay from the list.
 
 If no relay answers a handshake (`watch`, `scan` and `test` tell you when
 this happens), the key has probably been blocked, or its device was removed

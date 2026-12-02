@@ -79,8 +79,9 @@ rounds, in `scan` as well:
 
 The centre follows you around. If you fly from Europe to New York, the next
 ping puts the centre in New York. `watch` redoes this whenever the allowed
-countries change and once an hour (every 10 minutes while the network seems
-unstable), but not after switching relays.
+countries change or Mullvad's relay list adds a relay to the pool, removes one
+from it or gives one a new key or address, and once an hour (every 10 minutes
+while the network seems unstable), but not after switching relays.
 
 If fewer than half of the scouts answer (or none, with fewer than 4 of
 them), the network counts as unstable, since with only a few answers the
@@ -107,7 +108,28 @@ includes a relay Mullvad picked for you when you chose a country, a city or
 
 A relay you've picked yourself in Mullvad (so the location setting is that
 one relay) is left alone, and `watch` doesn't test anything while it's
-outside the allowed countries.
+outside the allowed countries. The same goes when Mullvad deactivates or
+removes a relay you picked, even for a while: `watch` won't move you to
+another one, which could be in another country, until you change the setting,
+whereas a relay that Mullvad or this program (`watch` or `scan`) picked is
+replaced by the best one a scan finds. A scan measures from outside the
+tunnel, so it waits while Mullvad is reconnecting or stuck in an error, and
+`watch` says so once in its log and tries again at each step. When Mullvad
+picked the relay because you chose a country, a city or "any location",
+Mullvad can connect to another relay there, so nothing is tested until
+Mullvad is either connected, in which case its new relay is tested as usual,
+or off, in which case a scan picks one. When this program picked it, though,
+that relay is the location setting itself, and Mullvad can't connect to a
+relay that isn't in its list, so connecting only takes Mullvad back to the
+error. Instead, disconnect Mullvad and leave it off until `watch` has picked
+a new relay at its next step (up to `--interval` later, plus the time the
+scan takes), then connect it again: the log says when the scan has set the
+relay, and that Mullvad is off if it still is once the scan is done. Off with
+lockdown mode on blocks the scan too, until you turn lockdown mode off (or,
+when Mullvad picked the relay, connect Mullvad), and the log says which. With
+`--dry-run`, though, `watch` never sets a relay, so turning Mullvad off only
+shows what a scan would pick, and the log asks you to select another relay in
+Mullvad instead.
 
 ### When the network seems unstable
 

@@ -51,11 +51,17 @@ pub enum State {
 /// (see `key::run_again`).
 pub fn unsettled(state: &str, again: &str) -> String {
     let again = crate::key::run_again(again);
-    if state.contains("lockdown") {
+    if locked_down(state) {
         format!("Mullvad is {state}: connect it, then {again}")
     } else {
         format!("Mullvad is {state}: wait until it is connected (or disconnected), then {again}")
     }
+}
+
+/// Whether `state`, the text of `State::Unsettled`, is off with lockdown mode
+/// on, which lasts until the user connects Mullvad or turns lockdown mode off.
+pub fn locked_down(state: &str) -> bool {
+    state.contains("lockdown")
 }
 
 /// The relay that Mullvad is connected to, or `None` with Mullvad off. An error
