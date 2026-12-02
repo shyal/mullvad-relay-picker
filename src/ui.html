@@ -307,6 +307,7 @@ function lineChart(host, legendHost, series, unit, range, none) {
   const tip = el("div", "tip"); tip.hidden = true;
   host.append(root, tip);
   const times = [...new Set(all.map(p => p.t))].sort((a, b) => a - b);
+  const count = (n, word) => n + " " + word + (n === 1 ? "" : "s");
   function show(t) {
     hair.setAttribute("x1", x(t)); hair.setAttribute("x2", x(t)); hair.setAttribute("visibility", "visible");
     /* A point at midday UTC that stands for a whole day shows only its date. */
@@ -317,7 +318,7 @@ function lineChart(host, legendHost, series, unit, range, none) {
       const near = s.points.reduce((b, p) => Math.abs(p.t - t) < Math.abs(b.t - t) ? p : b, s.points[0]);
       if (Math.abs(near.t - t) > 600) continue;
       const row = el("div", "row"); const key = el("span", "key"); key.style.borderTopColor = s.color;
-      row.append(key, el("b", null, near.v == null ? none : fmt(near.v, near.v < 10 ? 1 : 0) + " " + unit), el("span", "n", s.name + (near.n ? ", " + near.n + " tests that day" : "")));
+      row.append(key, el("b", null, near.v == null ? none : fmt(near.v, near.v < 10 ? 1 : 0) + " " + unit), el("span", "n", s.name + (near.n ? ", " + count(near.n, "test") + " that day" : "") + (near.lost && near.v != null ? ", " + near.lost + " with no handshake" : "")));
       tip.append(row);
     }
     tip.hidden = false;
@@ -374,7 +375,7 @@ function render() {
   lineChart($("chart-down"), $("legend-down"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : s.down_mbps })), "Mbps", shown(), "failed test");
   const small = events.filter(isSmall);
   /* A day is one point, at its middle. */
-  const point = e => e.kind === "day" ? { t: e.at + 43200, v: e.ms ?? null, n: e.tests } : { t: e.at, v: e.kind === "light" ? e.ms : null };
+  const point = e => e.kind === "day" ? { t: e.at + 43200, v: e.ms ?? null, n: e.tests, lost: e.no_answer } : { t: e.at, v: e.kind === "light" ? e.ms : null };
   lineChart($("chart-light"), $("legend-light"), mk(small, point), "ms", shown(), "no handshake");
 
   /* The summary. */
