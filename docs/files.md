@@ -78,6 +78,63 @@ listed, not the repeat of a slow run. The reasons are:
 - `"TLS setup failed"`: shouldn't happen. It would mean the system couldn't
   provide random bytes.
 
+## Events
+
+Everything else goes in `~/.local/share/mullvad-relay-picker/events.jsonl`,
+one line per event, each with its Unix time `at`, the `relay` and a `kind`:
+
+- `light`: a small test of `watch`, with its result in `ms`.
+- `no_answer`: a small test where the relay gave no handshake.
+- `refused`: a relay that won the small test but not the full test, with its
+  `score`, the `current` relay and that relay's `current_score`.
+- `change`: Mullvad was switched to this relay, `from` the one before, `by`
+  `scan` or `watch`.
+- `day`: the small tests of one relay on one day, described below.
+
+`watch` adds a small test every two minutes, which comes to about 60 KB a
+day, so once a small test is more than 30 days old it's rolled into a `day`
+line along with the relay's other small tests from that day, and after the
+first month the file grows by only a few KB a day, one line for each relay
+tested and each refused relay. The days are UTC days, and a day is only
+rolled up once all of it is at least 30 days old, so its tests always end up
+in a single line. That line's `at` is the start of the day (midnight
+UTC), `tests` is how many small tests the relay had that day, `no_answer` is
+how many of those got no handshake, and `ms` is the median of the rest, the
+lower of the middle two when there's an even number of them, since a small
+test can come out too slow but never too fast. When none of the tests got a
+handshake the line has no `ms`. For example:
+
+```
+{"at":1793404800,"relay":"se-sto-wg-001","kind":"day","ms":14.2,"tests":312,"no_answer":2}
+```
+
+Full tests, refused relays and changes are never rolled up, since there are
+far fewer of them than small tests. On the history page, a `day` line is a
+single point on the small-test chart, at midday, and the table weights its
+median by the number of tests with a handshake it stands for. Older versions of the
+program, the page and the menu bar app don't know the `day` kind and just
+skip those lines.
+
+`watch`, and `run`, which the menu bar app keeps running, roll up the file
+when they start and then once a day. The new file is written next to the old
+one and then renamed over it, so a stop halfway through leaves the old file
+as it was. While it does this it holds a lock on `events.lock`, in the same
+folder, which every append to `events.jsonl` also takes, so an event that a
+`scan`, or another `watch`, adds at that moment waits a moment and then
+lands in the new file instead of being lost with the old one. Rolling up a
+file that's already rolled up changes nothing.
+
+To avoid reading the whole history over and over, `watch` reads both files
+when it starts, just after its first roll-up, and reads `events.jsonl` again
+right after a later roll-up that changed it, and the rest of the time it only
+reads the lines added since. When a file has been replaced, as after a
+roll-up, or shortened, the program notices on its next read and reads the
+whole file again. It does the same when the end the file had at the last read
+has changed, but it only notices that once the file grows, since a file of
+the same length isn't read at all; the program never changes these files that
+way, as it only appends to them and renames new ones over them.
+The history page and `/data.json` still read both files on each request.
+
 ## The relay list
 
 The program reads the relay list the Mullvad app keeps on disk. Mullvad

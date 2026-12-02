@@ -108,7 +108,7 @@ ul.events .kind { display: inline-flex; align-items: center; gap: 6px; }
   <section class="card">
     <div>
       <h2>Small tests of the watch job</h2>
-      <p class="sub">DNS lookup plus idle round trip, in ms, one test each 2 minutes. Each dot is one test. The line is the trend: it ignores one slow test alone. A cross on the bottom line is a test with no handshake.</p>
+      <p class="sub">DNS lookup plus idle round trip, in ms, one test each 2 minutes. Each dot is one test, except that the history keeps one dot a day for each relay after 30 days, the median of that day's tests. The line is the trend: it ignores one slow test alone. A cross on the bottom line is a test with no handshake, or a day when none had one.</p>
     </div>
     <div class="legend" id="legend-light"></div>
     <div class="chart" id="chart-light"></div>
@@ -156,10 +156,22 @@ const score = s => s.dns_ms + s.loaded_ms;
    downloaded nothing has no result. It is a failed test, not a measurement. */
 const failed = s => s.dns_ms >= 3999 || s.loaded_ms >= 1999 || !(s.down_mbps > 0);
 const median = v => { const a = [...v].sort((x, y) => x - y); return a.length ? a[Math.ceil(a.length / 2) - 1] : NaN; };
+/* The median of values [{v, w}] that each stand for w tests, taken as `median` takes it. */
+const weightedMedian = pairs => {
+  const a = pairs.filter(p => p.w > 0).sort((x, y) => x.v - y.v), half = Math.ceil(a.reduce((n, p) => n + p.w, 0) / 2);
+  let seen = 0; for (const p of a) { seen += p.w; if (seen >= half) return p.v; } return NaN;
+};
+/* After 30 days the history keeps the small tests of a relay as one "day" line for
+   each day (UTC), from `at` (the start of the day): the number of `tests`, how many
+   had no handshake (`no_answer`), and the median `ms` of the others, if any. */
+const isSmall = e => e.kind === "light" || e.kind === "no_answer" || e.kind === "day";
+const testCount = e => e.kind === "day" ? e.tests : 1;
+const lostCount = e => e.kind === "day" ? e.no_answer : e.kind === "no_answer" ? 1 : 0;
 const fmt = (n, d = 0) => Number.isFinite(n) ? n.toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d }) : "-";
 const two = n => String(n).padStart(2, "0");
 const clock = t => { const d = new Date(t * 1000); return two(d.getHours()) + ":" + two(d.getMinutes()); };
 const stamp = t => new Date(t * 1000).toLocaleDateString("en", { month: "short", day: "numeric" }) + " " + clock(t);
+const utcDay = t => new Date(t * 1000).toLocaleDateString("en", { month: "short", day: "numeric", timeZone: "UTC" });
 const ago = t => { const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"; };
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -222,8 +234,9 @@ function curve(pts) {
   return d;
 }
 
-/* A chart of tests over time. `series` = [{name, color, points: [{t, v}]}]; v null = a test
-   with no result, and `none` is the name of such a test. Each test is a dot. The line is the trend. */
+/* A chart of tests over time. `series` = [{name, color, points: [{t, v, n}]}]; v null = a test
+   with no result, and `none` is the name of such a test. Each test is a dot. A point with n
+   is the n tests of a day. The line is the trend. */
 function lineChart(host, legendHost, series, unit, range, none) {
   host.replaceChildren(); legendHost.replaceChildren();
   series = series.filter(s => s.points.length);
@@ -294,15 +307,18 @@ function lineChart(host, legendHost, series, unit, range, none) {
   const tip = el("div", "tip"); tip.hidden = true;
   host.append(root, tip);
   const times = [...new Set(all.map(p => p.t))].sort((a, b) => a - b);
+  const count = (n, word) => n + " " + word + (n === 1 ? "" : "s");
   function show(t) {
     hair.setAttribute("x1", x(t)); hair.setAttribute("x2", x(t)); hair.setAttribute("visibility", "visible");
-    tip.replaceChildren(el("div", "when", stamp(t)));
+    /* A point at midday UTC that stands for a whole day shows only its date. */
+    const whole = series.some(s => s.points.some(p => p.t === t && p.n));
+    tip.replaceChildren(el("div", "when", whole ? utcDay(t) + " (UTC day)" : stamp(t)));
     for (const s of series) {
       /* The test of this series nearest to the crosshair, if it is within 10 minutes. */
       const near = s.points.reduce((b, p) => Math.abs(p.t - t) < Math.abs(b.t - t) ? p : b, s.points[0]);
       if (Math.abs(near.t - t) > 600) continue;
       const row = el("div", "row"); const key = el("span", "key"); key.style.borderTopColor = s.color;
-      row.append(key, el("b", null, near.v == null ? none : fmt(near.v, near.v < 10 ? 1 : 0) + " " + unit), el("span", "n", s.name));
+      row.append(key, el("b", null, near.v == null ? none : fmt(near.v, near.v < 10 ? 1 : 0) + " " + unit), el("span", "n", s.name + (near.n ? ", " + count(near.n, "test") + " that day" : "") + (near.lost && near.v != null ? ", " + near.lost + " with no handshake" : "")));
       tip.append(row);
     }
     tip.hidden = false;
@@ -357,8 +373,10 @@ function render() {
     .concat(other ? [{ name: other + " (current)", color: css("--series-2"), points: rows.filter(r => r.relay === other).map(value) }] : []);
   lineChart($("chart-score"), $("legend-score"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : score(s) })), "ms", shown(), "failed test");
   lineChart($("chart-down"), $("legend-down"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : s.down_mbps })), "Mbps", shown(), "failed test");
-  const small = events.filter(e => e.kind === "light" || e.kind === "no_answer");
-  lineChart($("chart-light"), $("legend-light"), mk(small, e => ({ t: e.at, v: e.kind === "light" ? e.ms : null })), "ms", shown(), "no handshake");
+  const small = events.filter(isSmall);
+  /* A day is one point, at its middle. */
+  const point = e => e.kind === "day" ? { t: e.at + 43200, v: e.ms ?? null, n: e.tests, lost: e.no_answer } : { t: e.at, v: e.kind === "light" ? e.ms : null };
+  lineChart($("chart-light"), $("legend-light"), mk(small, point), "ms", shown(), "no handshake");
 
   /* The summary. */
   const tiles = $("tiles"); tiles.replaceChildren();
@@ -369,7 +387,7 @@ function render() {
   tiles.append(
     tile("Current relay", current || "none", d.connected ? (city(current) || "Mullvad is connected") : "Mullvad is not connected"),
     tile("Its last full test", last ? fmt(score(last)) + " ms" : "-", last ? stamp(last.at) + ", " + fmt(last.down_mbps) + " Mbps" : "No full test in this time range"),
-    tile("Relays tested", String(new Set(tests.concat(small).map(r => r.relay).filter(r => r !== "direct")).size), tests.filter(s => s.relay !== "direct").length + " full tests and " + small.length + " small tests in this time range"),
+    tile("Relays tested", String(new Set(tests.concat(small).map(r => r.relay).filter(r => r !== "direct")).size), tests.filter(s => s.relay !== "direct").length + " full tests and " + small.reduce((n, e) => n + testCount(e), 0) + " small tests in this time range"),
     tile("Last relay change", lastChange ? ago(lastChange.at) : "none", lastChange ? (lastChange.from || "?") + " to " + lastChange.relay + ", by " + lastChange.by : "No change is in the history"),
   );
 
@@ -377,8 +395,8 @@ function render() {
   const rows = relays.map(r => {
     const all = tests.filter(x => x.relay === r), s = all.filter(x => !failed(x)), l = small.filter(e => e.relay === r);
     return { r, n: s.length, bad: all.length - s.length, score: median(s.map(score)), idle: median(s.map(x => x.idle_ms)),
-      down: median(s.map(x => x.down_mbps)), small: median(l.filter(e => e.kind === "light").map(e => e.ms)), lost: l.filter(e => e.kind === "no_answer").length,
-      seen: Math.max(0, ...all.map(x => x.at), ...l.map(x => x.at)) };
+      down: median(s.map(x => x.down_mbps)), small: weightedMedian(l.filter(e => e.ms != null).map(e => ({ v: e.ms, w: testCount(e) - lostCount(e) }))), lost: l.reduce((n, e) => n + lostCount(e), 0),
+      seen: Math.max(0, ...all.map(x => x.at), ...l.map(x => x.kind === "day" ? x.at + 43200 : x.at)) };
   }).filter(x => x.seen).sort((a, b) => (Number.isFinite(a.score) ? a.score : 1e12) - (Number.isFinite(b.score) ? b.score : 1e12));
   const top = Math.max(...rows.map(x => x.score).filter(Number.isFinite), 1);
   const table = $("relays"); table.replaceChildren();
@@ -411,7 +429,7 @@ function render() {
     li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
   }
   const directTests = d.samples.filter(x => x.relay === "direct").length;
-  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and" + (shown() ? ", in this time range, " : " ") + events.length + " events. Updated " + clock(Date.now() / 1000) + ".";
+  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and" + (shown() ? ", in this time range, " : " ") + small.reduce((n, e) => n + testCount(e), 0) + " small tests and " + (events.length - small.length) + " other events. Updated " + clock(Date.now() / 1000) + ".";
 }
 
 /* The server sends the events from the start of the range, or all of them for "All",

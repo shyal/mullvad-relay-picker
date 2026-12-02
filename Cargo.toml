@@ -2,6 +2,7 @@
 name = "mullvad-relay-picker"
 version = "0.1.1"
 edition = "2021"
+rust-version = "1.89"
 description = "Find the fastest Mullvad relay and select it"
 license = "MIT"
 repository = "https://github.com/shyal/mullvad-relay-picker"

@@ -904,6 +904,11 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
     if dry_run && mullvad::connected_relay()?.or(mullvad::selected_relay()?).is_none() {
         return Err("with --dry-run, select a relay first: mullvad relay set location <relay>".into());
     }
+    // The roll-up comes first, so the start reads events.jsonl at most twice:
+    // for the roll-up and then once here, and the first step does not roll up again.
+    let mut rolled_up = None;
+    roll_up(&mut rolled_up);
+    store::load();
     let mut results: HashMap<String, f64> = store::latest()
         .into_iter()
         .map(|(host, s)| (host, s.dns_ms + s.idle_ms))
@@ -934,6 +939,10 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
         waiting: None,
     };
     loop {
+        if roll_up(&mut rolled_up) {
+            // The file is a new one now: read it here rather than at a later step.
+            store::load();
+        }
         // An error, for example no internet, does not stop the loop.
         if let Err(e) = watch.step() {
             log(format!("error: {e}"));
@@ -941,6 +950,42 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
         }
         std::thread::sleep(interval);
     }
+}
+
+/// Roll up the old small tests of the history (see `store::roll_up`) when
+/// `watch` starts, and then at the first step of each new UTC day, which `done`
+/// keeps. True if the roll-up changed the file, which the caller then reads
+/// again (see `store::load`). The day comes from the clock, not from the time `watch` has
+/// run, since a computer asleep for the night stops the second but not the first.
+fn roll_up(done: &mut Option<u64>) -> bool {
+    if !due(done, store::now()) {
+        return false;
+    }
+    match store::roll_up() {
+        Ok(0) => false,
+        Ok(count) => {
+            log(format!(
+                "{count} small tests older than {} days are now one line for each relay and day",
+                store::KEEP_DAYS
+            ));
+            true
+        }
+        Err(e) => {
+            log(format!("cannot roll up the old small tests: {e}"));
+            false
+        }
+    }
+}
+
+/// Whether `roll_up` has to roll up at the Unix time `now`: only if `done`, the
+/// UTC day of the last roll-up, is not that of `now`, and then `done` becomes it.
+fn due(done: &mut Option<u64>, now: u64) -> bool {
+    let today = now / 86400;
+    if *done == Some(today) {
+        return false;
+    }
+    *done = Some(today);
+    true
 }
 
 /// The locations of `locations` that have an active relay in `relays`, and the
@@ -1794,6 +1839,24 @@ mod tests {
     /// A full test with this score (all of it in the loaded round trip) and this download speed.
     fn sample(relay: &str, score: f64, mbps: f64) -> Sample {
         Sample::new(relay, 5.0, 0.0, score, (score, mbps))
+    }
+
+    #[test]
+    fn the_roll_up_is_due_at_the_start_and_then_once_a_day() {
+        let day = 86400;
+        let mut done = None;
+        // The start, late in a day.
+        assert!(due(&mut done, 20 * day + day - 1));
+        assert_eq!(done, Some(20));
+        // Later steps that day.
+        assert!(!due(&mut done, 20 * day + day - 1));
+        assert!(!due(&mut done, 20 * day));
+        // The first step of the next day, at midnight.
+        assert!(due(&mut done, 21 * day));
+        assert_eq!(done, Some(21));
+        assert!(!due(&mut done, 21 * day + 5));
+        // After a night asleep, a day or more later.
+        assert!(due(&mut done, 24 * day + 7));
     }
 
     #[test]
