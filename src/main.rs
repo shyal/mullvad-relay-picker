@@ -956,15 +956,8 @@ fn split_locations(relays: &Relays, locations: &[String]) -> (Vec<String>, Vec<S
 /// has only lost its relays for now, so the line says so, while one it doesn't
 /// list reads as matching nothing, and not as a typo: the file lists only the
 /// places that have a relay, active or not, so a country whose relays Mullvad
-/// removed is missing from it as well. With `missing` empty, all of them have a
-/// relay again.
+/// removed is missing from it as well.
 fn missing_line(relays: &Relays, missing: &[String], kept: &[String]) -> String {
-    if missing.is_empty() {
-        return match kept {
-            [one] => format!("{one} has a relay again"),
-            _ => format!("each of {} has a relay again", kept.join(", ")),
-        };
-    }
     let (empty, unknown): (Vec<&String>, Vec<&String>) = missing.iter().partition(|l| relays.knows(l));
     let mut why = Vec::new();
     if !empty.is_empty() {
@@ -984,18 +977,27 @@ fn missing_line(relays: &Relays, missing: &[String], kept: &[String]) -> String 
 /// The line about the countries with no relay, `missing`, that goes in the log,
 /// if any: only one that differs from the last one logged, which `last` keeps,
 /// so that a country whose relays Mullvad deactivated and then removed is
-/// logged again with the new reason. Once none is missing, the line says that
-/// each has a relay again, but only if one was missing before, so that a start
-/// with all of them there is quiet.
-fn missing_news(last: &mut Option<String>, relays: &Relays, missing: &[String], kept: &[String]) -> Option<String> {
+/// logged again with the new reason. `last` also keeps the countries that line
+/// named, so that once none is missing, the line names those that have a relay
+/// again, and only if one was missing before, so that a start with all of them
+/// there is quiet.
+fn missing_news(
+    last: &mut Option<(String, Vec<String>)>,
+    relays: &Relays,
+    missing: &[String],
+    kept: &[String],
+) -> Option<String> {
     if missing.is_empty() {
-        return last.take().map(|_| missing_line(relays, missing, kept));
+        return last.take().map(|(_, back)| match back.as_slice() {
+            [one] => format!("{one} has a relay again"),
+            _ => format!("each of {} has a relay again", back.join(", ")),
+        });
     }
     let line = missing_line(relays, missing, kept);
-    if last.as_deref() == Some(line.as_str()) {
+    if last.as_ref().is_some_and(|(logged, _)| *logged == line) {
         return None;
     }
-    *last = Some(line.clone());
+    *last = Some((line.clone(), missing.to_vec()));
     Some(line)
 }
 
@@ -1053,9 +1055,9 @@ struct Watch<'a> {
     /// set in Mullvad.
     countries: Vec<String>,
     /// The last line about countries of `countries` with no relay that went in
-    /// the log, as `missing_line` gave it, or `None` while each of them has a
-    /// relay. See `missing_news`.
-    missing: Option<String>,
+    /// the log, as `missing_line` gave it, with the countries it named, or
+    /// `None` while each of them has a relay. See `missing_news`.
+    missing: Option<(String, Vec<String>)>,
     /// The relays that `watch` can change to. See `pool`.
     pool: Vec<String>,
     /// The relays of the pool that the last ping that worked covered, and that
@@ -2491,16 +2493,27 @@ mod tests {
             Some("nothing in Mullvad's relay list matches de, so the pool is se")
         );
         assert_eq!(missing_news(&mut logged, &after, &missing, &se_only), None);
-        // And adds one again: Germany is back.
+        // And adds one again: Germany is back, and the log names only Germany,
+        // since Sweden had its relays all along.
         let (relays, name, missing) = pool(&before);
         assert_eq!(relays.len(), 3);
         assert_eq!((name.as_str(), missing.len()), ("se, de", 0));
         assert_eq!(
             missing_news(&mut logged, &before, &missing, &countries).as_deref(),
-            Some("each of se, de has a relay again")
+            Some("de has a relay again")
         );
         assert_eq!(missing_news(&mut logged, &before, &missing, &countries), None);
-        assert_eq!(missing_line(&before, &[], &["de".into()]), "de has a relay again");
+        // When both lost their relays, the log names both once they are back.
+        let mut empty = relays::example();
+        empty.relays.clear();
+        assert_eq!(
+            missing_news(&mut logged, &empty, &countries, &[]).as_deref(),
+            Some("no active relay in se, de for now, so the pool is the location set in Mullvad")
+        );
+        assert_eq!(
+            missing_news(&mut logged, &before, &[], &countries).as_deref(),
+            Some("each of se, de has a relay again")
+        );
     }
 
     #[test]

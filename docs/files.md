@@ -91,7 +91,12 @@ line in the log, while the other countries stay, and it comes back once Mullvad
 lists a relay there again. If every one of them loses its relays, which can
 happen in the middle of a run, the pool falls back to the location set in
 Mullvad, which is every country when Mullvad is set to any location, until one
-of yours has a relay again. `ui` reads the file the same way each time it's
+of yours has a relay again. The countries an earlier `scan` remembered drop out
+and come back the same way, though without a line in the log, but since they
+are the location set in Mullvad, there's nothing to fall back to when all of
+them lose their relays, so `watch` has no pool and says so in the log, and
+until one of them has a relay again it tests only the relay Mullvad is on, if
+that relay is still in the list. `ui` reads the file the same way each time it's
 asked for `/data.json`, so the cities on the history page, and the countries
 and pool in the menu bar app, follow along. If the file can't
 be read at that moment, for example because Mullvad is halfway through writing
