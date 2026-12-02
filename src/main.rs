@@ -1140,7 +1140,8 @@ impl<'r> Watch<'r> {
     /// network is not stable.
     fn pool_or_none(&mut self, current: Option<&str>) -> bool {
         let refreshed = self.refresh_pool(current);
-        // As in `step`, which stops before its scan without such a relay.
+        // The same check as the `let Some(current)` in `step`: with no pool and
+        // no such relay, `step` tests nothing.
         let tested = current.is_some_and(|h| self.relays.get(h).is_some());
         let key = refreshed
             .as_ref()

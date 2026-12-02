@@ -21,23 +21,27 @@ against its row in the table of the test
 When you check the program against a new version of Mullvad, add its output as
 a new file with a row of its own in that table, even if nothing changed, and
 keep the old ones, since anyone who hasn't updated Mullvad yet still has the
-old format. So that a new version doesn't slip by, `tests/container.sh` and the
-`scan` and `watch` parts of `tests/macos.sh` fail when there is no fixture for
-the installed version, and the container test prints the output of `mullvad
-relay get` to start one from. The container has the Mullvad stable that was
-current when its image was built, since `docker build` reuses the cached image
-(build it again with `docker build --no-cache -t vpn-test container` to get the
-latest), while the Mullvad app on macOS updates itself, so the macOS check is
-the one most likely to meet a new version first. Both checks only look for the
-file, not at what it says, because the output depends on the relay settings it
-was taken with.
+old format.
+
+So that a new version doesn't slip by, `tests/container.sh` and the `scan` and
+`watch` parts of `tests/macos.sh` fail when there is no fixture for the
+installed version. The container test looks for it before its steps and, when
+it's missing, prints the output of `mullvad relay get` there to start one from,
+so that the output is in the log even if the new format makes a step fail, and
+when all the steps pass it still fails at the end. The container has the stable release of Mullvad that
+was current when the image was built, since `docker build` reuses the cached
+image (build it again with `docker build --no-cache -t vpn-test container` to
+get the latest), while the Mullvad app on macOS updates itself, so the macOS
+check is the one most likely to meet a new version first. Both checks only
+look for the file, not at what it says, because the output depends on the
+relay settings it was taken with.
 
 If the program can't read the output when it runs, `scan` stops with an error
 that names the installed Mullvad version and says the format may have changed,
 while `watch` logs that error once and then tests only the current relay until
-it can read the output again. If Mullvad is neither connected to nor set to a
-relay that the program knows, `watch` tests nothing at all and doesn't start a
-scan either.
+it can read the output again, and if Mullvad is then neither connected to nor
+set to a relay that the program knows, it tests nothing at all and doesn't
+start a scan either.
 
 ### `tests/macos.sh`
 
