@@ -2,6 +2,7 @@
 //!
 //! The server listens on 127.0.0.1, so no other computer can read the history.
 //! It has two addresses: `/` is the page, `/data.json` is the data of the page.
+//! `/data.json?since=<Unix time>` has only the recent events: see `recent`.
 
 use crate::relays::Relays;
 use crate::{mullvad, store, Res};
@@ -72,7 +73,9 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 /// site first asks with `OPTIONS`, which gets no reply. The page and the menu
 /// bar app send it. A request for data.json that passes the other checks but
 /// lacks it, as an old script with curl or the address typed in a tab, gets
-/// `400` and a line that names the header. That runs nothing either.
+/// `400` and a line that names the header, and runs nothing either. A request
+/// that passes them all but has a `since` that is not a Unix time also gets
+/// `400`, with `BAD_SINCE`, and runs nothing.
 ///
 /// A head that is too long, too slow or cut short also gets no reply, and a
 /// write of the reply gives up after `HEAD_TIME`.
@@ -89,7 +92,10 @@ fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::
     let (status, kind, body) = if allowed(&head, port) {
         match path(&head) {
             "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
-            "/data.json" => ("200 OK", "application/json", data(relays, countries).to_string()),
+            "/data.json" => match since(&head) {
+                Ok(since) => ("200 OK", "application/json", data(relays, countries, since).to_string()),
+                Err(()) => ("400 Bad Request", "text/plain", BAD_SINCE.to_owned()),
+            },
             _ => ("404 Not Found", "text/plain", "not found".to_owned()),
         }
     } else if lacks_header(&head, port) {
@@ -148,15 +154,38 @@ fn read_head(stream: &mut impl Read) -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
+/// The target of the request line, as `/data.json?since=1767225600`.
+fn target(head: &str) -> &str {
+    let line = head.split("\r\n").next().unwrap_or("");
+    line.split_whitespace().nth(1).unwrap_or("/")
+}
+
 /// The path of the request line, without the query.
 fn path(head: &str) -> &str {
-    let line = head.split("\r\n").next().unwrap_or("");
-    let target = line.split_whitespace().nth(1).unwrap_or("/");
-    target.split('?').next().unwrap_or("/")
+    target(head).split('?').next().unwrap_or("/")
 }
 
 /// The reply to a request for data.json without the header of the page.
 const NEEDS_HEADER: &str = "send the header X-Relay-Picker: 1\n";
+
+/// The reply to a request for data.json with a bad `since`.
+const BAD_SINCE: &str = "since is a Unix time in seconds, such as since=1767225600\n";
+
+/// The `since` of the query, as in `/data.json?since=1767225600`: only the
+/// events from that Unix time on (see `recent`). `Ok(None)` if the query has
+/// none, and `Err(())` if it is not a whole number of seconds that fits in a
+/// u64, or is there more than once.
+fn since(head: &str) -> Result<Option<u64>, ()> {
+    let query = target(head).split_once('?').map_or("", |(_, q)| q);
+    let mut values = query.split('&').filter_map(|pair| pair.strip_prefix("since="));
+    match (values.next(), values.next()) {
+        (None, _) => Ok(None),
+        (Some(v), None) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+            v.parse().map(Some).map_err(|_| ())
+        }
+        _ => Err(()),
+    }
+}
 
 /// True if the request gets a reply: see `answer`.
 fn allowed(head: &str, port: u16) -> bool {
@@ -250,18 +279,50 @@ fn lines(file: &str) -> Vec<Value> {
     text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-fn data(relays: &Relays, pool_countries: &[String]) -> Value {
-    let connected = mullvad::connected_relay().ok().flatten();
-    let selected = mullvad::selected_relay().ok().flatten();
-    let samples = lines("samples.jsonl");
-    let events = lines("events.jsonl");
-    // The city of each relay that is in the history.
+/// The events from the Unix time `since` on, in the order of the file. Two
+/// older events stay, as the menu bar app shows them: the newest relay change,
+/// and the newest small test of the `connected` relay. All of them if `since`
+/// is `None`.
+fn recent(events: Vec<Value>, since: Option<u64>, connected: Option<&str>) -> Vec<Value> {
+    let Some(since) = since else {
+        return events;
+    };
+    let small = |e: &Value| matches!(e["kind"].as_str(), Some("light" | "no_answer"));
+    let change = events.iter().rposition(|e| e["kind"] == "change");
+    let newest_small = connected.and_then(|relay| events.iter().rposition(|e| small(e) && e["relay"] == relay));
+    events
+        .into_iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            e["at"].as_u64().is_some_and(|at| at >= since) || Some(*i) == change || Some(*i) == newest_small
+        })
+        .map(|(_, e)| e)
+        .collect()
+}
+
+/// The city of each relay that the rows name, one entry for each relay, so the
+/// reply stays small even with the whole history.
+fn cities<'a>(relays: &Relays, rows: impl Iterator<Item = &'a Value>) -> serde_json::Map<String, Value> {
     let mut cities = serde_json::Map::new();
-    for row in samples.iter().chain(&events) {
+    for row in rows {
         if let Some(relay) = row["relay"].as_str() {
             cities.entry(relay).or_insert_with(|| json!(relays.city(relay)));
         }
     }
+    cities
+}
+
+fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value {
+    let connected = mullvad::connected_relay().ok().flatten();
+    let selected = mullvad::selected_relay().ok().flatten();
+    // All the full tests, whatever `since` is, since the ranking in the menu bar
+    // app needs them until #34 moves it into Rust. They grow by about 30 a day.
+    let samples = lines("samples.jsonl");
+    let all = lines("events.jsonl");
+    // The cities come from the whole history, not only from the events after
+    // `since`, so that a relay the page or the menu still shows keeps its city.
+    let cities = cities(relays, samples.iter().chain(&all));
+    let events = recent(all, since, connected.as_deref());
     // The menu bar app lists these, so the user can add countries to the pool.
     let countries: Vec<Value> = relays
         .countries()
@@ -496,6 +557,76 @@ mod tests {
     }
 
     #[test]
+    fn since_is_a_unix_time_in_the_query() {
+        let since_of = |target: &str| since(&format!("GET {target} HTTP/1.1\r\nHost: x"));
+        assert_eq!(since_of("/data.json"), Ok(None));
+        assert_eq!(since_of("/data.json?t=1"), Ok(None));
+        assert_eq!(since_of("/data.json?since=1767225600"), Ok(Some(1767225600)));
+        assert_eq!(since_of("/data.json?t=1&since=0"), Ok(Some(0)));
+        // Only the request line has the query, not the headers after it.
+        assert_eq!(since("GET /data.json HTTP/1.1\r\nX: ?since=5"), Ok(None));
+        for bad in ["", "-5", "+5", "1.5", "5x", " 5", "99999999999999999999", "5&since=6"] {
+            assert_eq!(since_of(&format!("/data.json?since={bad}")), Err(()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn recent_keeps_the_events_since_and_what_the_menu_shows() {
+        let events: Vec<Value> = [
+            r#"{"at":10,"relay":"a","kind":"change","from":"z","by":"watch"}"#,
+            r#"{"at":20,"relay":"a","kind":"light","ms":5}"#,
+            r#"{"at":30,"relay":"b","kind":"change","from":"a","by":"watch"}"#,
+            r#"{"at":40,"relay":"b","kind":"no_answer"}"#,
+            r#"{"at":50,"relay":"c","kind":"refused","score":1,"current":"b","current_score":2}"#,
+            r#"{"at":60,"relay":"c","kind":"light","ms":7}"#,
+            r#"{"at":70,"relay":"b","kind":"light","ms":6}"#,
+        ]
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+        let at = |kept: Vec<Value>| kept.iter().map(|e| e["at"].as_u64().unwrap()).collect::<Vec<_>>();
+
+        // No since: all of them, as before.
+        assert_eq!(
+            at(recent(events.clone(), None, Some("b"))),
+            [10, 20, 30, 40, 50, 60, 70]
+        );
+        // From 50 on, with the newest change (30), in the order of the file.
+        assert_eq!(at(recent(events.clone(), Some(50), Some("b"))), [30, 50, 60, 70]);
+        assert_eq!(at(recent(events.clone(), Some(0), None)), [10, 20, 30, 40, 50, 60, 70]);
+        // Nothing that recent: the newest change, and the newest small test of
+        // the connected relay, with or without a handshake.
+        assert_eq!(at(recent(events.clone(), Some(80), Some("b"))), [30, 70]);
+        assert_eq!(at(recent(events[..6].to_vec(), Some(80), Some("b"))), [30, 40]);
+        assert_eq!(at(recent(events.clone(), Some(80), Some("a"))), [20, 30]);
+        // Mullvad is not connected: only the newest change.
+        assert_eq!(at(recent(events.clone(), Some(80), None)), [30]);
+        // A relay with no small test, and a history with no change.
+        assert_eq!(
+            at(recent(events[1..2].to_vec(), Some(80), Some("x"))),
+            Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn cities_come_from_all_the_rows() {
+        let rows: Vec<Value> = [
+            json!({"at": 10, "relay": "de-fra-wg-001", "kind": "change"}),
+            json!({"at": 20, "relay": "se-got-wg-001", "kind": "light", "ms": 5}),
+            json!({"at": 30, "relay": "se-got-wg-001", "kind": "light", "ms": 6}),
+            json!({"at": 40, "relay": "direct", "dns_ms": 1}),
+            json!({"at": 50, "kind": "error"}),
+        ]
+        .into();
+        let cities = cities(&crate::relays::example(), rows.iter());
+        // Each relay that a row names gets its city once, and a row with no relay adds nothing.
+        assert_eq!(
+            Value::Object(cities),
+            json!({"de-fra-wg-001": "Frankfurt", "se-got-wg-001": "Gothenburg", "direct": "-"})
+        );
+    }
+
+    #[test]
     fn timed_gives_up_at_the_deadline() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -626,5 +757,15 @@ mod tests {
         // Without the header from another site: still not one byte.
         let request = format!("GET /data.json HTTP/1.1\r\n{host}Sec-Fetch-Site: cross-site\r\n\r\n");
         assert!(ask(port, &request).is_empty());
+    }
+
+    #[test]
+    fn server_refuses_a_bad_since() {
+        let port = start();
+        let host = format!("Host: 127.0.0.1:{port}\r\nX-Relay-Picker: 1\r\n");
+        let request = format!("GET /data.json?since=yesterday HTTP/1.1\r\n{host}\r\n");
+        let reply = String::from_utf8(ask(port, &request)).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{reply}");
+        assert!(reply.ends_with(&format!("\r\n\r\n{BAD_SINCE}")));
     }
 }

@@ -146,7 +146,8 @@ ul.events .kind { display: inline-flex; align-items: center; gap: 6px; }
 const theme = new URLSearchParams(location.search).get("theme");
 if (theme === "dark" || theme === "light") document.documentElement.dataset.theme = theme;
 const RANGES = [["1 h", 3600], ["6 h", 21600], ["24 h", 86400], ["7 d", 604800], ["All", 0]];
-const state = { data: null, range: 0, relay: null };
+/* dataRange is the range that the data was asked for, 0 for "All". */
+const state = { data: null, range: 0, dataRange: 0, relay: null };
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const svg = (tag, attrs) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
@@ -162,9 +163,15 @@ const stamp = t => new Date(t * 1000).toLocaleDateString("en", { month: "short",
 const ago = t => { const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"; };
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
+/* The range that the page shows: the picked one if the data covers it, or else the
+   range the data was asked for, so that a wider range keeps the old view until its
+   reply comes, and keeps it if the request fails, rather than show the counts of a
+   narrower range under it. */
+const shown = () => state.range && (!state.dataRange || state.range <= state.dataRange) ? state.range : state.dataRange;
+
 function inRange(rows) {
-  if (!state.range) return rows;
-  const from = Date.now() / 1000 - state.range;
+  if (!shown()) return rows;
+  const from = Date.now() / 1000 - shown();
   return rows.filter(r => r.at >= from);
 }
 
@@ -330,24 +337,28 @@ function render() {
   const tests = inRange(d.samples).filter(s => Number.isFinite(s.dns_ms) && Number.isFinite(s.loaded_ms));
   const samples = tests.filter(s => !failed(s));
   const events = inRange(d.events);
-  const relays = [...new Set(d.samples.concat(d.events).map(r => r.relay))].filter(r => r !== "direct").sort();
-  if (!state.relay || !relays.includes(state.relay)) state.relay = relays.includes(current) ? current : relays[0] || null;
+  /* The selected relay stays in the list even when the events of a narrower range
+     no longer name it, so the picker keeps it rather than reset it to the current relay. */
+  const relays = [...new Set(d.samples.concat(d.events).map(r => r.relay).concat(state.relay || []))].filter(r => r !== "direct").sort();
+  if (!state.relay) state.relay = relays.includes(current) ? current : relays[0] || null;
   const city = r => (d.cities[r] && d.cities[r] !== "-") ? d.cities[r] : "";
 
   /* The filter row. It scopes all that is below it. */
   const picker = $("relay"); picker.replaceChildren();
   for (const r of relays) { const o = el("option", null, r + (city(r) ? " - " + city(r) : "") + (r === current ? " (current)" : "")); o.value = r; o.selected = r === state.relay; picker.append(o); }
   const segs = $("range"); segs.replaceChildren();
-  for (const [name, secs] of RANGES) { const b = el("button", "seg", name); b.type = "button"; b.setAttribute("aria-pressed", String(state.range === secs)); b.onclick = () => { state.range = secs; render(); }; segs.append(b); }
+  /* The data has only the events of the range it was asked for, so a new range asks
+     again, and the selected relay stays picked when the new reply does not name it. */
+  for (const [name, secs] of RANGES) { const b = el("button", "seg", name); b.type = "button"; b.setAttribute("aria-pressed", String(state.range === secs)); b.onclick = () => { state.range = secs; render(); load(); }; segs.append(b); }
 
   /* A series keeps its color: blue is the selected relay, orange is the current relay. */
   const other = current && current !== state.relay ? current : null;
   const mk = (rows, value) => [{ name: state.relay, color: css("--series-1"), points: rows.filter(r => r.relay === state.relay).map(value) }]
     .concat(other ? [{ name: other + " (current)", color: css("--series-2"), points: rows.filter(r => r.relay === other).map(value) }] : []);
-  lineChart($("chart-score"), $("legend-score"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : score(s) })), "ms", state.range, "failed test");
-  lineChart($("chart-down"), $("legend-down"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : s.down_mbps })), "Mbps", state.range, "failed test");
+  lineChart($("chart-score"), $("legend-score"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : score(s) })), "ms", shown(), "failed test");
+  lineChart($("chart-down"), $("legend-down"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : s.down_mbps })), "Mbps", shown(), "failed test");
   const small = events.filter(e => e.kind === "light" || e.kind === "no_answer");
-  lineChart($("chart-light"), $("legend-light"), mk(small, e => ({ t: e.at, v: e.kind === "light" ? e.ms : null })), "ms", state.range, "no handshake");
+  lineChart($("chart-light"), $("legend-light"), mk(small, e => ({ t: e.at, v: e.kind === "light" ? e.ms : null })), "ms", shown(), "no handshake");
 
   /* The summary. */
   const tiles = $("tiles"); tiles.replaceChildren();
@@ -400,15 +411,22 @@ function render() {
     li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
   }
   const directTests = d.samples.filter(x => x.relay === "direct").length;
-  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and " + d.events.length + " events. Updated " + clock(Date.now() / 1000) + ".";
+  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and" + (shown() ? ", in this time range, " : " ") + events.length + " events. Updated " + clock(Date.now() / 1000) + ".";
 }
 
+/* The server sends the events from the start of the range, or all of them for "All",
+   plus the newest relay change and small test, which `inRange` leaves out. A reply,
+   or a failure, for a range that is no longer picked is dropped. */
 async function load() {
+  const range = state.range;
+  const query = range ? "?since=" + Math.floor(Date.now() / 1000 - range) : "";
   try {
-    const reply = await fetch("data.json", { cache: "no-store", headers: { "X-Relay-Picker": "1" } });
-    state.data = await reply.json(); render();
+    const reply = await fetch("data.json" + query, { cache: "no-store", headers: { "X-Relay-Picker": "1" } });
+    const data = await reply.json();
+    if (range !== state.range) return;
+    state.data = data; state.dataRange = range; render();
   } catch (e) {
-    $("updated").textContent = "Cannot read the history: the mullvad-relay-picker ui program does not answer.";
+    if (range === state.range) $("updated").textContent = "Cannot read the history: the mullvad-relay-picker ui program does not answer.";
   }
 }
 $("relay").onchange = ev => { state.relay = ev.target.value; render(); };
