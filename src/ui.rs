@@ -300,20 +300,29 @@ fn recent(events: Vec<Value>, since: Option<u64>, connected: Option<&str>) -> Ve
         .collect()
 }
 
+/// The city of each relay that the rows name, one entry for each relay, so the
+/// reply stays small even with the whole history.
+fn cities<'a>(relays: &Relays, rows: impl Iterator<Item = &'a Value>) -> serde_json::Map<String, Value> {
+    let mut cities = serde_json::Map::new();
+    for row in rows {
+        if let Some(relay) = row["relay"].as_str() {
+            cities.entry(relay).or_insert_with(|| json!(relays.city(relay)));
+        }
+    }
+    cities
+}
+
 fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value {
     let connected = mullvad::connected_relay().ok().flatten();
     let selected = mullvad::selected_relay().ok().flatten();
     // All the full tests, whatever `since` is, since the ranking in the menu bar
     // app needs them until #34 moves it into Rust. They grow by about 30 a day.
     let samples = lines("samples.jsonl");
-    let events = recent(lines("events.jsonl"), since, connected.as_deref());
-    // The city of each relay that is in the history.
-    let mut cities = serde_json::Map::new();
-    for row in samples.iter().chain(&events) {
-        if let Some(relay) = row["relay"].as_str() {
-            cities.entry(relay).or_insert_with(|| json!(relays.city(relay)));
-        }
-    }
+    let all = lines("events.jsonl");
+    // The cities come from the whole history, not only from the events after
+    // `since`, so that a relay the page or the menu still shows keeps its city.
+    let cities = cities(relays, samples.iter().chain(&all));
+    let events = recent(all, since, connected.as_deref());
     // The menu bar app lists these, so the user can add countries to the pool.
     let countries: Vec<Value> = relays
         .countries()
@@ -596,6 +605,24 @@ mod tests {
         assert_eq!(
             at(recent(events[1..2].to_vec(), Some(80), Some("x"))),
             Vec::<u64>::new()
+        );
+    }
+
+    #[test]
+    fn cities_come_from_all_the_rows() {
+        let rows: Vec<Value> = [
+            json!({"at": 10, "relay": "de-fra-wg-001", "kind": "change"}),
+            json!({"at": 20, "relay": "se-got-wg-001", "kind": "light", "ms": 5}),
+            json!({"at": 30, "relay": "se-got-wg-001", "kind": "light", "ms": 6}),
+            json!({"at": 40, "relay": "direct", "dns_ms": 1}),
+            json!({"at": 50, "kind": "error"}),
+        ]
+        .into();
+        let cities = cities(&crate::relays::example(), rows.iter());
+        // Each relay that a row names gets its city once, and a row with no relay adds nothing.
+        assert_eq!(
+            Value::Object(cities),
+            json!({"de-fra-wg-001": "Frankfurt", "se-got-wg-001": "Gothenburg", "direct": "-"})
         );
     }
 

@@ -72,8 +72,8 @@ curl -H 'X-Relay-Picker: 1' http://127.0.0.1:8765/data.json
 That gives the whole history. Add `?since=` and a Unix time, as in
 `data.json?since=1767225600`, and you get only the small tests, relay changes
 and refused relays from that time on, plus the newest relay change and the
-newest small test of the connected relay however old they are, since the menu
-bar app always shows those, while the full tests are always all there. A
+connected relay's newest small test however old they are, since the menu bar
+app always shows those. The full tests all come whatever `since` is, and a
 `since` that isn't a Unix time gets `400`. The page asks for the time range
 you pick, and the menu bar app for the last 2 hours.
 
