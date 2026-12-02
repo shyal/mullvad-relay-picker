@@ -124,8 +124,9 @@ lands in the new file instead of being lost with the old one. Rolling up a
 file that's already rolled up changes nothing.
 
 To avoid reading the whole history over and over, `watch` reads both files
-when it starts and again right after a roll-up that changed `events.jsonl`,
-and in between it only reads the lines added since. When a file has been
+when it starts, just after its first roll-up, and again right after a later
+roll-up that changed `events.jsonl`, and in between it only reads the lines
+added since. When a file has been
 replaced, as after a roll-up, or shortened, or changed at the end it had when
 the program last read it, the program notices and reads the whole file again.
 The history page and `/data.json` still read both files on each request.

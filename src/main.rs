@@ -904,6 +904,10 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
     if dry_run && mullvad::connected_relay()?.or(mullvad::selected_relay()?).is_none() {
         return Err("with --dry-run, select a relay first: mullvad relay set location <relay>".into());
     }
+    // The roll-up comes first, so the start reads events.jsonl at most twice:
+    // for the roll-up and then once here, and the first step does not roll up again.
+    let mut rolled_up = None;
+    roll_up(&mut rolled_up);
     store::load();
     let mut results: HashMap<String, f64> = store::latest()
         .into_iter()
@@ -934,9 +938,11 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
         no_pool: None,
         waiting: None,
     };
-    let mut rolled_up = None;
     loop {
-        roll_up(&mut rolled_up);
+        if roll_up(&mut rolled_up) {
+            // The file is a new one now: read it here rather than at a later step.
+            store::load();
+        }
         // An error, for example no internet, does not stop the loop.
         if let Err(e) = watch.step() {
             log(format!("error: {e}"));
@@ -946,26 +952,28 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
     }
 }
 
-/// Roll up the old small tests of the history (see `store::roll_up`) at the
-/// first step of `watch`, and then at the first step of each new UTC day, which
-/// `done` keeps. After a roll-up that changed the file, the history is read
-/// again at once (see `store::load`). The day comes from the clock, not from the time `watch` has
+/// Roll up the old small tests of the history (see `store::roll_up`) when
+/// `watch` starts, and then at the first step of each new UTC day, which `done`
+/// keeps. True if the roll-up changed the file, which the caller then reads
+/// again (see `store::load`). The day comes from the clock, not from the time `watch` has
 /// run, since a computer asleep for the night stops the second but not the first.
-fn roll_up(done: &mut Option<u64>) {
+fn roll_up(done: &mut Option<u64>) -> bool {
     if !due(done, store::now()) {
-        return;
+        return false;
     }
     match store::roll_up() {
-        Ok(0) => {}
+        Ok(0) => false,
         Ok(count) => {
             log(format!(
                 "{count} small tests older than {} days are now one line for each relay and day",
                 store::KEEP_DAYS
             ));
-            // The file is a new one now: read it here rather than at a later step.
-            store::load();
+            true
         }
-        Err(e) => log(format!("cannot roll up the old small tests: {e}")),
+        Err(e) => {
+            log(format!("cannot roll up the old small tests: {e}"));
+            false
+        }
     }
 }
 
@@ -1834,10 +1842,10 @@ mod tests {
     }
 
     #[test]
-    fn the_roll_up_is_due_at_the_first_step_and_then_once_a_day() {
+    fn the_roll_up_is_due_at_the_start_and_then_once_a_day() {
         let day = 86400;
         let mut done = None;
-        // The first step, late in a day.
+        // The start, late in a day.
         assert!(due(&mut done, 20 * day + day - 1));
         assert_eq!(done, Some(20));
         // Later steps that day.
