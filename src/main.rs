@@ -638,12 +638,9 @@ fn pool_from<'a>(
             "all countries: Mullvad is set to any location".to_owned(),
         ),
         Location::Chosen(chosen) => (&chosen[..], format!("{}, given to scan", chosen.join(", "))),
-        Location::Unknown(location) => {
-            return Err(format!(
-                "the location \"{location}\" of Mullvad is not known here: give the countries with --countries"
-            )
-            .into())
-        }
+        // A custom list, or a format of `mullvad relay get` that this program
+        // can't read: the error names the Mullvad version for the second case.
+        Location::Unknown(location) => return Err(mullvad::Unreadable::Location(location.clone()).into()),
     };
     let pool: Vec<&Relay> = relays
         .matching(filters)?
@@ -999,10 +996,10 @@ struct Watch<'a> {
     left_alone: Option<String>,
     /// The small tests with no handshake since the last one with a handshake. See `SILENT_HINT`.
     silent: usize,
-    /// The error of the pool, while there is none, as the log has it. The same
-    /// error at the next step is not logged again, so that, for example, an
-    /// output of `mullvad relay get` that cannot be read after a Mullvad update
-    /// is in the log once, not every two minutes.
+    /// The last pool error written to the log (see `mullvad::error_key`), so
+    /// that the same error isn't logged again at every step, for example when
+    /// the output of `mullvad relay get` can't be read after a Mullvad update.
+    /// It is cleared once the pool can be read again.
     no_pool: Option<String>,
 }
 
@@ -1035,6 +1032,16 @@ fn ping_due(since_ping: Option<Duration>, since_unstable: Option<Duration>) -> D
     }
 }
 
+/// Whether a pool error goes in the log: only if it differs from the last one
+/// logged, which `last` keeps. `error`: the error of this step (see
+/// `mullvad::error_key`), or `None` once the pool can be read, which clears
+/// `last` so that the next error is logged again.
+fn is_new_error(last: &mut Option<String>, error: Option<String>) -> bool {
+    let new = error.is_some() && *last != error;
+    *last = error;
+    new
+}
+
 impl<'r> Watch<'r> {
     /// One test, and a change of relay if the test finds a better one.
     fn step(&mut self) -> Res<()> {
@@ -1052,7 +1059,8 @@ impl<'r> Watch<'r> {
         }
 
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
-            // With no pool, a scan stops with the error that is in the log already.
+            // Without a pool there is nothing to scan, and a scan would only stop
+            // with the error that the log already has.
             if self.no_pool.is_some() {
                 return Ok(());
             }
@@ -1116,26 +1124,30 @@ impl<'r> Watch<'r> {
     /// `refresh_pool`, or with no pool, an empty one. Returns false if the
     /// network is not stable.
     fn pool_or_none(&mut self, current: Option<&str>) -> bool {
-        match self.refresh_pool(current) {
-            Ok(stable) => {
-                self.no_pool = None;
-                stable
-            }
-            Err(e) => {
-                // For example Mullvad is set to a custom list. The old pool can be
-                // one the user no longer wants: test the current relay only.
-                let e = e.to_string();
-                if self.no_pool.as_ref() != Some(&e) {
-                    log(format!("no pool ({e}): the current relay only is tested"));
-                }
-                self.no_pool = Some(e);
-                self.pool.clear();
-                self.pinged.clear();
-                self.ping_order.clear();
-                self.pinged_at = None;
-                true
-            }
+        let refreshed = self.refresh_pool(current);
+        let key = refreshed.as_ref().err().map(|e| mullvad::error_key(e.as_ref()));
+        let new = is_new_error(&mut self.no_pool, key);
+        let e = match refreshed {
+            Ok(stable) => return stable,
+            Err(e) => e,
+        };
+        // With a relay selected, that relay alone is tested; without one,
+        // `step` stops before its scan.
+        if new {
+            let then = if current.is_some() {
+                "the current relay only is tested"
+            } else {
+                "no relay is tested until there is one"
+            };
+            log(format!("no pool ({e}): {then}"));
         }
+        // For example Mullvad is set to a custom list. The old pool can be one
+        // the user no longer wants, so it goes.
+        self.pool.clear();
+        self.pinged.clear();
+        self.ping_order.clear();
+        self.pinged_at = None;
+        true
     }
 
     /// Read the pool again: the user can change the settings of Mullvad at any
@@ -1480,6 +1492,20 @@ mod tests {
         // No relay left: an error, not an empty pool.
         let none = constraints(Some("de"), None, Some(true));
         assert!(pool_names(&[], &none).is_err());
+    }
+
+    #[test]
+    fn the_same_pool_error_is_logged_once() {
+        let mut last = None;
+        let a = || Some("a".to_owned());
+        assert!(is_new_error(&mut last, a()));
+        assert!(!is_new_error(&mut last, a()));
+        // The pool can be read again: the next error is new.
+        assert!(!is_new_error(&mut last, None));
+        assert_eq!(last, None);
+        assert!(is_new_error(&mut last, a()));
+        assert!(is_new_error(&mut last, Some("b".into())));
+        assert!(!is_new_error(&mut last, Some("b".into())));
     }
 
     #[test]

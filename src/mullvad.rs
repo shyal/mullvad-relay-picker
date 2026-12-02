@@ -116,7 +116,7 @@ pub fn select(hostname: &str, chosen: &[String]) -> Res<()> {
             Some(location)
         }
         Err(e) => {
-            eprintln!("cannot read the location setting of Mullvad: {e}");
+            eprintln!("the location setting of Mullvad is not saved: {e}");
             None
         }
     };
@@ -229,20 +229,70 @@ fn setting<'a>(relay_get: &'a str, name: &str) -> Res<&'a str> {
 }
 
 /// The error for a `mullvad relay get` that this program cannot read, with the
-/// reason. Its output is text for people, with no JSON form (as of mullvad-cli
-/// 2026.5), so a new version of Mullvad can change it. The tests read the
-/// output of each version that this program was checked against: see
-/// tests/fixtures/mullvad-relay-get.
-fn unreadable(reason: &dyn std::fmt::Display) -> String {
-    let version = run(&["--version"])
-        .map(|v| v.trim().to_owned())
-        .unwrap_or_else(|e| format!("this version of Mullvad ({e})"));
-    cannot_read(reason, &version)
+/// reason. Its output is text for people, with no JSON form, so a new version of
+/// Mullvad can change it. The tests read the output of each version that this
+/// program was checked against: see tests/fixtures/mullvad-relay-get.
+fn unreadable(reason: &dyn std::fmt::Display) -> Box<dyn std::error::Error> {
+    Box::new(Unreadable::Output(reason.to_string()))
 }
 
-/// `version`: for example "mullvad-cli 2026.5", from `mullvad --version`.
-fn cannot_read(reason: &dyn std::fmt::Display, version: &str) -> String {
-    format!("cannot read the output of mullvad relay get ({reason}): its format may have changed in {version}")
+/// An error that names the installed version of Mullvad, since the output of
+/// `mullvad relay get` may have changed in it. The version is looked up only
+/// when the message is shown, so a caller that drops the error, like the menu
+/// bar's `data.json` every minute, never runs `mullvad --version`, and `watch`
+/// compares errors with `error_key`.
+#[derive(Debug)]
+pub enum Unreadable {
+    /// The output cannot be read, for this reason.
+    Output(String),
+    /// A location setting in none of the forms this program knows, which is
+    /// either a custom list or a new format.
+    Location(String),
+}
+
+impl Unreadable {
+    /// `version`: for example "mullvad-cli 2026.5", from `mullvad --version`, or
+    /// `None` if that failed.
+    fn message(&self, version: Option<&str>) -> String {
+        let version = version.unwrap_or("the installed version of Mullvad");
+        match self {
+            Unreadable::Output(reason) => format!(
+                "cannot read the output of mullvad relay get ({reason}): its format may have changed in {version}"
+            ),
+            Unreadable::Location(location) => format!(
+                "the location \"{location}\" of Mullvad is not known here (a custom list, or a format of mullvad \
+                 relay get that may have changed in {version}): give the countries with --countries"
+            ),
+        }
+    }
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message(version().as_deref()))
+    }
+}
+
+impl std::error::Error for Unreadable {}
+
+/// The output of `mullvad --version`, for example "mullvad-cli 2026.5", or
+/// `None` if it fails. It isn't kept, because a `watch` that runs for days can
+/// outlive an update of Mullvad.
+fn version() -> Option<String> {
+    run(&["--version"])
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// The error as text, but without running `mullvad --version` for an
+/// `Unreadable`, so that `watch` can tell whether an error is the same as the
+/// last one at every step without running it each time.
+pub fn error_key(e: &(dyn std::error::Error + 'static)) -> String {
+    match e.downcast_ref::<Unreadable>() {
+        Some(unreadable) => unreadable.message(None),
+        None => e.to_string(),
+    }
 }
 
 pub fn account() -> Res<String> {
@@ -314,7 +364,8 @@ pub enum Location {
     Any,
     /// A country, a city in it, or a relay in it.
     Country(String),
-    /// A setting that this program does not read, for example a custom list.
+    /// A setting that this program does not read, for example a custom list,
+    /// or a new format of `mullvad relay get`: see `Unreadable::Location`.
     Unknown(String),
     /// An earlier version of this program set a relay, and the setting from
     /// before that is not known. See `LOST`. The country of that relay.
@@ -342,7 +393,7 @@ pub fn constraints() -> Res<Constraints> {
         }
         saved = Some(entry);
     }
-    Ok(parse_constraints(&relay_get, saved.as_ref()).map_err(|e| unreadable(&e))?)
+    parse_constraints(&relay_get, saved.as_ref()).map_err(|e| unreadable(&e))
 }
 
 /// A stop between the two writes of `select` leaves the relay from before the
@@ -565,43 +616,72 @@ mod tests {
 
     #[test]
     fn every_checked_version_of_relay_get_can_be_read() {
-        // One file for each version of Mullvad, named after `mullvad --version`.
-        // A new format gets a file of its own, and the old ones stay.
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mullvad-relay-get");
-        let mut read = 0;
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            let text = std::fs::read_to_string(&path).unwrap();
-            let name = path.display();
-            parse_constraints(&text, None).unwrap_or_else(|e| panic!("{name}: {e}"));
-            let location = setting(&text, "Location:").unwrap();
-            assert_eq!(
-                parse_selected(&text).is_some(),
-                location.contains("hostname "),
-                "{name}"
-            );
-            read += 1;
-        }
-        assert!(read > 0, "no output of mullvad relay get in {}", dir.display());
-        let text = include_str!("../tests/fixtures/mullvad-relay-get/2026.5.txt");
-        assert_eq!(
-            parse_constraints(text, None).unwrap(),
+        // One file for each version of Mullvad, named after `mullvad --version`,
+        // with what the program should read from it in this table. A new format
+        // gets a file and a row of its own, and the old ones stay.
+        let expected = [(
+            "2026.5.txt",
             Constraints {
                 location: Location::Country("ph".into()),
                 providers: None,
-                owned: None
+                owned: None,
+            },
+            Some("ph-mnl-wg-002"),
+        )];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mullvad-relay-get");
+        let mut read = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "txt") {
+                continue;
             }
-        );
-        assert_eq!(parse_selected(text).as_deref(), Some("ph-mnl-wg-002"));
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let Some((_, constraints, selected)) = expected.iter().find(|(file, ..)| *file == name) else {
+                panic!("{name}: add what the program should read from it to the table in this test");
+            };
+            let read_now = parse_constraints(&text, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(
+                !matches!(read_now.location, Location::Unknown(_)),
+                "{name}: the location is not known here"
+            );
+            assert_eq!(&read_now, constraints, "{name}");
+            assert_eq!(parse_selected(&text).as_deref(), *selected, "{name}");
+            read.push(name);
+        }
+        for (file, ..) in &expected {
+            assert!(read.iter().any(|name| name == file), "no {file} in {}", dir.display());
+        }
     }
 
     #[test]
     fn unreadable_relay_get_names_the_mullvad_version() {
         let new_format = "Relay settings\n    Exit location: city mnl, ph\n";
         let e = parse_constraints(new_format, None).unwrap_err();
+        let unreadable = Unreadable::Output(e.to_string());
         assert_eq!(
-            cannot_read(&e, "mullvad-cli 2027.1"),
+            unreadable.message(Some("mullvad-cli 2027.1")),
             "cannot read the output of mullvad relay get (no \"Location:\" line): its format may have changed in mullvad-cli 2027.1"
+        );
+        // `mullvad --version` failed.
+        assert_eq!(
+            unreadable.message(None),
+            "cannot read the output of mullvad relay get (no \"Location:\" line): its format may have changed in the installed version of Mullvad"
+        );
+        let location = Unreadable::Location("Sweden".into()).message(Some("mullvad-cli 2027.1"));
+        assert!(
+            location.contains("may have changed in mullvad-cli 2027.1"),
+            "{location}"
+        );
+        // `watch` compares errors without running `mullvad --version`.
+        let boxed: Box<dyn std::error::Error> = Box::new(Unreadable::Location("Sweden".into()));
+        assert_eq!(
+            error_key(boxed.as_ref()),
+            Unreadable::Location("Sweden".into()).message(None)
+        );
+        assert_eq!(
+            error_key(Box::<dyn std::error::Error>::from("no internet").as_ref()),
+            "no internet"
         );
     }
 
