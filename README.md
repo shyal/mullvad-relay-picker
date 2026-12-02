@@ -131,6 +131,7 @@ Setup makes two changes, and `uninstall --remove-device` undoes both:
 - [How it works](docs/how-it-works.md): how relays are tested, scored and chosen
 - [Files](docs/files.md): where the key and the results are stored, and what each field means
 - [Development](docs/development.md): running the tests, and making a release
+- [Architecture review](docs/architecture-review.md): how the code fits together, with diagrams, and what needs work
 
 ## License
 
