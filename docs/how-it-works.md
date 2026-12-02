@@ -124,9 +124,12 @@ relay that isn't in its list, so connecting only takes Mullvad back to the
 error. Instead, disconnect Mullvad and leave it off until `watch` has picked
 a new relay at its next step (up to `--interval` later, plus the time the
 scan takes), then connect it again: the log says when the scan has set the
-relay and that Mullvad is still off. Off with lockdown mode on blocks the
-scan too, until you turn lockdown mode off (or, when Mullvad picked the
-relay, connect Mullvad), and the log says which.
+relay, and that Mullvad is off if it still is once the scan is done. Off with
+lockdown mode on blocks the scan too, until you turn lockdown mode off (or,
+when Mullvad picked the relay, connect Mullvad), and the log says which. With
+`--dry-run`, though, `watch` never sets a relay, so turning Mullvad off only
+shows what a scan would pick, and the log asks you to select another relay in
+Mullvad instead.
 
 ### When the network seems unstable
 

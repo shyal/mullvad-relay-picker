@@ -1225,8 +1225,11 @@ fn unlisted(
 /// lockdown mode on looks like off to the user but blocks the scan as well, and
 /// it lasts until the user changes something, so the line says what to change;
 /// every other state gives the same line, so that it's logged once while Mullvad
-/// moves between them.
-fn scan_wait_line(selected: Option<&str>, state: &mullvad::State) -> Option<String> {
+/// moves between them. With `dry_run`, a scan only shows a relay and never sets
+/// one, so for `Some` turning Mullvad off would only show what a scan picks, and
+/// the line asks instead for another relay to be selected in Mullvad, while for
+/// `None` it says that a scan shows a relay rather than picking one.
+fn scan_wait_line(dry_run: bool, selected: Option<&str>, state: &mullvad::State) -> Option<String> {
     let mullvad::State::Unsettled(state) = state else {
         return None;
     };
@@ -1237,6 +1240,18 @@ fn scan_wait_line(selected: Option<&str>, state: &mullvad::State) -> Option<Stri
         "Mullvad is not connected".into()
     };
     Some(match selected {
+        Some(hostname) if dry_run => {
+            let off = if locked_down {
+                "turn lockdown mode off"
+            } else {
+                "disconnect it"
+            };
+            format!(
+                "{hostname} is not an active relay in Mullvad's list and {not_connected}: Mullvad can't \
+                 connect to a relay that isn't in its list, and with --dry-run watch doesn't change \
+                 Mullvad, so select another relay in Mullvad, or {off} to see what a scan would pick"
+            )
+        }
         Some(hostname) => {
             let off = if locked_down {
                 "off with lockdown mode off: turn lockdown mode off and leave Mullvad off"
@@ -1255,9 +1270,10 @@ fn scan_wait_line(selected: Option<&str>, state: &mullvad::State) -> Option<Stri
             } else {
                 "off"
             };
+            let scan = if dry_run { "shows" } else { "picks" };
             format!(
                 "no relay is selected and {not_connected}: nothing is tested until Mullvad is connected \
-                 (then its relay is tested) or {off} (then a scan picks one)"
+                 (then its relay is tested) or {off} (then a scan {scan} one)"
             )
         }
     })
@@ -1418,7 +1434,7 @@ impl Watch<'_> {
             }
         }
         let state = mullvad::state()?;
-        if let Some(line) = scan_wait_line(selected.as_deref(), &state) {
+        if let Some(line) = scan_wait_line(self.dry_run, selected.as_deref(), &state) {
             if waited.as_ref() != Some(&line) {
                 log(line.clone());
             }
@@ -1439,8 +1455,11 @@ impl Watch<'_> {
             &[],
         )?;
         // The scan said that Mullvad uses the new relay, but with Mullvad off,
-        // nothing goes through it until the user connects Mullvad again.
-        if state == mullvad::State::Disconnected && !self.dry_run {
+        // nothing goes through it until the user connects Mullvad again. The
+        // state is read again because the scan takes a while, and the user may
+        // have connected Mullvad in the meantime; an error here only skips the
+        // line.
+        if !self.dry_run && matches!(mullvad::state(), Ok(mullvad::State::Disconnected)) {
             log(format!("Mullvad is off: connect it again to use {best}"));
         }
         if let Some(hostname) = selected.filter(|_| self.dry_run) {
@@ -1987,13 +2006,16 @@ mod tests {
         use mullvad::State;
         let dead = Some("se-got-wg-001");
         // Connected or off: the scan runs.
-        assert_eq!(scan_wait_line(dead, &State::Connected("se-sto-wg-001".into())), None);
-        assert_eq!(scan_wait_line(dead, &State::Disconnected), None);
-        assert_eq!(scan_wait_line(None, &State::Disconnected), None);
+        assert_eq!(
+            scan_wait_line(false, dead, &State::Connected("se-sto-wg-001".into())),
+            None
+        );
+        assert_eq!(scan_wait_line(false, dead, &State::Disconnected), None);
+        assert_eq!(scan_wait_line(false, None, &State::Disconnected), None);
         // Mullvad reconnects, or fails to find the relay: one line, whatever the
         // state. Mullvad can't connect to a relay set in it that left its list,
         // so the line asks for Mullvad to be off.
-        let line = scan_wait_line(dead, &State::Unsettled("connecting".into()));
+        let line = scan_wait_line(false, dead, &State::Unsettled("connecting".into()));
         assert_eq!(
             line.as_deref(),
             Some(
@@ -2004,11 +2026,11 @@ mod tests {
             )
         );
         let error = State::Unsettled("in an error state that blocks traffic".into());
-        assert_eq!(scan_wait_line(dead, &error), line);
+        assert_eq!(scan_wait_line(false, dead, &error), line);
         // Set to a location, Mullvad can connect to another relay there, which
         // is then tested instead.
         assert_eq!(
-            scan_wait_line(None, &error).as_deref(),
+            scan_wait_line(false, None, &error).as_deref(),
             Some(
                 "no relay is selected and Mullvad is not connected: nothing is tested until Mullvad is \
                  connected (then its relay is tested) or off (then a scan picks one)"
@@ -2017,7 +2039,7 @@ mod tests {
         // Off with lockdown mode on looks off, so the line says what to change.
         let locked = State::Unsettled("disconnected with lockdown mode on".into());
         assert_eq!(
-            scan_wait_line(dead, &locked).as_deref(),
+            scan_wait_line(false, dead, &locked).as_deref(),
             Some(
                 "se-got-wg-001 is not an active relay in Mullvad's list and Mullvad is disconnected \
                  with lockdown mode on: Mullvad can't connect to a relay that isn't in its list, so a \
@@ -2026,11 +2048,42 @@ mod tests {
             )
         );
         assert_eq!(
-            scan_wait_line(None, &locked).as_deref(),
+            scan_wait_line(false, None, &locked).as_deref(),
             Some(
                 "no relay is selected and Mullvad is disconnected with lockdown mode on: nothing is \
                  tested until Mullvad is connected (then its relay is tested) or off with lockdown mode \
                  off (then a scan picks one)"
+            )
+        );
+        // With --dry-run, watch never sets a relay, so turning Mullvad off for
+        // a relay that left the list only shows what a scan would pick, and the
+        // line asks for another relay instead, the same line in every state.
+        assert_eq!(scan_wait_line(true, dead, &State::Disconnected), None);
+        let line = scan_wait_line(true, dead, &State::Unsettled("connecting".into()));
+        assert_eq!(
+            line.as_deref(),
+            Some(
+                "se-got-wg-001 is not an active relay in Mullvad's list and Mullvad is not connected: \
+                 Mullvad can't connect to a relay that isn't in its list, and with --dry-run watch \
+                 doesn't change Mullvad, so select another relay in Mullvad, or disconnect it to see \
+                 what a scan would pick"
+            )
+        );
+        assert_eq!(scan_wait_line(true, dead, &error), line);
+        assert_eq!(
+            scan_wait_line(true, dead, &locked).as_deref(),
+            Some(
+                "se-got-wg-001 is not an active relay in Mullvad's list and Mullvad is disconnected \
+                 with lockdown mode on: Mullvad can't connect to a relay that isn't in its list, and \
+                 with --dry-run watch doesn't change Mullvad, so select another relay in Mullvad, or \
+                 turn lockdown mode off to see what a scan would pick"
+            )
+        );
+        assert_eq!(
+            scan_wait_line(true, None, &error).as_deref(),
+            Some(
+                "no relay is selected and Mullvad is not connected: nothing is tested until Mullvad is \
+                 connected (then its relay is tested) or off (then a scan shows one)"
             )
         );
     }
