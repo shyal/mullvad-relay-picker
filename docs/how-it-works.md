@@ -79,8 +79,9 @@ rounds, in `scan` as well:
 
 The centre follows you around. If you fly from Europe to New York, the next
 ping puts the centre in New York. `watch` redoes this whenever the allowed
-countries change and once an hour (every 10 minutes while the network seems
-unstable), but not after switching relays.
+countries change or Mullvad's relay list adds a relay to the pool, removes one
+from it or gives one a new key or address, and once an hour (every 10 minutes
+while the network seems unstable), but not after switching relays.
 
 If fewer than half of the scouts answer (or none, with fewer than 4 of
 them), the network counts as unstable, since with only a few answers the

@@ -1065,9 +1065,12 @@ struct Watch<'a> {
     /// read again, which lets `step` also read it as whether this step has a
     /// pool: `Some` means that the pool couldn't be read, so there is no scan.
     no_pool: Option<String>,
-    /// The line of the last step, as `scan_wait_line` gives it, when that step
-    /// wanted a scan and Mullvad was neither connected nor off, so that the
-    /// line is logged once, and again only after a step that didn't wait.
+    /// The line of the last step that wanted a scan while Mullvad was neither
+    /// connected nor off, as `scan_wait_line` gives it, so that the line is
+    /// logged once. A step that stops before it looks for the relay in the
+    /// list, on an error or an unstable network for example, keeps it, since
+    /// the reason to wait hasn't gone, and only a step that gets that far and
+    /// doesn't wait clears it, so that the next wait is logged again.
     waiting: Option<String>,
 }
 

@@ -95,8 +95,9 @@ own IP address rather than through Mullvad:
   If fewer than half answer, `scan` tries again up to twice more, 10 seconds
   apart, and `watch` waits 10 minutes before pinging again (with fewer than 4
   relays, one answer is enough). `watch` pings whenever the set of countries
-  changes, once an hour, and every 10 minutes while the network seems
-  unstable.
+  changes or Mullvad's relay list adds a relay to the pool, removes one from
+  it or gives one a new key or address, and otherwise once an hour, or every
+  10 minutes while the network seems unstable.
 - **A check of where traffic exits**: with Mullvad connected, a request to
   `https://1.1.1.1/cdn-cgi/trace`. It runs on every `scan` and `test`, in
   `setup` before calling the Mullvad API, and in `watch` at startup, whenever

@@ -72,9 +72,15 @@ impl Relays {
         self.relays.iter().find(|r| r.hostname == hostname)
     }
 
+    /// The name of the city of a relay, or "-". A relay that Mullvad has
+    /// deactivated isn't in `relays`, but `locations` still lists its place, so
+    /// its city comes from the location at the start of its hostname, which
+    /// keeps the city of a relay that the history still shows after a new list.
     pub fn city(&self, hostname: &str) -> &str {
         self.get(hostname)
-            .and_then(|r| self.locations.get(&r.location))
+            .map(|r| r.location.as_str())
+            .or_else(|| location_of(hostname))
+            .and_then(|location| self.locations.get(location))
             .map_or("-", |l| l.city.as_str())
     }
 
@@ -166,6 +172,13 @@ impl Relays {
     pub fn knows(&self, place: &str) -> bool {
         self.locations.keys().any(|location| in_location(location, place))
     }
+}
+
+/// The location "<country>-<city>" at the start of a hostname such as
+/// "se-got-wg-001", as every hostname in Mullvad's file has it.
+fn location_of(hostname: &str) -> Option<&str> {
+    let end = hostname.match_indices('-').nth(1)?.0;
+    Some(&hostname[..end])
 }
 
 /// Whether `filter` names the location "<country>-<city>" or its country or city.
@@ -424,6 +437,13 @@ mod tests {
         let relays = parse(FILE).unwrap();
         assert_eq!(relays.city("de-fra-wg-001"), "Frankfurt");
         assert_eq!(relays.city("direct"), "-");
+        // A relay that is not active, or no longer in the file, keeps the city
+        // of the location in its hostname while the file lists that location.
+        assert!(relays.get("se-got-wg-002").is_none());
+        assert_eq!(relays.city("se-got-wg-002"), "Gothenburg");
+        assert_eq!(relays.city("de-fra-wg-009"), "Frankfurt");
+        assert_eq!(relays.city("xx-abc-wg-001"), "-");
+        assert_eq!(relays.city("se-got"), "-");
     }
 
     #[test]
