@@ -270,7 +270,8 @@ impl Unreadable {
             ),
             Unreadable::Location(location) => format!(
                 "the location \"{location}\" of Mullvad is not known here: it's a custom list, or mullvad relay get \
-                 has a new format in {version}, so give the countries with --countries"
+                 has a new format in {version}, so give the countries yourself, as in scan se ch or watch \
+                 --countries se,ch"
             ),
         }
     }
@@ -703,7 +704,8 @@ mod tests {
         assert_eq!(
             Unreadable::Location("Sweden".into()).message(Some("mullvad-cli 2027.1")),
             "the location \"Sweden\" of Mullvad is not known here: it's a custom list, or mullvad relay get has a new \
-             format in mullvad-cli 2027.1, so give the countries with --countries"
+             format in mullvad-cli 2027.1, so give the countries yourself, as in scan se ch or watch --countries \
+             se,ch"
         );
         // `watch` compares errors without running `mullvad --version`.
         let boxed: Box<dyn std::error::Error> = Box::new(Unreadable::Location("Sweden".into()));

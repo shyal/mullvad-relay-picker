@@ -1050,7 +1050,7 @@ fn is_new_error(last: &mut Option<String>, error: Option<String>) -> bool {
 /// relays, it tests that relay alone, and otherwise it tests nothing.
 fn no_pool_line(error: &str, tested: bool) -> String {
     let then = if tested {
-        "the current relay only is tested"
+        "only the current relay is tested"
     } else {
         "no relay is tested until Mullvad has one that is known here"
     };
@@ -1534,7 +1534,7 @@ mod tests {
         );
         assert_eq!(
             no_pool_line("a", true),
-            "no pool, so the current relay only is tested: a"
+            "no pool, so only the current relay is tested: a"
         );
     }
 

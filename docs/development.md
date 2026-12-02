@@ -21,12 +21,16 @@ against its row in the table of the test
 When you check the program against a new version of Mullvad, add its output as
 a new file with a row of its own in that table, even if nothing changed, and
 keep the old ones, since anyone who hasn't updated Mullvad yet still has the
-old format. So that a new version doesn't slip by, `tests/container.sh` (whose
-image installs the current Mullvad stable) and the `scan` and `watch` parts of
-`tests/macos.sh` fail when there is no fixture for the installed version, and
-the container test prints the output of `mullvad relay get` to start one from.
-They only check that the file exists, not what it says, because the output
-depends on the relay settings it was taken with.
+old format. So that a new version doesn't slip by, `tests/container.sh` and the
+`scan` and `watch` parts of `tests/macos.sh` fail when there is no fixture for
+the installed version, and the container test prints the output of `mullvad
+relay get` to start one from. The container has the Mullvad stable that was
+current when its image was built, since `docker build` reuses the cached image
+(build it again with `docker build --no-cache -t vpn-test container` to get the
+latest), while the Mullvad app on macOS updates itself, so the macOS check is
+the one most likely to meet a new version first. Both checks only look for the
+file, not at what it says, because the output depends on the relay settings it
+was taken with.
 
 If the program can't read the output when it runs, `scan` stops with an error
 that names the installed Mullvad version and says the format may have changed,
