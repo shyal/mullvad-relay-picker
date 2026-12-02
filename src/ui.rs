@@ -24,11 +24,11 @@ pub fn listen(port: u16) -> Res<TcpListener> {
 /// Answer each request. This function has no end. `countries` are the
 /// `--countries` of the test loop, for the pool in the data. See `crate::pool`.
 /// Each data.json has the relay list as it is then: see `Live::current`.
-pub fn serve(listener: TcpListener, relays: &Live, countries: &[String]) {
+pub fn serve(listener: TcpListener, live: &Live, countries: &[String]) {
     std::thread::scope(|scope| {
         for stream in listener.incoming().flatten() {
             scope.spawn(move || {
-                let _ = answer(stream, relays, countries);
+                let _ = answer(stream, live, countries);
             });
         }
     });
@@ -80,7 +80,7 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 ///
 /// A head that is too long, too slow or cut short also gets no reply, and a
 /// write of the reply gives up after `HEAD_TIME`.
-fn answer(mut stream: TcpStream, relays: &Live, countries: &[String]) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, live: &Live, countries: &[String]) -> std::io::Result<()> {
     let port = stream.local_addr()?.port();
     stream.set_write_timeout(Some(HEAD_TIME))?;
     let mut timed = Timed {
@@ -97,7 +97,7 @@ fn answer(mut stream: TcpStream, relays: &Live, countries: &[String]) -> std::io
                 Ok(since) => (
                     "200 OK",
                     "application/json",
-                    data(&relays.current(), countries, since).to_string(),
+                    data(&live.current(), countries, since).to_string(),
                 ),
                 Err(()) => ("400 Bad Request", "text/plain", BAD_SINCE.to_owned()),
             },
@@ -341,9 +341,12 @@ fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value
     // With "mullvad_location_lost", the code is the country of the relay that an
     // earlier version of this program set: the setting from before is not known.
     // It stays after a change of relay.
+    // As in the test loop, the countries with no relay in this list are left
+    // out, so that the pool stays when one of them loses its relays for a while.
     let constraints = mullvad::constraints().ok();
+    let (pool_countries, _) = crate::split_locations(relays, pool_countries);
     let pool = constraints.as_ref().and_then(|c| {
-        let (pool, name) = crate::pool_from(relays, pool_countries, c).ok()?;
+        let (pool, name) = crate::pool_from(relays, &pool_countries, c).ok()?;
         let hostnames: Vec<&str> = pool.iter().map(|r| r.hostname.as_str()).collect();
         Some(json!({"name": name, "relays": hostnames}))
     });
@@ -708,8 +711,8 @@ mod tests {
     fn start() -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let relays: &'static Live = Box::leak(Box::new(crate::relays::example_live()));
-        std::thread::spawn(move || serve(listener, relays, &[]));
+        let live: &'static Live = Box::leak(Box::new(crate::relays::example_live()));
+        std::thread::spawn(move || serve(listener, live, &[]));
         port
     }
 

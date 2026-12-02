@@ -180,17 +180,17 @@ fn run(command: Cmd) -> Res<()> {
             print_table(&relays, &rows, true);
         }
         Cmd::Ui { port, countries } => {
-            let countries = known_locations(&relays, countries);
+            let (kept, missing) = split_locations(&relays, &countries);
+            if !missing.is_empty() {
+                log(missing_line(&relays, &missing, &kept));
+            }
             ui::serve(ui::listen(port)?, &live, &countries)
         }
         Cmd::Watch {
             interval,
             countries,
             dry_run,
-        } => {
-            let countries = known_locations(&relays, countries);
-            watch(&live, Duration::from_secs(interval), countries, dry_run)?
-        }
+        } => watch(&live, Duration::from_secs(interval), countries, dry_run)?,
         Cmd::Run(args) => run_both(&live, &args)?,
         Cmd::Uninstall {
             remove_device,
@@ -452,9 +452,9 @@ fn run_both(live: &relays::Live, args: &RunArgs) -> Res<()> {
     }
     // The port is taken first: if a different process has it, this is an error at the start.
     let listener = ui::listen(args.port)?;
-    let countries = known_locations(&live.current(), args.countries.clone());
+    let countries = &args.countries;
     std::thread::scope(|scope| {
-        scope.spawn(|| ui::serve(listener, live, &countries));
+        scope.spawn(|| ui::serve(listener, live, countries));
         // The loop returns only with an error from its start, for example no key.
         // The page has no end, so the process stops here.
         if let Err(e) = watch(
@@ -621,25 +621,35 @@ fn pool_from<'a>(
     constraints: &mullvad::Constraints,
 ) -> Res<(Vec<&'a Relay>, String)> {
     use mullvad::Location;
-    let mullvad_country: Vec<String> = match &constraints.location {
+    // The locations of the setting in Mullvad. Those given to an earlier scan
+    // that have no relay now are left out, as `split_locations` does for
+    // `--countries`, unless none of them has one: then `matching` names them.
+    let from_mullvad: Vec<String> = match &constraints.location {
         Location::Country(country) | Location::Lost(country) => vec![country.clone()],
+        Location::Chosen(chosen) => match split_locations(relays, chosen) {
+            (kept, _) if kept.is_empty() => chosen.clone(),
+            (kept, _) => kept,
+        },
         _ => Vec::new(),
     };
     let (filters, name) = match &constraints.location {
         _ if !locations.is_empty() => (locations, locations.join(", ")),
-        Location::Country(country) => (&mullvad_country[..], format!("{country}, the country set in Mullvad")),
+        Location::Country(country) => (&from_mullvad[..], format!("{country}, the country set in Mullvad")),
         // An earlier version of this program set a relay, and the setting from
         // before is not known. The pool is the country of that relay: a change
         // never goes to a country where the VPN did not exit at the update.
         Location::Lost(country) => (
-            &mullvad_country[..],
+            &from_mullvad[..],
             format!("{country}, the country of the relay of an earlier version: the location setting from before is not known"),
         ),
         Location::Any => (
-            &mullvad_country[..],
+            &from_mullvad[..],
             "all countries: Mullvad is set to any location".to_owned(),
         ),
-        Location::Chosen(chosen) => (&chosen[..], format!("{}, given to scan", chosen.join(", "))),
+        Location::Chosen(_) => (
+            &from_mullvad[..],
+            format!("{}, given to scan", from_mullvad.join(", ")),
+        ),
         // A custom list, or a format of `mullvad relay get` that this program
         // can't read, and since it can't tell which, the error gives both along
         // with the installed Mullvad version.
@@ -881,9 +891,10 @@ fn light(key: &key::Key, relay: &Relay, relays: &Relays) -> Option<f64> {
 /// tested relays grows slowly. A relay that is better than the current relay
 /// in the small test gets the full test, together with the current relay.
 /// Mullvad changes to it only if it is better there also.
-/// `countries` have an active relay each: see `known_locations`. The pool itself is
-/// read at each test, because the user can change the settings of Mullvad at any time,
-/// and so is the relay list, if Mullvad changed it (see `relays::Live`).
+/// The pool itself is read at each test, because the user can change the settings
+/// of Mullvad at any time, and so is the relay list, if Mullvad changed it (see
+/// `relays::Live`), which also decides which of `countries` have a relay: see
+/// `split_locations`.
 fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_run: bool) -> Res<()> {
     if dry_run && mullvad::connected_relay()?.or(mullvad::selected_relay()?).is_none() {
         return Err("with --dry-run, select a relay first: mullvad relay set location <relay>".into());
@@ -900,6 +911,7 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
         tls: tunnel::tls_config(),
         dry_run,
         countries,
+        missing: Vec::new(),
         pool: Vec::new(),
         pinged: Vec::new(),
         ping_order: Vec::new(),
@@ -923,22 +935,46 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
     }
 }
 
-/// The locations that have an active relay. The others are left out with a log
-/// line: a country that the menu bar app saved can have no relay later, and the
-/// job must still start. With none left, the pool is the country set in Mullvad.
-fn known_locations(relays: &Relays, locations: Vec<String>) -> Vec<String> {
-    let (known, unknown): (Vec<String>, Vec<String>) = locations
-        .into_iter()
-        .partition(|l| relays.matching(std::slice::from_ref(l)).is_ok());
-    if !unknown.is_empty() {
-        let rest = if known.is_empty() {
-            "the country set in Mullvad".to_owned()
-        } else {
-            known.join(", ")
-        };
-        log(format!("no relay in {}: the pool is {rest}", unknown.join(", ")));
+/// The locations of `locations` that have an active relay in `relays`, and the
+/// others. `watch` and the history page keep `--countries` as given and split
+/// them against each new relay list, so that a country whose last relay Mullvad
+/// removes leaves the pool while the rest stay, and comes back once it has a
+/// relay again; a country the menu bar app saved before it lost its relays is
+/// kept the same way. With none left, the pool is the country set in Mullvad.
+fn split_locations(relays: &Relays, locations: &[String]) -> (Vec<String>, Vec<String>) {
+    locations
+        .iter()
+        .cloned()
+        .partition(|l| relays.matching(std::slice::from_ref(l)).is_ok())
+}
+
+/// The log line for the locations of `--countries` that have no active relay,
+/// `missing`, with `kept` the others. A place that Mullvad's file knows has
+/// only lost its relays for now, while one it doesn't know at all is likely a
+/// typo, so the two read differently. With `missing` empty, all of them have
+/// a relay again.
+fn missing_line(relays: &Relays, missing: &[String], kept: &[String]) -> String {
+    if missing.is_empty() {
+        return format!("each of {} has a relay again", kept.join(", "));
     }
-    known
+    let (empty, unknown): (Vec<&String>, Vec<&String>) = missing.iter().partition(|l| relays.knows(l));
+    let mut why = Vec::new();
+    if !empty.is_empty() {
+        why.push(format!("no active relay in {} for now", join(&empty)));
+    }
+    if !unknown.is_empty() {
+        why.push(format!("no relay, city or country matches {}", join(&unknown)));
+    }
+    let rest = if kept.is_empty() {
+        "the country set in Mullvad".to_owned()
+    } else {
+        kept.join(", ")
+    };
+    format!("{}, so the pool is {rest}", why.join("; "))
+}
+
+fn join(locations: &[&String]) -> String {
+    locations.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 fn log(text: String) {
@@ -980,10 +1016,15 @@ struct Watch<'a> {
     /// The relay list of this step, from `live`.
     relays: Arc<Relays>,
     key: key::Key,
-    tls: std::sync::Arc<rustls::ClientConfig>,
+    tls: Arc<rustls::ClientConfig>,
     dry_run: bool,
-    /// The countries of `--countries`. Empty: the country set in Mullvad.
+    /// The countries of `--countries`, as given: each pool leaves out those
+    /// with no relay at that time (see `split_locations`). Empty: the country
+    /// set in Mullvad.
     countries: Vec<String>,
+    /// The countries of `countries` that had no relay at the last pool, as the
+    /// log last said.
+    missing: Vec<String>,
     /// The relays that `watch` can change to. See `pool`.
     pool: Vec<String>,
     /// The relays of the pool that the last ping that worked covered, and that
@@ -1075,13 +1116,23 @@ fn hostnames(relays: &[&Relay]) -> Vec<String> {
     relays.iter().map(|r| r.hostname.clone()).collect()
 }
 
+/// The hostnames of the relays in both lists whose key or address differs in
+/// `new`: Mullvad rotated the key, or moved the relay.
+fn changed_relays(old: &Relays, new: &Relays) -> Vec<String> {
+    new.relays
+        .iter()
+        .filter(|r| {
+            old.get(&r.hostname)
+                .is_some_and(|o| o.public_key != r.public_key || o.ipv4_addr_in != r.ipv4_addr_in)
+        })
+        .map(|r| r.hostname.clone())
+        .collect()
+}
+
 impl Watch<'_> {
     /// One test, and a change of relay if the test finds a better one.
     fn step(&mut self) -> Res<()> {
-        // Mullvad's relay list, read again if Mullvad has changed it, so that the
-        // pool below gains the relays it added and loses the ones it removed.
-        self.relays = self.live.current();
-        let relays = Arc::clone(&self.relays);
+        let relays = self.follow_list();
         let now_connected = mullvad::connected_relay()?;
         if self.connected.as_ref() != Some(&now_connected) {
             check_path()?;
@@ -1103,13 +1154,13 @@ impl Watch<'_> {
             // Mullvad is set to a city or a country, or to a relay that is no
             // longer in its relay list: start from a scan.
             log(match selected {
-                Some(hostname) => format!("{hostname} is not in Mullvad's relay list: scan"),
+                Some(hostname) => format!("{hostname} is not an active relay in Mullvad's list: scan"),
                 None => "no relay is selected: scan".into(),
             });
             scan(
                 &relays,
                 &ScanArgs {
-                    locations: self.countries.clone(),
+                    locations: split_locations(&relays, &self.countries).0,
                     relays: 10,
                     dry_run: self.dry_run,
                 },
@@ -1161,6 +1212,23 @@ impl Watch<'_> {
         self.full_test_and_change(target, current, outside)
     }
 
+    /// Mullvad's relay list, read again if Mullvad has changed it, so that the
+    /// pool gains the relays it added and loses the ones it removed. A relay
+    /// with a new key or address loses its results here, so that it counts as
+    /// untested again: a test with the old key gave no handshake, and would
+    /// otherwise keep it at the back for the rest of the run.
+    fn follow_list(&mut self) -> Arc<Relays> {
+        let relays = self.live.current();
+        if !Arc::ptr_eq(&relays, &self.relays) {
+            for hostname in changed_relays(&self.relays, &relays) {
+                self.results.remove(&hostname);
+                self.refused.remove(&hostname);
+            }
+            self.relays = Arc::clone(&relays);
+        }
+        relays
+    }
+
     /// `refresh_pool`, or with no pool, an empty one. Returns false if the
     /// network is not stable.
     fn pool_or_none(&mut self, current: Option<&str>) -> bool {
@@ -1195,7 +1263,12 @@ impl Watch<'_> {
     /// pool. Returns false if that ping, or one less than `UNSTABLE_WAIT` ago,
     /// showed a network that is not stable. `current`: the relay that Mullvad has.
     fn refresh_pool(&mut self, current: Option<&str>) -> Res<bool> {
-        let (pool, name) = pool(&self.relays, &self.countries)?;
+        let (countries, missing) = split_locations(&self.relays, &self.countries);
+        if missing != self.missing {
+            log(missing_line(&self.relays, &missing, &countries));
+            self.missing = missing;
+        }
+        let (pool, name) = pool(&self.relays, &countries)?;
         let pool = hostnames(&pool);
         // This also follows a new relay list: a relay that Mullvad added or
         // removed changes the pool.
@@ -1590,6 +1663,14 @@ mod tests {
         assert_eq!(pool_names(&[], &chosen).unwrap(), ["de-fra-wg-001"]);
         // --countries counts before them.
         assert_eq!(pool_names(&["se"], &chosen).unwrap().len(), 2);
+        // One with no relay now is left out, but with none left the pool is an error.
+        let chosen = |l: &[&str]| mullvad::Constraints {
+            location: mullvad::Location::Chosen(l.iter().map(|s| s.to_string()).collect()),
+            providers: None,
+            owned: None,
+        };
+        assert_eq!(pool_names(&[], &chosen(&["ee", "de"])).unwrap(), ["de-fra-wg-001"]);
+        assert!(pool_names(&[], &chosen(&["ee"])).is_err());
     }
 
     #[test]
@@ -1815,10 +1896,65 @@ mod tests {
     #[test]
     fn locations_with_no_relay_are_left_out() {
         let relays = relays::example();
-        let given = |l: &[&str]| known_locations(&relays, l.iter().map(|s| s.to_string()).collect());
-        assert_eq!(given(&["se", "xx"]), ["se"]);
-        assert!(given(&["xx"]).is_empty());
-        assert_eq!(given(&["all"]), ["all"]);
+        let given = |l: &[&str]| split_locations(&relays, &l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(given(&["se", "xx"]), (vec!["se".into()], vec!["xx".into()]));
+        assert_eq!(given(&["xx"]).0, Vec::<String>::new());
+        assert_eq!(given(&["all"]).0, ["all"]);
+    }
+
+    #[test]
+    fn a_country_that_loses_its_relays_leaves_the_pool_and_comes_back() {
+        let countries = vec!["se".to_owned(), "de".to_owned()];
+        let se = constraints(Some("se"), None, None);
+        let pool = |relays: &Relays| {
+            let (kept, missing) = split_locations(relays, &countries);
+            let (pool, name) = pool_from(relays, &kept, &se).unwrap();
+            (hostnames(&pool), name, missing)
+        };
+        let before = relays::example();
+        assert_eq!(pool(&before).0.len(), 3);
+        // Mullvad removes the last relay of Germany: Sweden stays the pool.
+        let mut after = relays::example();
+        after.relays.retain(|r| r.country() != "de");
+        let (relays, name, missing) = pool(&after);
+        assert_eq!(relays, ["se-got-wg-001", "se-sto-wg-001"]);
+        assert_eq!(
+            (name.as_str(), missing.as_slice()),
+            ("se", ["de".to_owned()].as_slice())
+        );
+        assert_eq!(
+            missing_line(&after, &missing, &["se".into()]),
+            "no active relay in de for now, so the pool is se"
+        );
+        // And adds one again: Germany is back.
+        let (relays, name, missing) = pool(&before);
+        assert_eq!(relays.len(), 3);
+        assert_eq!((name.as_str(), missing.len()), ("se, de", 0));
+        assert_eq!(
+            missing_line(&before, &[], &countries),
+            "each of se, de has a relay again"
+        );
+    }
+
+    #[test]
+    fn a_location_that_mullvad_does_not_know_reads_as_a_typo() {
+        let relays = relays::example();
+        assert_eq!(
+            missing_line(&relays, &["xx".into()], &[]),
+            "no relay, city or country matches xx, so the pool is the country set in Mullvad"
+        );
+    }
+
+    #[test]
+    fn a_relay_with_a_new_key_or_address_is_changed() {
+        let old = relays::example();
+        let mut new = relays::example();
+        new.relays[0].public_key = "B".into();
+        new.relays[2].ipv4_addr_in = std::net::Ipv4Addr::new(192, 0, 2, 9);
+        // A relay that only one of the lists has is not changed: it joins or leaves the pool.
+        new.relays.remove(1);
+        assert_eq!(changed_relays(&old, &new), ["se-got-wg-001", "de-fra-wg-001"]);
+        assert!(changed_relays(&old, &old).is_empty());
     }
 
     #[test]

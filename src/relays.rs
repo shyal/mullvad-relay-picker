@@ -148,10 +148,7 @@ impl Relays {
         if filters.is_empty() || filters.iter().any(|f| f == "all") {
             return Ok(self.relays.iter().collect());
         }
-        let matches = |r: &Relay, f: &String| {
-            let (country, city) = r.location.split_once('-').unwrap_or((&r.location, ""));
-            &r.hostname == f || &r.location == f || country == f || city == f
-        };
+        let matches = |r: &Relay, f: &String| &r.hostname == f || in_location(&r.location, f);
         if let Some(f) = filters.iter().find(|f| !self.relays.iter().any(|r| matches(r, f))) {
             return Err(format!("no relay, city or country matches \"{f}\"").into());
         }
@@ -161,6 +158,19 @@ impl Relays {
             .filter(|r| filters.iter().any(|f| matches(r, f)))
             .collect())
     }
+
+    /// Whether `place` is a location, city code or country code in Mullvad's
+    /// file, even one with no active relay now, which tells a place that has
+    /// lost its relays for a while from a typo.
+    pub fn knows(&self, place: &str) -> bool {
+        self.locations.keys().any(|location| in_location(location, place))
+    }
+}
+
+/// Whether `filter` names the location "<country>-<city>" or its country or city.
+fn in_location(location: &str, filter: &str) -> bool {
+    let (country, city) = location.split_once('-').unwrap_or((location, ""));
+    location == filter || country == filter || city == filter
 }
 
 /// The hostnames of the first relays of `sorted`, with the relays of a city
@@ -218,6 +228,9 @@ struct State {
     version: Option<Version>,
     /// A read failed after the last one that worked, and the log has said so.
     failed: bool,
+    /// The version of a file that couldn't be parsed, so that it isn't read
+    /// again at every call while it stays that way.
+    broken: Option<Version>,
 }
 
 impl Live {
@@ -234,6 +247,7 @@ impl Live {
             relays: Arc::new(read(path)?),
             version,
             failed: false,
+            broken: None,
         };
         Ok(Live {
             path: path.to_owned(),
@@ -244,12 +258,17 @@ impl Live {
     /// The relay list, read again first if Mullvad changed its file, which
     /// costs one stat when it hasn't. If the file can't be read, for example
     /// because Mullvad is in the middle of writing it, the old list stays and
-    /// the next call tries again, with one line in the log until a read works.
+    /// the next call whose stat differs tries again, with one line in the log
+    /// until a read works.
     pub fn current(&self) -> Arc<Relays> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let read = match version(&self.path) {
-            Ok(version) if Some(version) == state.version => return Arc::clone(&state.relays),
-            Ok(version) => read(&self.path).map(|relays| (relays, version)),
+            Ok(version) if [state.version, state.broken].contains(&Some(version)) => return Arc::clone(&state.relays),
+            Ok(version) => {
+                let read = read(&self.path);
+                state.broken = read.is_err().then_some(version);
+                read.map(|relays| (relays, version))
+            }
             Err(e) => Err(format!("cannot read {}: {e}", self.path.display()).into()),
         };
         match read {
@@ -262,6 +281,7 @@ impl Live {
                     relays: Arc::new(relays),
                     version: Some(version),
                     failed: false,
+                    broken: None,
                 };
             }
             Err(e) if !state.failed => {
@@ -302,6 +322,7 @@ pub fn example_live() -> Live {
         relays: Arc::new(example()),
         version: None,
         failed: true,
+        broken: None,
     };
     Live {
         path: PathBuf::from("/nonexistent/relays.json"),
@@ -412,6 +433,9 @@ mod tests {
         // A relay that is not active is not found by its hostname.
         assert!(filter(&["se-got-wg-002"]).is_err());
         assert_eq!(filter(&["all", "se"]).unwrap().len(), 3);
+        // A place in the file is known, also with no active relay.
+        assert!(["se", "fra", "de-fra"].iter().all(|p| relays.knows(p)));
+        assert!(!relays.knows("xx") && !relays.knows("se-got-wg-001"));
     }
 
     #[test]
@@ -546,11 +570,18 @@ mod tests {
         // The file didn't change: the same list, not read again.
         assert!(Arc::ptr_eq(&first, &live.current()));
 
-        // Mullvad gives se-got-wg-001 a new key and adds a relay.
+        // Mullvad gives se-got-wg-001 a new key, adds a relay and removes de-fra-wg-001.
         let new_key = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
         let added = r#"{"hostname": "se-got-wg-003", "active": true, "location": "se-got", "provider": "a",
            "public_key": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=", "ipv4_addr_in": "192.0.2.5"},"#;
-        let changed = FILE
+        let fra = FILE
+            .find(
+                r#",
+          {"hostname": "de-fra-wg-001""#,
+            )
+            .unwrap();
+        let fra_end = fra + FILE[fra..].find('}').unwrap() + 1;
+        let changed = format!("{}{}", &FILE[..fra], &FILE[fra_end..])
             .replacen("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", new_key, 1)
             .replacen(r#""relays": ["#, &format!(r#""relays": [{added}"#), 1);
         write(&path, &changed, start, 10);
@@ -560,13 +591,21 @@ mod tests {
             names(second.matching(&["got".into()]).unwrap()),
             ["se-got-wg-003", "se-got-wg-001"]
         );
+        assert!(second.get("de-fra-wg-001").is_none());
         // Whoever still holds the old list keeps it whole.
         assert_eq!(key(&first), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        assert!(first.get("de-fra-wg-001").is_some());
 
-        // In the middle of a write, and then gone: the list stays.
-        write(&path, &FILE[..200], start, 20);
+        // In the middle of a write: the list stays. The broken text has the
+        // length of FILE, which then comes with the same modification time, so
+        // that only a read of it would show: the broken version isn't read again.
+        let broken = FILE.replacen('{', " ", 1);
+        write(&path, &broken, start, 20);
         assert!(Arc::ptr_eq(&second, &live.current()));
         assert!(live.state.lock().unwrap().failed);
+        write(&path, FILE, start, 20);
+        assert!(Arc::ptr_eq(&second, &live.current()));
+        // And then gone: the list stays.
         std::fs::remove_file(&path).unwrap();
         assert!(Arc::ptr_eq(&second, &live.current()));
         // Once the write is done, the list is new.
