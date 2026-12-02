@@ -331,6 +331,15 @@ pub fn example_live() -> Live {
     }
 }
 
+#[cfg(test)]
+impl Live {
+    /// Make `relays` the list, as if Mullvad had changed its file and
+    /// `current` had read it again.
+    pub fn replace(&self, relays: Relays) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).relays = Arc::new(relays);
+    }
+}
+
 /// A relay list for the tests: for each city (location, latitude, longitude,
 /// count), `count` relays named "<location>-wg-001" and up.
 #[cfg(test)]

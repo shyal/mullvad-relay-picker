@@ -1045,8 +1045,9 @@ struct Watch<'a> {
     /// The relay that Mullvad was connected to at the last path check.
     connected: Option<Option<String>>,
     /// A relay that `watch` does not change, and has said so in the log: one
-    /// outside the pool that the user selected by hand, or with --dry-run, one
-    /// it showed a change or a scan for.
+    /// outside the pool or missing from the list that the user selected by
+    /// hand, or with --dry-run, one it showed a change or a scan for. It is
+    /// always this step's relay, and is cleared once Mullvad has another.
     left_alone: Option<String>,
     /// The small tests with no handshake since the last one with a handshake. See `SILENT_HINT`.
     silent: usize,
@@ -1110,13 +1111,37 @@ fn no_pool_line(error: &str, tested: bool) -> String {
     format!("no pool, so {then}: {error}")
 }
 
-/// Whether `step` scans when Mullvad's relay is not an active relay of the
-/// list. `selected`: that relay, or `None` with no relay selected, and
-/// `left_alone`: see `Watch`. With --dry-run Mullvad keeps the relay, so a scan
-/// at every step would only show the same change again: one scan is enough
-/// until Mullvad has another relay.
-fn scan_due(dry_run: bool, selected: Option<&str>, left_alone: Option<&str>) -> bool {
-    !(dry_run && selected.is_some() && selected == left_alone)
+/// What `step` does when Mullvad's relay is not an active relay of the list.
+#[derive(Debug, PartialEq)]
+enum Unlisted {
+    /// A scan, which changes Mullvad to the best relay it finds, or with
+    /// --dry-run shows that change.
+    Scan,
+    /// The user selected the relay by hand in Mullvad, and Mullvad has since
+    /// deactivated or removed it: it stays, as one outside the pool does (see
+    /// `Outside::LeftAlone`), since a scan could take the user to another
+    /// country without their consent.
+    LeftAlone,
+    /// With --dry-run, a scan has shown the change already, and Mullvad still
+    /// has the relay, so another scan would only show the same change again.
+    Shown,
+}
+
+/// What `step` does when Mullvad's relay, `selected`, is not an active relay of
+/// the list, with `None` when no relay is selected. `setting`, `saved`: see
+/// `outside_pool`, and `left_alone`: see `Watch`.
+fn unlisted(
+    dry_run: bool,
+    selected: Option<&str>,
+    setting: Option<&str>,
+    saved: Option<&(String, String)>,
+    left_alone: Option<&str>,
+) -> Unlisted {
+    match selected {
+        Some(hostname) if setting == selected && !mullvad::set_by_this_program(saved, hostname) => Unlisted::LeftAlone,
+        Some(_) if dry_run && selected == left_alone => Unlisted::Shown,
+        _ => Unlisted::Scan,
+    }
 }
 
 /// The relays of `relays` with these hostnames, in their order.
@@ -1152,13 +1177,18 @@ impl Watch<'_> {
         }
         let setting = mullvad::selected_relay()?;
         let selected = now_connected.or(setting.clone());
+        // Each place that sets `left_alone` sets it to this step's relay, so
+        // once Mullvad has another relay, that one is new to the log.
+        if self.left_alone != selected {
+            self.left_alone = None;
+        }
         // The network is not stable: a test now can make a good relay look bad.
         if !self.pool_or_none(selected.as_deref()) {
             return Ok(());
         }
 
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
-            return self.scan_instead(&relays, selected);
+            return self.scan_instead(&relays, selected, setting.as_deref());
         };
 
         let saved = mullvad::saved();
@@ -1206,15 +1236,34 @@ impl Watch<'_> {
 
     /// The step when Mullvad's relay, `selected`, is not an active relay of
     /// `relays`: Mullvad is set to a city or a country, or to a relay that it
-    /// has since deactivated or removed, so the step is a scan. With --dry-run
-    /// Mullvad keeps that relay, so once a scan has shown the change, the relay
-    /// goes to `left_alone` and there is no other scan while Mullvad has it
-    /// (see `scan_due`).
-    fn scan_instead(&mut self, relays: &Relays, selected: Option<String>) -> Res<()> {
-        // Without a pool there is nothing to scan, and a scan would only stop
-        // with the error that the log already has.
-        if self.no_pool.is_some() || !scan_due(self.dry_run, selected.as_deref(), self.left_alone.as_deref()) {
-            return Ok(());
+    /// has since deactivated or removed, so the step is a scan, unless the user
+    /// selected that relay by hand, which leaves it alone (see `unlisted`).
+    /// With --dry-run Mullvad keeps the relay, so once a scan has shown the
+    /// change, the relay goes to `left_alone` and there is no other scan while
+    /// Mullvad has it. `setting`: the relay set in Mullvad, as in `step`.
+    fn scan_instead(&mut self, relays: &Relays, selected: Option<String>, setting: Option<&str>) -> Res<()> {
+        let saved = mullvad::saved();
+        match unlisted(
+            self.dry_run,
+            selected.as_deref(),
+            setting,
+            saved.as_ref(),
+            self.left_alone.as_deref(),
+        ) {
+            Unlisted::LeftAlone => {
+                if let Some(hostname) = selected.filter(|h| self.left_alone.as_ref() != Some(h)) {
+                    log(format!(
+                        "{hostname} is not an active relay in Mullvad's list, and it was selected by hand: no change while Mullvad has it"
+                    ));
+                    self.left_alone = Some(hostname);
+                }
+                return Ok(());
+            }
+            Unlisted::Shown => return Ok(()),
+            // Without a pool there is nothing to scan, and a scan would only
+            // stop with the error that the log already has.
+            Unlisted::Scan if self.no_pool.is_some() => return Ok(()),
+            Unlisted::Scan => {}
         }
         log(match &selected {
             Some(hostname) => format!("{hostname} is not an active relay in Mullvad's list: scan"),
@@ -1706,16 +1755,121 @@ mod tests {
     }
 
     #[test]
-    fn with_dry_run_a_relay_missing_from_the_list_gets_one_scan() {
+    fn a_relay_missing_from_the_list_gets_a_scan_unless_the_user_selected_it() {
         let dead = Some("se-got-wg-001");
+        let set = ("se-got-wg-001".to_owned(), "country se".to_owned());
+        let set = Some(&set);
+        for dry_run in [false, true] {
+            // Mullvad is set to a country and picked the dead relay, or this
+            // program set it: a scan.
+            assert_eq!(unlisted(dry_run, dead, None, None, None), Unlisted::Scan);
+            assert_eq!(unlisted(dry_run, dead, dead, set, None), Unlisted::Scan);
+            // The user selected it by hand: it stays, so as not to leave
+            // their country, also after this program set another relay.
+            assert_eq!(unlisted(dry_run, dead, dead, None, None), Unlisted::LeftAlone);
+            assert_eq!(unlisted(dry_run, dead, dead, None, dead), Unlisted::LeftAlone);
+            let other = ("se-sto-wg-001".to_owned(), "country se".to_owned());
+            assert_eq!(unlisted(dry_run, dead, dead, Some(&other), None), Unlisted::LeftAlone);
+            // The tunnel is up on the dead relay, while the setting is now another relay.
+            assert_eq!(
+                unlisted(dry_run, dead, Some("de-fra-wg-001"), None, None),
+                Unlisted::Scan
+            );
+            // With no relay selected, there is no relay to remember.
+            assert_eq!(unlisted(dry_run, None, None, None, None), Unlisted::Scan);
+        }
         // Mullvad changes to the relay that the scan found.
-        assert!(scan_due(false, dead, dead));
+        assert_eq!(unlisted(false, dead, None, None, dead), Unlisted::Scan);
         // With --dry-run Mullvad keeps the dead relay: one scan, until Mullvad has another.
-        assert!(scan_due(true, dead, None));
-        assert!(!scan_due(true, dead, dead));
-        assert!(scan_due(true, Some("de-fra-wg-001"), dead));
-        // With no relay selected, there is no relay to remember.
-        assert!(scan_due(true, None, None));
+        assert_eq!(unlisted(true, dead, None, None, dead), Unlisted::Shown);
+        assert_eq!(unlisted(true, dead, dead, set, dead), Unlisted::Shown);
+        assert_eq!(unlisted(true, dead, None, None, Some("de-fra-wg-001")), Unlisted::Scan);
+    }
+
+    /// A `Watch` of the tests, on the list of `live`, with no results.
+    fn test_watch(live: &relays::Live) -> Watch<'_> {
+        Watch {
+            live,
+            relays: live.current(),
+            key: key::Key {
+                private_key: String::new(),
+                address: std::net::Ipv4Addr::new(10, 0, 0, 1),
+                name: String::new(),
+            },
+            tls: tunnel::tls_config(),
+            dry_run: true,
+            countries: Vec::new(),
+            missing: Vec::new(),
+            pool: Vec::new(),
+            pinged: Vec::new(),
+            ping_order: Vec::new(),
+            pinged_at: None,
+            unstable_at: None,
+            results: HashMap::new(),
+            refused: HashMap::new(),
+            test_current: true,
+            connected: None,
+            left_alone: None,
+            silent: 0,
+            no_pool: None,
+        }
+    }
+
+    #[test]
+    fn a_new_list_forgets_the_results_of_a_relay_with_a_new_key_or_address() {
+        let (got, sto, fra) = ("se-got-wg-001", "se-sto-wg-001", "de-fra-wg-001");
+        let live = relays::example_live();
+        let mut watch = test_watch(&live);
+        watch.pool = vec![got.into(), sto.into()];
+        let pinged_at = Some(Instant::now());
+        watch.pinged_at = pinged_at;
+        for hostname in [got, sto, fra] {
+            watch.results.insert(hostname.into(), 50.0);
+            watch.refused.insert(hostname.into(), Instant::now());
+        }
+        let tested = |watch: &Watch| {
+            let mut results: Vec<String> = watch.results.keys().cloned().collect();
+            let mut refused: Vec<String> = watch.refused.keys().cloned().collect();
+            results.sort();
+            refused.sort();
+            assert_eq!(results, refused);
+            results
+        };
+        // The same list: nothing changes.
+        let relays = watch.follow_list();
+        assert!(Arc::ptr_eq(&relays, &watch.relays));
+        assert_eq!(tested(&watch), [fra, got, sto]);
+        assert_eq!(watch.pinged_at, pinged_at);
+
+        // A relay outside the pool gets a new key: its results go, the ping stays.
+        let rekeyed = |changes: &[(usize, &str)]| {
+            let mut relays = relays::example();
+            for (i, key) in changes {
+                relays.relays[*i].public_key = key.to_string();
+            }
+            relays
+        };
+        assert_eq!(relays::example().relays[2].hostname, fra);
+        live.replace(rekeyed(&[(2, "B")]));
+        let relays = watch.follow_list();
+        assert!(Arc::ptr_eq(&relays, &watch.relays));
+        assert_eq!(tested(&watch), [got, sto]);
+        assert_eq!(watch.pinged_at, pinged_at);
+
+        // A relay of the pool gets a new key: the pool is pinged again.
+        assert_eq!(relays::example().relays[0].hostname, got);
+        live.replace(rekeyed(&[(2, "B"), (0, "C")]));
+        watch.follow_list();
+        assert_eq!(tested(&watch), [sto]);
+        assert_eq!(watch.pinged_at, None);
+
+        // A new list with the same keys and addresses only takes the place of the old one.
+        watch.pinged_at = pinged_at;
+        live.replace(rekeyed(&[(2, "B"), (0, "C")]));
+        let relays = watch.follow_list();
+        assert!(Arc::ptr_eq(&relays, &watch.relays));
+        assert_eq!(tested(&watch), [sto]);
+        assert_eq!(watch.pinged_at, pinged_at);
     }
 
     #[test]

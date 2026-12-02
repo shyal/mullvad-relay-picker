@@ -107,7 +107,11 @@ includes a relay Mullvad picked for you when you chose a country, a city or
 
 A relay you've picked yourself in Mullvad (so the location setting is that
 one relay) is left alone, and `watch` doesn't test anything while it's
-outside the allowed countries.
+outside the allowed countries. The same goes when Mullvad deactivates or
+removes a relay you picked, even for a while: `watch` won't move you to
+another one, which could be in another country, until you change the
+setting, whereas a relay that Mullvad or `watch` itself picked is
+replaced by the best one a scan finds.
 
 ### When the network seems unstable
 
