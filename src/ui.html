@@ -415,8 +415,8 @@ function render() {
 }
 
 /* The server sends the events from the start of the range, or all of them for "All",
-   plus the newest relay change and small test, which `inRange` leaves out. A reply
-   for a range that is no longer picked is dropped. */
+   plus the newest relay change and small test, which `inRange` leaves out. A reply,
+   or a failure, for a range that is no longer picked is dropped. */
 async function load() {
   const range = state.range;
   const query = range ? "?since=" + Math.floor(Date.now() / 1000 - range) : "";
@@ -426,7 +426,7 @@ async function load() {
     if (range !== state.range) return;
     state.data = data; state.dataRange = range; render();
   } catch (e) {
-    $("updated").textContent = "Cannot read the history: the mullvad-relay-picker ui program does not answer.";
+    if (range === state.range) $("updated").textContent = "Cannot read the history: the mullvad-relay-picker ui program does not answer.";
   }
 }
 $("relay").onchange = ev => { state.relay = ev.target.value; render(); };
