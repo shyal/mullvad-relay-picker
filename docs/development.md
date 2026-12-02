@@ -27,14 +27,14 @@ So that a new version doesn't slip by, `tests/container.sh` and the `scan` and
 `watch` parts of `tests/macos.sh` fail when there is no fixture for the
 installed version. The container test looks for it before its steps and, when
 it's missing, prints the output of `mullvad relay get` there to start one from,
-so that the output is in the log even if the new format makes a step fail, and
-when all the steps pass it still fails at the end. The container has the stable release of Mullvad that
-was current when the image was built, since `docker build` reuses the cached
-image (build it again with `docker build --no-cache -t vpn-test container` to
-get the latest), while the Mullvad app on macOS updates itself, so the macOS
-check is the one most likely to meet a new version first. Both checks only
-look for the file, not at what it says, because the output depends on the
-relay settings it was taken with.
+so that it's in the log even if the new format makes a step fail, and fails at
+the end even when all the steps pass. The container has the stable release of
+Mullvad that was current when the image was built, since `docker build` reuses
+the cached image (build it again with
+`docker build --no-cache -t vpn-test container` to get the latest), while the
+Mullvad app on macOS updates itself, so the macOS check is the one most likely
+to meet a new version first. Both checks only look for the file, not at what it
+says, because the output depends on the relay settings it was taken with.
 
 If the program can't read the output when it runs, `scan` stops with an error
 that names the installed Mullvad version and says the format may have changed,

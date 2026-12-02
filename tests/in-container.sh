@@ -30,10 +30,10 @@ mullvad account login "$MULLVAD_ACCOUNT" > /dev/null 2>&1 || fail "login (the ac
 mullvad auto-connect set off > /dev/null
 mullvad lan set allow > /dev/null
 i=0; until [ -s /var/cache/mullvad-vpn/relays.json ]; do i=$((i + 1)); [ $i -lt 30 ] || fail "no relay list"; sleep 1; done
-# cargo test reads `mullvad relay get` with a fixture for each version of
-# Mullvad. The image has the stable release of Mullvad that was current when the
-# image was built, since docker build reuses the cached image unless it is given
-# --no-cache. This is checked before the steps, because a new format can make
+# cargo test parses a saved `mullvad relay get` for each version of Mullvad it
+# was checked against (tests/fixtures/mullvad-relay-get). The image has the
+# stable release of Mullvad that was current when the image was built, since
+# docker build reuses the cached image unless it is given --no-cache. This is checked before the steps, because a new format can make
 # the first of them fail, and the output printed here is what a new fixture
 # starts from. Only the file's existence is checked, since its contents depend
 # on the relay settings it was taken with.

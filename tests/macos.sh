@@ -423,11 +423,11 @@ fi
 # Each gives a full test to two relays, the slow one and a faster one. A slow
 # run downloads again: about 6 s more for each of the two.
 limit 15 mullvad relay set location $SLOW > /dev/null 2>&1
-# Both parts read `mullvad relay get`, whose text cargo test checks against a
-# fixture for each version of Mullvad, and since the Mullvad app updates
-# itself, a new version often shows up here first. Only the file's existence
-# is checked, because its contents depend on the relay settings it was taken
-# with.
+# Both parts read `mullvad relay get`, which cargo test knows only from the
+# saved output for each version of Mullvad it was checked against
+# (tests/fixtures/mullvad-relay-get). Since the Mullvad app updates itself, a
+# new version often shows up here first. Only the file's existence is checked,
+# because its contents depend on the relay settings it was taken with.
 version=$(limit 10 mullvad --version 2> /dev/null | awk '{print $2}')
 if [ -z "$version" ]; then fail "mullvad --version gives no version"
 elif [ ! -f "tests/fixtures/mullvad-relay-get/$version.txt" ]; then
