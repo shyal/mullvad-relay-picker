@@ -21,13 +21,19 @@ against its row in the table of the test
 When you check the program against a new version of Mullvad, add its output as
 a new file with a row of its own in that table, even if nothing changed, and
 keep the old ones, since anyone who hasn't updated Mullvad yet still has the
-old format.
+old format. So that a new version doesn't slip by, `tests/container.sh` (whose
+image installs the current Mullvad stable) and the `scan` and `watch` parts of
+`tests/macos.sh` fail when there is no fixture for the installed version, and
+the container test prints the output of `mullvad relay get` to start one from.
+They only check that the file exists, not what it says, because the output
+depends on the relay settings it was taken with.
 
 If the program can't read the output when it runs, `scan` stops with an error
 that names the installed Mullvad version and says the format may have changed,
 while `watch` logs that error once and then tests only the current relay until
-it can read the output again, or tests nothing at all, without a scan, if
-Mullvad is neither connected to nor set to a relay that the program knows.
+it can read the output again. If Mullvad is neither connected to nor set to a
+relay that the program knows, `watch` tests nothing at all and doesn't start a
+scan either.
 
 ### `tests/macos.sh`
 

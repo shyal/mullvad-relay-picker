@@ -662,13 +662,15 @@ mod tests {
                 panic!("{name}: add what the program should read from it to the table in this test");
             };
             // What `constraints` and `select` read from it.
-            let read_now = read_constraints(&text, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read_now =
+                read_constraints(&text, None).unwrap_or_else(|e| panic!("{name}: {}", error_key(e.as_ref())));
             assert!(
                 !matches!(read_now.location, Location::Unknown(_)),
                 "{name}: the location is not known here"
             );
             assert_eq!(&read_now, constraints, "{name}");
-            let (now, _) = read_before(&text, None, &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (now, _) =
+                read_before(&text, None, &[]).unwrap_or_else(|e| panic!("{name}: {}", error_key(e.as_ref())));
             assert_eq!(now.as_deref(), *selected, "{name}");
             read.push(name);
         }

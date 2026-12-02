@@ -79,4 +79,15 @@ new=$(selected)
 exits_through "$new" || fail "the traffic does not leave through $new"
 echo "the traffic leaves through $new"
 
+echo "== 6. cargo test has a fixture of mullvad relay get for this version of Mullvad"
+# The image installs whatever Mullvad stable is current, so this is where a
+# new version shows up first. Only the file's existence is checked, since its
+# contents depend on the relay settings it was taken with.
+version=$(mullvad --version | awk '{print $2}')
+if [ ! -f "/src/tests/fixtures/mullvad-relay-get/$version.txt" ]; then
+  echo "the output of mullvad relay get here, from mullvad-cli $version:"
+  mullvad relay get
+  fail "no relay get fixture for mullvad-cli $version: add tests/fixtures/mullvad-relay-get/$version.txt, see docs/development.md"
+fi
+
 echo "PASS"
