@@ -91,8 +91,9 @@ line in the log, while the other countries stay, and it comes back once Mullvad
 lists a relay there again. If every one of them loses its relays, which can
 happen in the middle of a run, the pool falls back to the location set in
 Mullvad, which is every country when Mullvad is set to any location, until one
-of yours has a relay again. The history page reads the file the same way each
-time it's asked for data, so the pool it shows follows along. If the file can't
+of yours has a relay again. `ui` reads the file the same way each time it's
+asked for `/data.json`, so the cities on the history page, and the countries
+and pool in the menu bar app, follow along. If the file can't
 be read at that moment, for example because Mullvad is halfway through writing
 it, the old list stays in use, the log says so once, and the file is only read
 again after its modification time or size changes.

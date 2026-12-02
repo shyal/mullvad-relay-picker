@@ -111,8 +111,9 @@ one relay) is left alone, and `watch` doesn't test anything while it's
 outside the allowed countries. The same goes when Mullvad deactivates or
 removes a relay you picked, even for a while: `watch` won't move you to
 another one, which could be in another country, until you change the
-setting, whereas a relay that Mullvad or `watch` itself picked is
-replaced by the best one a scan finds once Mullvad is connected or off. A
+setting, whereas a relay that Mullvad or this program (`watch` or `scan`)
+picked is replaced by the best one a scan finds once Mullvad is connected or
+off. A
 scan measures from outside the tunnel, so while Mullvad is reconnecting or
 stuck in an error because it can't reach that relay, `watch` says so once in
 its log and tries again at each step.
