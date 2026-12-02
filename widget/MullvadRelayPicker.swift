@@ -46,8 +46,17 @@ func nowSeconds() -> Double {
 
 /// The request for the data. The server gives the data only with the header
 /// `X-Relay-Picker: 1`: another website cannot send it. A `file://` address works too.
+/// It asks only for the events of the chart (`since`): the server adds the newest
+/// relay change and the newest small test of the connected relay, which the menu
+/// shows however old they are. The full tests all come.
 func dataRequest() -> URLRequest {
-    var request = URLRequest(url: dataURL)
+    var url = dataURL
+    if url.scheme == "http" || url.scheme == "https", var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+        let since = URLQueryItem(name: "since", value: String(Int(nowSeconds() - chartSeconds)))
+        parts.queryItems = (parts.queryItems ?? []) + [since]
+        url = parts.url ?? url
+    }
+    var request = URLRequest(url: url)
     request.timeoutInterval = 8
     request.cachePolicy = .reloadIgnoringLocalCacheData
     request.setValue("1", forHTTPHeaderField: "X-Relay-Picker")

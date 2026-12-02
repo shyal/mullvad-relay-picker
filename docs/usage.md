@@ -69,6 +69,12 @@ send a header:
 curl -H 'X-Relay-Picker: 1' http://127.0.0.1:8765/data.json
 ```
 
+That gives the whole history. Adding `?since=` and a Unix time keeps only
+the events from that time on, along with the newest relay change and the
+newest small test of the connected relay, which the menu bar app always
+shows, while the full tests all come either way. The page asks for the time
+range you pick, and the menu bar app for the last 2 hours.
+
 ### The menu bar app
 
 <img src="screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 10 ms and 455 Mbps. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays of the pool as bars, the last relay change, and the countries of the pool: Singapore, Malaysia, Indonesia.">

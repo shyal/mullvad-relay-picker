@@ -338,7 +338,8 @@ function render() {
   const picker = $("relay"); picker.replaceChildren();
   for (const r of relays) { const o = el("option", null, r + (city(r) ? " - " + city(r) : "") + (r === current ? " (current)" : "")); o.value = r; o.selected = r === state.relay; picker.append(o); }
   const segs = $("range"); segs.replaceChildren();
-  for (const [name, secs] of RANGES) { const b = el("button", "seg", name); b.type = "button"; b.setAttribute("aria-pressed", String(state.range === secs)); b.onclick = () => { state.range = secs; render(); }; segs.append(b); }
+  /* The data has only the events of the range it was asked for: a new range asks again. */
+  for (const [name, secs] of RANGES) { const b = el("button", "seg", name); b.type = "button"; b.setAttribute("aria-pressed", String(state.range === secs)); b.onclick = () => { state.range = secs; render(); load(); }; segs.append(b); }
 
   /* A series keeps its color: blue is the selected relay, orange is the current relay. */
   const other = current && current !== state.relay ? current : null;
@@ -400,13 +401,19 @@ function render() {
     li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
   }
   const directTests = d.samples.filter(x => x.relay === "direct").length;
-  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and " + d.events.length + " events. Updated " + clock(Date.now() / 1000) + ".";
+  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and " + events.length + " events" + (state.range ? " in this time range" : "") + ". Updated " + clock(Date.now() / 1000) + ".";
 }
 
+/* The events come only from the start of the range ("All": every one), with the
+   newest relay change. A reply for a range that is no longer picked is dropped. */
 async function load() {
+  const range = state.range;
+  const query = range ? "?since=" + Math.floor(Date.now() / 1000 - range) : "";
   try {
-    const reply = await fetch("data.json", { cache: "no-store", headers: { "X-Relay-Picker": "1" } });
-    state.data = await reply.json(); render();
+    const reply = await fetch("data.json" + query, { cache: "no-store", headers: { "X-Relay-Picker": "1" } });
+    const data = await reply.json();
+    if (range !== state.range) return;
+    state.data = data; render();
   } catch (e) {
     $("updated").textContent = "Cannot read the history: the mullvad-relay-picker ui program does not answer.";
   }
