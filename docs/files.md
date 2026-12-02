@@ -118,13 +118,13 @@ when they start and then once a day. The new file is written next to the old
 one and then renamed over it, so a stop halfway through leaves the old file
 as it was. While it does this it holds a lock on `events.lock`, in the same
 folder, which every append to `events.jsonl` also takes, so an event that a
-`scan` or the `watch` thread adds at that moment waits a moment and then
+`scan`, or another `watch`, adds at that moment waits a moment and then
 lands in the new file instead of being lost with the old one. Rolling up a
 file that's already rolled up changes nothing.
 
 To avoid reading the whole history over and over, the program reads each
-file once and after that only the lines added since, so a `watch` step never
-rereads either file. It notices when the file has been replaced, as after a
+file once and after that only the lines added since, so apart from the daily
+roll-up, a `watch` step never rereads either file. It notices when the file has been replaced, as after a
 roll-up, or shortened, or changed in place, and then reads the whole file
 again. The history page and `/data.json` still read both files on each
 request.

@@ -950,11 +950,9 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
 /// `done` keeps. The day comes from the clock, not from the time `watch` has
 /// run, since a computer asleep for the night stops the second but not the first.
 fn roll_up(done: &mut Option<u64>) {
-    let today = store::now() / 86400;
-    if *done == Some(today) {
+    if !due(done, store::now()) {
         return;
     }
-    *done = Some(today);
     match store::roll_up() {
         Ok(0) => {}
         Ok(count) => log(format!(
@@ -963,6 +961,17 @@ fn roll_up(done: &mut Option<u64>) {
         )),
         Err(e) => log(format!("cannot roll up the old small tests: {e}")),
     }
+}
+
+/// Whether `roll_up` has to roll up at the Unix time `now`: only if `done`, the
+/// UTC day of the last roll-up, is not that of `now`, and then `done` becomes it.
+fn due(done: &mut Option<u64>, now: u64) -> bool {
+    let today = now / 86400;
+    if *done == Some(today) {
+        return false;
+    }
+    *done = Some(today);
+    true
 }
 
 /// The locations of `locations` that have an active relay in `relays`, and the
@@ -1816,6 +1825,24 @@ mod tests {
     /// A full test with this score (all of it in the loaded round trip) and this download speed.
     fn sample(relay: &str, score: f64, mbps: f64) -> Sample {
         Sample::new(relay, 5.0, 0.0, score, (score, mbps))
+    }
+
+    #[test]
+    fn the_roll_up_is_due_at_the_first_step_and_then_once_a_day() {
+        let day = 86400;
+        let mut done = None;
+        // The first step, late in a day.
+        assert!(due(&mut done, 20 * day + day - 1));
+        assert_eq!(done, Some(20));
+        // Later steps that day.
+        assert!(!due(&mut done, 20 * day + day - 1));
+        assert!(!due(&mut done, 20 * day));
+        // The first step of the next day, at midnight.
+        assert!(due(&mut done, 21 * day));
+        assert_eq!(done, Some(21));
+        assert!(!due(&mut done, 21 * day + 5));
+        // After a night asleep, a day or more later.
+        assert!(due(&mut done, 24 * day + 7));
     }
 
     #[test]

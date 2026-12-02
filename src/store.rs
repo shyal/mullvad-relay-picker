@@ -204,8 +204,9 @@ struct Day {
 
 /// `text`, whole lines of events.jsonl, with the small tests from before
 /// `cutoff` rolled up: the tests of each relay on each UTC day become one `Day`
-/// line, in the place of the first of them, so the file stays in the order of
-/// time. Each other line stays as it is, even one that cannot be read. Also
+/// line, in the place of the first of them, so each relay's lines stay in the
+/// order of time, though a `Day` line, at midnight, can come after another
+/// relay's later lines. Each other line stays as it is, even one that cannot be read. Also
 /// the number of small tests rolled up. `None` if there are none, so a second
 /// roll-up changes nothing.
 fn roll(text: &[u8], cutoff: u64) -> Option<(Vec<u8>, usize)> {
@@ -312,13 +313,14 @@ impl<T: Fold> Follow<T> {
         if meta.len() == self.read {
             return Ok(());
         }
-        let from = self.read - self.end.len() as u64;
+        let mut from = self.read - self.end.len() as u64;
         let mut bytes = read_from(&mut file, from)?;
         if !bytes.starts_with(&self.end) {
             // Changed other than by an append: all of it again.
             *self = Self::new();
             self.id = id;
-            bytes = read_from(&mut file, 0)?;
+            from = 0;
+            bytes = read_from(&mut file, from)?;
         }
         let old = self.end.len();
         let Some(last) = bytes.iter().rposition(|b| *b == b'\n').filter(|i| *i >= old) else {
@@ -683,6 +685,9 @@ mod tests {
             light(60, "a", 4.0),
             refused,
             silent(DAY + 10, "b"),
+            // Just before the cutoff, rolled up; at the cutoff, kept.
+            light(2 * DAY - 1, "b", 2.0),
+            light(2 * DAY, "b", 8.0),
             light(2 * DAY + 10, "a", 6.0),
         ];
         let text = lines.join("\n") + "\n";
@@ -694,11 +699,12 @@ mod tests {
             r#"{"at":0,"relay":"b","kind":"day","ms":9.0,"tests":1,"no_answer":0}"#,
             "not json",
             &lines[8],
-            &format!(r#"{{"at":{DAY},"relay":"b","kind":"day","tests":1,"no_answer":1}}"#),
-            &lines[10],
+            &format!(r#"{{"at":{DAY},"relay":"b","kind":"day","ms":2.0,"tests":2,"no_answer":1}}"#),
+            &lines[11],
+            &lines[12],
         ];
         assert_eq!(rolled, expected.join("\n") + "\n");
-        assert_eq!(count, 7);
+        assert_eq!(count, 8);
         // A second roll-up has nothing to do.
         assert!(roll(rolled.as_bytes(), 2 * DAY).is_none());
         // Nor has one with nothing old enough.
@@ -809,6 +815,28 @@ mod tests {
         // No file again.
         std::fs::remove_file(&path).unwrap();
         assert!(follow.update(&path).0.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_follow_counts_from_the_start_after_a_change_in_place() {
+        let dir = temp_dir("follow-change");
+        let path = dir.join("f.jsonl");
+        let mut follow: Follow<Lines> = Follow::new();
+        // A file longer than `CHECK`, changed in place to a longer one, is read
+        // from the start, and the next read starts at its end.
+        let numbered = |n: usize, tag: char| -> String { (0..n).map(|i| format!("{tag}{i:07}\n")).collect() };
+        std::fs::write(&path, numbered(10, 'p')).unwrap();
+        assert_eq!(follow.update(&path).0.len(), 10);
+        assert_eq!(follow.read, 90);
+        std::fs::write(&path, numbered(11, 'q')).unwrap();
+        assert_eq!(follow.update(&path).0.len(), 11);
+        assert_eq!(follow.read, 99);
+        // Grown to the length a read counted from the wrong place would expect.
+        append_to(&path, &"r".repeat(25)).unwrap();
+        assert_eq!(follow.update(&path).0.last().unwrap(), &"r".repeat(25));
+        assert_eq!(follow.update(&path).0.len(), 12);
+        assert_eq!(follow.read, 125);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
