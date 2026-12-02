@@ -11,20 +11,22 @@ tests/container.sh               # the program against a real Mullvad, in a Linu
 ### The output of `mullvad relay get`
 
 `mullvad status -j` gives JSON, but `mullvad relay get` only has text for
-people to read, so the program reads that text line by line and a new
-version of Mullvad could change it. `tests/fixtures/mullvad-relay-get` keeps
-the output of `mullvad relay get` for each Mullvad version the program has
-been checked against, in a file named after the version that `mullvad
---version` gives (`2026.5.txt` for `mullvad-cli 2026.5`), and `cargo test`
-reads every one of them and checks it against what the table in the test
-`every_checked_version_of_relay_get_can_be_read` (in `src/mullvad.rs`) says
-the program should read from it. When a new version changes the format, add
-its output as a new file with a row of its own in that table, and keep the
-old ones, since anyone who hasn't updated Mullvad yet still has the old
-format. If the program can't read the output, `scan` stops with an error that
-names the installed Mullvad version and says the format may have changed,
-and `watch` logs that error once and then, while a relay is selected, tests
-only the current relay until it can read the output again.
+people to read, so the program reads that text line by line and a new version
+of Mullvad could change it. `tests/fixtures/mullvad-relay-get` keeps the output
+of `mullvad relay get` for each Mullvad version the program has been checked
+against, in a file named after the version that `mullvad --version` gives
+(`2026.5.txt` for `mullvad-cli 2026.5`), and `cargo test` reads each one and
+checks it against its row in the table in
+`every_checked_version_of_relay_get_can_be_read` in `src/mullvad.rs`. When a
+new version changes the format, add its output as a new file with a row of its
+own in that table, and keep the old ones, since anyone who hasn't updated
+Mullvad yet still has the old format.
+
+If the program can't read the output when it runs, `scan` stops with an error
+that names the installed Mullvad version and says the format may have changed,
+while `watch` logs that error once and then tests only the current relay until
+it can read the output again, or tests nothing at all, without a scan, if
+Mullvad has no relay selected that the program knows.
 
 ### `tests/macos.sh`
 

@@ -100,10 +100,7 @@ fn parse_state(status_json: &str) -> Res<State> {
 /// `chosen`: the locations that the user gave `scan`. They are saved in place of
 /// the setting from before, so they stay the pool: see `CHOSEN`.
 pub fn select(hostname: &str, chosen: &[String]) -> Res<()> {
-    let before = run(&["relay", "get"]).and_then(|text| {
-        let location = before(&text, saved().as_ref(), chosen).map_err(|e| unreadable(&e))?;
-        Ok((parse_selected(&text), location))
-    });
+    let before = run(&["relay", "get"]).and_then(|text| read_before(&text, saved().as_ref(), chosen));
     let location = match before {
         Ok((now, location)) => {
             let both = match now {
@@ -127,6 +124,14 @@ pub fn select(hostname: &str, chosen: &[String]) -> Res<()> {
         }
     }
     Ok(())
+}
+
+/// What `select` reads from `mullvad relay get` before the change: the relay
+/// that Mullvad has now, if it is one relay, and the location to save (see
+/// `before`), or an `Unreadable` error if the output can't be read.
+fn read_before(relay_get: &str, saved: Option<&(String, String)>, chosen: &[String]) -> Res<(Option<String>, String)> {
+    let location = before(relay_get, saved, chosen).map_err(|e| unreadable(&e))?;
+    Ok((parse_selected(relay_get), location))
 }
 
 /// `scan`, when Mullvad has the best relay already: the locations that the user
@@ -260,8 +265,8 @@ impl Unreadable {
                 "cannot read the output of mullvad relay get ({reason}): its format may have changed in {version}"
             ),
             Unreadable::Location(location) => format!(
-                "the location \"{location}\" of Mullvad is not known here (a custom list, or a format of mullvad \
-                 relay get that may have changed in {version}): give the countries with --countries"
+                "the location \"{location}\" of Mullvad is not known here: it's a custom list, or mullvad relay get \
+                 has a new format in {version}, so give the countries with --countries"
             ),
         }
     }
@@ -393,7 +398,13 @@ pub fn constraints() -> Res<Constraints> {
         }
         saved = Some(entry);
     }
-    parse_constraints(&relay_get, saved.as_ref()).map_err(|e| unreadable(&e))
+    read_constraints(&relay_get, saved.as_ref())
+}
+
+/// `parse_constraints`, with an `Unreadable` error if the output of `mullvad
+/// relay get` can't be read.
+fn read_constraints(relay_get: &str, saved: Option<&(String, String)>) -> Res<Constraints> {
+    parse_constraints(relay_get, saved).map_err(|e| unreadable(&e))
 }
 
 /// A stop between the two writes of `select` leaves the relay from before the
@@ -632,21 +643,28 @@ mod tests {
         let mut read = Vec::new();
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
-            if path.extension().is_none_or(|e| e != "txt") {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            // Files that the system adds, like .DS_Store.
+            if name.starts_with('.') {
                 continue;
             }
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                path.extension().is_some_and(|e| e == "txt"),
+                "{name}: name it after the version, for example 2026.5.txt, so that this test reads it"
+            );
             let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             let Some((_, constraints, selected)) = expected.iter().find(|(file, ..)| *file == name) else {
                 panic!("{name}: add what the program should read from it to the table in this test");
             };
-            let read_now = parse_constraints(&text, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            // What `constraints` and `select` read from it.
+            let read_now = read_constraints(&text, None).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(
                 !matches!(read_now.location, Location::Unknown(_)),
                 "{name}: the location is not known here"
             );
             assert_eq!(&read_now, constraints, "{name}");
-            assert_eq!(parse_selected(&text).as_deref(), *selected, "{name}");
+            let (now, _) = read_before(&text, None, &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(now.as_deref(), *selected, "{name}");
             read.push(name);
         }
         for (file, ..) in &expected {
@@ -657,8 +675,15 @@ mod tests {
     #[test]
     fn unreadable_relay_get_names_the_mullvad_version() {
         let new_format = "Relay settings\n    Exit location: city mnl, ph\n";
-        let e = parse_constraints(new_format, None).unwrap_err();
-        let unreadable = Unreadable::Output(e.to_string());
+        // Both `constraints` and `select` give an error that names the version.
+        let e = read_constraints(new_format, None).unwrap_err();
+        let unreadable = e.downcast_ref::<Unreadable>().expect("an Unreadable error");
+        assert!(matches!(unreadable, Unreadable::Output(_)), "{unreadable:?}");
+        let e = read_before(new_format, None, &[]).unwrap_err();
+        assert!(
+            matches!(e.downcast_ref::<Unreadable>(), Some(Unreadable::Output(_))),
+            "{e:?}"
+        );
         assert_eq!(
             unreadable.message(Some("mullvad-cli 2027.1")),
             "cannot read the output of mullvad relay get (no \"Location:\" line): its format may have changed in mullvad-cli 2027.1"
@@ -668,10 +693,10 @@ mod tests {
             unreadable.message(None),
             "cannot read the output of mullvad relay get (no \"Location:\" line): its format may have changed in the installed version of Mullvad"
         );
-        let location = Unreadable::Location("Sweden".into()).message(Some("mullvad-cli 2027.1"));
-        assert!(
-            location.contains("may have changed in mullvad-cli 2027.1"),
-            "{location}"
+        assert_eq!(
+            Unreadable::Location("Sweden".into()).message(Some("mullvad-cli 2027.1")),
+            "the location \"Sweden\" of Mullvad is not known here: it's a custom list, or mullvad relay get has a new \
+             format in mullvad-cli 2027.1, so give the countries with --countries"
         );
         // `watch` compares errors without running `mullvad --version`.
         let boxed: Box<dyn std::error::Error> = Box::new(Unreadable::Location("Sweden".into()));
