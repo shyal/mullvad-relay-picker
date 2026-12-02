@@ -271,11 +271,15 @@ trait Fold: Default {
 }
 
 /// A history file read once, and then only for the lines added to it. Each
-/// `update` opens the file: if it is the file of the last read (the same device
-/// and inode: the rename of `roll_up` makes a new one), no shorter, and with
-/// the bytes read last still where they were, only the whole lines after them
-/// are read; if not, all of it again. A line still being written, with no end
-/// yet, waits for the next `update`.
+/// `update` opens the file and reads all of it again if it isn't the file of
+/// the last read (the same device and inode: the rename of `roll_up` makes a
+/// new one) or if it's shorter. A file of the same length isn't read at all,
+/// so a change in place to the bytes read last is only noticed once the file
+/// grows, which is fine because the program only appends to these files and
+/// renames new ones over them. When it has grown, only the whole lines after
+/// the bytes read last are read if those bytes are still where they were, and
+/// all of it again if not. A line still being written, with no end yet, waits
+/// for the next `update`.
 struct Follow<T> {
     /// The device and inode of the file read, `None` before a read.
     id: Option<(u64, u64)>,
@@ -846,7 +850,8 @@ mod tests {
         std::fs::write(&other, "x\nb\nc\nd\n").unwrap();
         std::fs::rename(&other, &path).unwrap();
         assert_eq!(follow.update(&path).0, ["x", "b", "c", "d"]);
-        // A file changed in place, at the same length: the last bytes differ.
+        // A file changed in place at the same length isn't read again until it
+        // grows, and then the last bytes differ, so all of it is read again.
         std::fs::write(&path, "x\nb\nc\ne\n").unwrap();
         append_to(&path, "f").unwrap();
         assert_eq!(follow.update(&path).0, ["x", "b", "c", "e", "f"]);

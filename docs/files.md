@@ -128,8 +128,11 @@ To avoid reading the whole history over and over, `watch` reads both files
 when it starts, just after its first roll-up, and reads `events.jsonl` again
 right after a later roll-up that changed it, and the rest of the time it only
 reads the lines added since. When a file has been replaced, as after a
-roll-up, or shortened, or changed at the end it had when the program last
-read it, the program notices and reads the whole file again.
+roll-up, or shortened, the program notices on its next read and reads the
+whole file again. It does the same when the end the file had at the last read
+has changed, but it only notices that once the file grows, since a file of
+the same length isn't read at all; the program never changes these files that
+way, as it only appends to them and renames new ones over them.
 The history page and `/data.json` still read both files on each request.
 
 ## The relay list
