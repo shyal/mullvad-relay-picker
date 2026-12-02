@@ -171,6 +171,7 @@ const fmt = (n, d = 0) => Number.isFinite(n) ? n.toLocaleString("en", { maximumF
 const two = n => String(n).padStart(2, "0");
 const clock = t => { const d = new Date(t * 1000); return two(d.getHours()) + ":" + two(d.getMinutes()); };
 const stamp = t => new Date(t * 1000).toLocaleDateString("en", { month: "short", day: "numeric" }) + " " + clock(t);
+const utcDay = t => new Date(t * 1000).toLocaleDateString("en", { month: "short", day: "numeric", timeZone: "UTC" });
 const ago = t => { const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"; };
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -308,7 +309,9 @@ function lineChart(host, legendHost, series, unit, range, none) {
   const times = [...new Set(all.map(p => p.t))].sort((a, b) => a - b);
   function show(t) {
     hair.setAttribute("x1", x(t)); hair.setAttribute("x2", x(t)); hair.setAttribute("visibility", "visible");
-    tip.replaceChildren(el("div", "when", stamp(t)));
+    /* A point at midday UTC that stands for a whole day shows only its date. */
+    const whole = series.some(s => s.points.some(p => p.t === t && p.n));
+    tip.replaceChildren(el("div", "when", whole ? utcDay(t) + " (UTC day)" : stamp(t)));
     for (const s of series) {
       /* The test of this series nearest to the crosshair, if it is within 10 minutes. */
       const near = s.points.reduce((b, p) => Math.abs(p.t - t) < Math.abs(b.t - t) ? p : b, s.points[0]);

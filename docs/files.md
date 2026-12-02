@@ -124,10 +124,10 @@ file that's already rolled up changes nothing.
 
 To avoid reading the whole history over and over, the program reads each
 file once and after that only the lines added since, so apart from the daily
-roll-up, a `watch` step never rereads either file. It notices when the file has been replaced, as after a
-roll-up, or shortened, or changed in place, and then reads the whole file
-again. The history page and `/data.json` still read both files on each
-request.
+roll-up, a `watch` step never rereads either file. When the file has been
+replaced, as after a roll-up, or shortened, or changed at the end it had when
+the program last read it, the program notices and reads the whole file again.
+The history page and `/data.json` still read both files on each request.
 
 ## The relay list
 

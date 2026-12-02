@@ -35,10 +35,14 @@ pub fn now() -> u64 {
 }
 
 fn append_line(file: &str, line: &str) -> Res<()> {
-    let dir = dir()?;
-    std::fs::create_dir_all(&dir)?;
+    append_line_in(&dir()?, file, line)
+}
+
+/// See `append_line`: the file in `dir`.
+fn append_line_in(dir: &Path, file: &str, line: &str) -> Res<()> {
+    std::fs::create_dir_all(dir)?;
     // Only events.jsonl is rewritten, by `roll_up`.
-    let _lock = if file == EVENTS { Some(lock(&dir, false)?) } else { None };
+    let _lock = if file == EVENTS { Some(lock(dir, false)?) } else { None };
     append_to(&dir.join(file), line)
 }
 
@@ -206,9 +210,9 @@ struct Day {
 /// `cutoff` rolled up: the tests of each relay on each UTC day become one `Day`
 /// line, in the place of the first of them, so each relay's lines stay in the
 /// order of time, though a `Day` line, at midnight, can come after another
-/// relay's later lines. Each other line stays as it is, even one that cannot be read. Also
-/// the number of small tests rolled up. `None` if there are none, so a second
-/// roll-up changes nothing.
+/// relay's later lines. Each other line stays as it is, even one that cannot
+/// be read. Also the number of small tests rolled up. `None` if there are
+/// none, so a second roll-up changes nothing.
 fn roll(text: &[u8], cutoff: u64) -> Option<(Vec<u8>, usize)> {
     let mut slots = Vec::new();
     let mut days: Vec<Day> = Vec::new();
@@ -685,6 +689,9 @@ mod tests {
             light(60, "a", 4.0),
             refused,
             silent(DAY + 10, "b"),
+            // A day with no handshake at all has no ms.
+            silent(DAY + 20, "c"),
+            silent(DAY + 30, "c"),
             // Just before the cutoff, rolled up; at the cutoff, kept.
             light(2 * DAY - 1, "b", 2.0),
             light(2 * DAY, "b", 8.0),
@@ -700,11 +707,12 @@ mod tests {
             "not json",
             &lines[8],
             &format!(r#"{{"at":{DAY},"relay":"b","kind":"day","ms":2.0,"tests":2,"no_answer":1}}"#),
-            &lines[11],
-            &lines[12],
+            &format!(r#"{{"at":{DAY},"relay":"c","kind":"day","tests":2,"no_answer":2}}"#),
+            &lines[13],
+            &lines[14],
         ];
         assert_eq!(rolled, expected.join("\n") + "\n");
-        assert_eq!(count, 8);
+        assert_eq!(count, 10);
         // A second roll-up has nothing to do.
         assert!(roll(rolled.as_bytes(), 2 * DAY).is_none());
         // Nor has one with nothing old enough.
@@ -742,20 +750,26 @@ mod tests {
         let dir = temp_dir("lock");
         let path = dir.join(EVENTS);
         let now = (KEEP_DAYS + 1) * DAY + 5;
-        std::fs::write(&path, light(10, "a", 5.0) + "\n").unwrap();
+        std::fs::write(&path, light(20, "z", 1.0) + "\n").unwrap();
         let held = lock(&dir, true).unwrap();
         let writer = {
             let dir = dir.clone();
-            std::thread::spawn(move || {
-                let _lock = lock(&dir, false).unwrap();
-                append_to(&dir.join(EVENTS), &light(now, "b", 8.0)).unwrap();
-            })
+            std::thread::spawn(move || append_line_in(&dir, EVENTS, &light(now, "b", 8.0)).unwrap())
         };
-        // The append waits for the lock.
+        // The append waits for the lock, while a new file takes the place of
+        // the old one, as in a roll-up.
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!writer.is_finished());
+        let new = dir.join("new.jsonl");
+        std::fs::write(&new, light(10, "a", 5.0) + "\n").unwrap();
+        std::fs::rename(&new, &path).unwrap();
         drop(held);
         writer.join().unwrap();
+        // The line is in the new file, not lost in the old one.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n{}\n", light(10, "a", 5.0), light(now, "b", 8.0))
+        );
         // And the other way: the roll-up waits for the append.
         let appending = lock(&dir, false).unwrap();
         let roller = {
