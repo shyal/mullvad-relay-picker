@@ -4,6 +4,9 @@ use crate::Res;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 #[cfg(target_os = "macos")]
 const CACHE: &str = "/Library/Caches/mullvad-vpn/relays.json";
@@ -184,9 +187,93 @@ fn distance_km(a: (f64, f64), b: (f64, f64)) -> f64 {
     2.0 * 6371.0 * h.sqrt().asin()
 }
 
-pub fn load() -> Res<Relays> {
-    let text = std::fs::read_to_string(CACHE).map_err(|e| format!("cannot read {CACHE}: {e}"))?;
+fn read(path: &Path) -> Res<Relays> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     parse(&text)
+}
+
+/// What `Live` compares to tell whether Mullvad changed its file: the
+/// modification time and the length, which one stat gives.
+type Version = (SystemTime, u64);
+
+fn version(path: &Path) -> std::io::Result<Version> {
+    let meta = std::fs::metadata(path)?;
+    Ok((meta.modified()?, meta.len()))
+}
+
+/// Mullvad's relay list, for a process that can run for weeks (`watch`, `ui`
+/// and `run`). Mullvad updates its file from time to time, and `current` reads
+/// it again whenever its modification time or length has changed, so that new
+/// relays reach the pool and a relay with a new key is tested with that key.
+/// The test loop and the history page share one `Live`, so they both get the
+/// new list.
+pub struct Live {
+    path: PathBuf,
+    state: Mutex<State>,
+}
+
+struct State {
+    relays: Arc<Relays>,
+    /// The version of the file that `relays` came from, if the stat worked.
+    version: Option<Version>,
+    /// A read failed after the last one that worked, and the log has said so.
+    failed: bool,
+}
+
+impl Live {
+    /// Read Mullvad's relay list. Without it the program can't start.
+    pub fn load() -> Res<Live> {
+        Live::open(Path::new(CACHE))
+    }
+
+    fn open(path: &Path) -> Res<Live> {
+        // The stat comes before the read, so that if the file changes in
+        // between, the next `current` reads it again.
+        let version = version(path).ok();
+        let state = State {
+            relays: Arc::new(read(path)?),
+            version,
+            failed: false,
+        };
+        Ok(Live {
+            path: path.to_owned(),
+            state: Mutex::new(state),
+        })
+    }
+
+    /// The relay list, read again first if Mullvad changed its file, which
+    /// costs one stat when it hasn't. If the file can't be read, for example
+    /// because Mullvad is in the middle of writing it, the old list stays and
+    /// the next call tries again, with one line in the log until a read works.
+    pub fn current(&self) -> Arc<Relays> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let read = match version(&self.path) {
+            Ok(version) if Some(version) == state.version => return Arc::clone(&state.relays),
+            Ok(version) => read(&self.path).map(|relays| (relays, version)),
+            Err(e) => Err(format!("cannot read {}: {e}", self.path.display()).into()),
+        };
+        match read {
+            Ok((relays, version)) => {
+                crate::log(format!(
+                    "Mullvad's relay list changed, so it was read again: {} active relays",
+                    relays.relays.len()
+                ));
+                *state = State {
+                    relays: Arc::new(relays),
+                    version: Some(version),
+                    failed: false,
+                };
+            }
+            Err(e) if !state.failed => {
+                crate::log(format!(
+                    "Mullvad's relay list changed but can't be read, so the old one stays: {e}"
+                ));
+                state.failed = true;
+            }
+            Err(_) => {}
+        }
+        Arc::clone(&state.relays)
+    }
 }
 
 /// The relay list from the text of Mullvad's file. A relay that is not active is left out.
@@ -205,6 +292,21 @@ fn parse(text: &str) -> Res<Relays> {
 #[cfg(test)]
 pub fn example() -> Relays {
     parse(tests::FILE).unwrap()
+}
+
+/// The relay list of `example` as a `Live` whose file isn't there, so that it
+/// keeps that list, and counts as having logged that already.
+#[cfg(test)]
+pub fn example_live() -> Live {
+    let state = State {
+        relays: Arc::new(example()),
+        version: None,
+        failed: true,
+    };
+    Live {
+        path: PathBuf::from("/nonexistent/relays.json"),
+        state: Mutex::new(state),
+    }
 }
 
 /// A relay list for the tests: for each city (location, latitude, longitude,
@@ -418,6 +520,60 @@ mod tests {
             names(relays.near(pool, got, 1, &|_| false)),
             ["se-got-wg-001", "se-sto-wg-001"]
         );
+    }
+
+    /// Write `text` as the file at `path`, with its modification time `secs`
+    /// after `start`, as a file that Mullvad changed: two writes in one test
+    /// can come within one tick of the clock of the file system.
+    fn write(path: &Path, text: &str, start: SystemTime, secs: u64) {
+        std::fs::write(path, text).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(start + std::time::Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
+    fn a_changed_file_is_read_again_and_a_broken_one_keeps_the_old_list() {
+        let dir = std::env::temp_dir().join(format!("mullvad-relay-picker-{}-reload", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("relays.json");
+        let start = SystemTime::now();
+        write(&path, FILE, start, 0);
+        let live = Live::open(&path).unwrap();
+        let first = live.current();
+        let key = |relays: &Relays| relays.get("se-got-wg-001").unwrap().public_key.clone();
+        assert_eq!(key(&first), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        // The file didn't change: the same list, not read again.
+        assert!(Arc::ptr_eq(&first, &live.current()));
+
+        // Mullvad gives se-got-wg-001 a new key and adds a relay.
+        let new_key = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let added = r#"{"hostname": "se-got-wg-003", "active": true, "location": "se-got", "provider": "a",
+           "public_key": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=", "ipv4_addr_in": "192.0.2.5"},"#;
+        let changed = FILE
+            .replacen("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", new_key, 1)
+            .replacen(r#""relays": ["#, &format!(r#""relays": [{added}"#), 1);
+        write(&path, &changed, start, 10);
+        let second = live.current();
+        assert_eq!(key(&second), new_key);
+        assert_eq!(
+            names(second.matching(&["got".into()]).unwrap()),
+            ["se-got-wg-003", "se-got-wg-001"]
+        );
+        // Whoever still holds the old list keeps it whole.
+        assert_eq!(key(&first), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+
+        // In the middle of a write, and then gone: the list stays.
+        write(&path, &FILE[..200], start, 20);
+        assert!(Arc::ptr_eq(&second, &live.current()));
+        assert!(live.state.lock().unwrap().failed);
+        std::fs::remove_file(&path).unwrap();
+        assert!(Arc::ptr_eq(&second, &live.current()));
+        // Once the write is done, the list is new.
+        write(&path, FILE, start, 30);
+        assert_eq!(key(&live.current()), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        assert!(!live.state.lock().unwrap().failed);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

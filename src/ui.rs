@@ -4,7 +4,7 @@
 //! It has two addresses: `/` is the page, `/data.json` is the data of the page.
 //! `/data.json?since=<Unix time>` has only the recent events: see `recent`.
 
-use crate::relays::Relays;
+use crate::relays::{Live, Relays};
 use crate::{mullvad, store, Res};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -23,7 +23,8 @@ pub fn listen(port: u16) -> Res<TcpListener> {
 
 /// Answer each request. This function has no end. `countries` are the
 /// `--countries` of the test loop, for the pool in the data. See `crate::pool`.
-pub fn serve(listener: TcpListener, relays: &Relays, countries: &[String]) {
+/// Each data.json has the relay list as it is then: see `Live::current`.
+pub fn serve(listener: TcpListener, relays: &Live, countries: &[String]) {
     std::thread::scope(|scope| {
         for stream in listener.incoming().flatten() {
             scope.spawn(move || {
@@ -79,7 +80,7 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 ///
 /// A head that is too long, too slow or cut short also gets no reply, and a
 /// write of the reply gives up after `HEAD_TIME`.
-fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::io::Result<()> {
+fn answer(mut stream: TcpStream, relays: &Live, countries: &[String]) -> std::io::Result<()> {
     let port = stream.local_addr()?.port();
     stream.set_write_timeout(Some(HEAD_TIME))?;
     let mut timed = Timed {
@@ -93,7 +94,11 @@ fn answer(mut stream: TcpStream, relays: &Relays, countries: &[String]) -> std::
         match path(&head) {
             "/" => ("200 OK", "text/html; charset=utf-8", PAGE.to_owned()),
             "/data.json" => match since(&head) {
-                Ok(since) => ("200 OK", "application/json", data(relays, countries, since).to_string()),
+                Ok(since) => (
+                    "200 OK",
+                    "application/json",
+                    data(&relays.current(), countries, since).to_string(),
+                ),
                 Err(()) => ("400 Bad Request", "text/plain", BAD_SINCE.to_owned()),
             },
             _ => ("404 Not Found", "text/plain", "not found".to_owned()),
@@ -703,7 +708,7 @@ mod tests {
     fn start() -> u16 {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let relays: &'static Relays = Box::leak(Box::new(crate::relays::example()));
+        let relays: &'static Live = Box::leak(Box::new(crate::relays::example_live()));
         std::thread::spawn(move || serve(listener, relays, &[]));
         port
     }

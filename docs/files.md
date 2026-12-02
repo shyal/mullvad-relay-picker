@@ -80,4 +80,11 @@ listed, not the repeat of a slow run. The reasons are:
 
 ## The relay list
 
-The program reads the relay list the Mullvad app keeps on disk.
+The program reads the relay list the Mullvad app keeps on disk. Mullvad
+updates that file from time to time, and since `watch` (and the menu bar app's
+job with it) can run for weeks, it checks the file's modification time before
+each test and reads it again when it has changed, so new relays join the pool
+and a relay with a new key is tested with that key. The history page does the
+same each time it's asked for data. If the file can't be read at that moment,
+for example because Mullvad is halfway through writing it, the old list stays
+in use, the log says so once, and the next check tries again.
