@@ -30,6 +30,26 @@ mullvad account login "$MULLVAD_ACCOUNT" > /dev/null 2>&1 || fail "login (the ac
 mullvad auto-connect set off > /dev/null
 mullvad lan set allow > /dev/null
 i=0; until [ -s /var/cache/mullvad-vpn/relays.json ]; do i=$((i + 1)); [ $i -lt 30 ] || fail "no relay list"; sleep 1; done
+# cargo test parses a saved `mullvad relay get` for each version of Mullvad it
+# was checked against (tests/fixtures/mullvad-relay-get). The image has the
+# stable release of Mullvad that was current when the image was built, since
+# docker build reuses the cached image unless it is given --no-cache. This is
+# checked before the steps, because a new format can make the first of them
+# fail, and the output printed here is what a new fixture starts from. Only
+# the file's existence is checked, since its contents depend on the relay
+# settings it was taken with.
+version=$(mullvad --version | awk '{print $2}')
+[ -n "$version" ] || fail "mullvad --version gives no version"
+missing=
+if [ ! -f "/src/tests/fixtures/mullvad-relay-get/$version.txt" ]; then
+  missing="no relay get fixture for mullvad-cli $version: add tests/fixtures/mullvad-relay-get/$version.txt, see docs/development.md"
+  echo "the output of mullvad relay get here, from mullvad-cli $version:"
+  mullvad relay get || true
+  echo "$missing"
+  # A step that fails gives this hint again after its error, and if they all
+  # pass, the end of the script fails on it.
+  trap '[ $? -eq 0 ] || echo "$missing"' EXIT
+fi
 # A new key reaches the relays one after the other. Before that, a relay gives
 # no handshake. The network of a new container also drops connects at first.
 echo "wait 120 s: the new key must reach the relays"
@@ -79,4 +99,8 @@ new=$(selected)
 exits_through "$new" || fail "the traffic does not leave through $new"
 echo "the traffic leaves through $new"
 
+if [ -n "$missing" ]; then
+  trap - EXIT
+  fail "$missing"
+fi
 echo "PASS"
