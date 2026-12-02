@@ -913,7 +913,7 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
         tls: tunnel::tls_config(),
         dry_run,
         countries,
-        missing: Vec::new(),
+        missing: None,
         pool: Vec::new(),
         pinged: Vec::new(),
         ping_order: Vec::new(),
@@ -978,6 +978,24 @@ fn missing_line(relays: &Relays, missing: &[String], kept: &[String]) -> String 
     format!("{}, so the pool is {rest}", why.join("; "))
 }
 
+/// The line about the countries with no relay, `missing`, that goes in the log,
+/// if any: only one that differs from the last one logged, which `last` keeps,
+/// so that a country whose relays Mullvad deactivated and then removed is
+/// logged again with the new reason. Once none is missing, the line says that
+/// each has a relay again, but only if one was missing before, so that a start
+/// with all of them there is quiet.
+fn missing_news(last: &mut Option<String>, relays: &Relays, missing: &[String], kept: &[String]) -> Option<String> {
+    if missing.is_empty() {
+        return last.take().map(|_| missing_line(relays, missing, kept));
+    }
+    let line = missing_line(relays, missing, kept);
+    if last.as_deref() == Some(line.as_str()) {
+        return None;
+    }
+    *last = Some(line.clone());
+    Some(line)
+}
+
 fn join(locations: &[&String]) -> String {
     locations.iter().map(|l| l.as_str()).collect::<Vec<_>>().join(", ")
 }
@@ -1031,9 +1049,10 @@ struct Watch<'a> {
     /// with no relay at that time (see `split_locations`). Empty: the location
     /// set in Mullvad.
     countries: Vec<String>,
-    /// The countries of `countries` that had no relay at the last pool, as the
-    /// log last said.
-    missing: Vec<String>,
+    /// The last line about countries of `countries` with no relay that went in
+    /// the log, as `missing_line` gave it, or `None` while each of them has a
+    /// relay. See `missing_news`.
+    missing: Option<String>,
     /// The relays that `watch` can change to. See `pool`.
     pool: Vec<String>,
     /// The relays of the pool that the last ping that worked covered, and that
@@ -1451,9 +1470,8 @@ impl Watch<'_> {
     /// showed a network that is not stable. `current`: the relay that Mullvad has.
     fn refresh_pool(&mut self, current: Option<&str>) -> Res<bool> {
         let (countries, missing) = split_locations(&self.relays, &self.countries);
-        if missing != self.missing {
-            log(missing_line(&self.relays, &missing, &countries));
-            self.missing = missing;
+        if let Some(line) = missing_news(&mut self.missing, &self.relays, &missing, &countries) {
+            log(line);
         }
         let (pool, name) = pool(&self.relays, &countries)?;
         let pool = hostnames(&pool);
@@ -1962,7 +1980,7 @@ mod tests {
             tls: tunnel::tls_config(),
             dry_run: true,
             countries: Vec::new(),
-            missing: Vec::new(),
+            missing: None,
             pool: Vec::new(),
             pinged: Vec::new(),
             ping_order: Vec::new(),
@@ -2301,8 +2319,12 @@ mod tests {
             let (pool, name) = pool_from(relays, &kept, &se).unwrap();
             (hostnames(&pool), name, missing)
         };
+        let se_only = ["se".to_owned()];
+        let mut logged = None;
         let before = relays::example();
         assert_eq!(pool(&before).0.len(), 3);
+        // A start with each country there says nothing.
+        assert_eq!(missing_news(&mut logged, &before, &[], &countries), None);
         // Mullvad removes the last relay of Germany: Sweden stays the pool.
         let mut after = relays::example();
         after.relays.retain(|r| r.country() != "de");
@@ -2313,24 +2335,28 @@ mod tests {
             ("se", ["de".to_owned()].as_slice())
         );
         assert_eq!(
-            missing_line(&after, &missing, &["se".into()]),
-            "no active relay in de for now, so the pool is se"
+            missing_news(&mut logged, &after, &missing, &se_only).as_deref(),
+            Some("no active relay in de for now, so the pool is se")
         );
+        assert_eq!(missing_news(&mut logged, &after, &missing, &se_only), None);
         // Mullvad's file drops the places of the relays it removed, so a
-        // country that is gone reads the same as one that never was.
+        // country that is gone reads the same as one that never was, and the
+        // log says so again although the same country is missing.
         after.locations.retain(|l, _| !l.starts_with("de-"));
         assert_eq!(
-            missing_line(&after, &missing, &["se".into()]),
-            "nothing in Mullvad's relay list matches de, so the pool is se"
+            missing_news(&mut logged, &after, &missing, &se_only).as_deref(),
+            Some("nothing in Mullvad's relay list matches de, so the pool is se")
         );
+        assert_eq!(missing_news(&mut logged, &after, &missing, &se_only), None);
         // And adds one again: Germany is back.
         let (relays, name, missing) = pool(&before);
         assert_eq!(relays.len(), 3);
         assert_eq!((name.as_str(), missing.len()), ("se, de", 0));
         assert_eq!(
-            missing_line(&before, &[], &countries),
-            "each of se, de has a relay again"
+            missing_news(&mut logged, &before, &missing, &countries).as_deref(),
+            Some("each of se, de has a relay again")
         );
+        assert_eq!(missing_news(&mut logged, &before, &missing, &countries), None);
     }
 
     #[test]
