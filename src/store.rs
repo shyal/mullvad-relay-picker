@@ -559,6 +559,24 @@ mod tests {
     }
 
     #[test]
+    fn the_latest_test_of_a_relay_is_its_last_line() {
+        let samples = concat!(
+            r#"{"relay":"r","at":20,"handshake_ms":1,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":1}"#,
+            "\n",
+            r#"{"relay":"r","at":10,"handshake_ms":1,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":2}"#,
+            "\n",
+            r#"{"relay":"direct","at":10,"handshake_ms":0,"dns_ms":1,"idle_ms":1,"loaded_ms":1,"down_mbps":3}"#,
+            "\nnot json\n"
+        );
+        let full: Full = fold(samples);
+        // The last in the file, even with an older time.
+        assert_eq!((full.latest["r"].at, full.latest["r"].down_mbps), (10, 2.0));
+        // The direct line is kept too.
+        assert_eq!(full.latest["direct"].down_mbps, 3.0);
+        assert_eq!(full.latest.len(), 2);
+    }
+
+    #[test]
     fn usual_speed_is_the_median_of_the_newest_tests_with_a_result() {
         let line = |relay: &str, at: u64, mbps: f64| {
             format!(
