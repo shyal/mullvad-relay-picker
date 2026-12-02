@@ -1051,11 +1051,13 @@ struct Watch<'a> {
     test_current: bool,
     /// The relay that Mullvad was connected to at the last path check.
     connected: Option<Option<String>>,
-    /// A relay that `watch` does not change, and has said so in the log: one
-    /// outside the pool or missing from the list that the user selected by
-    /// hand, or with --dry-run, one it showed a change or a scan for. It is
-    /// always this step's relay, and is cleared once Mullvad has another.
-    left_alone: Option<String>,
+    /// A relay that `watch` does not change, and has said so in the log, with
+    /// the reason it gave there: one outside the pool or missing from the list
+    /// that the user selected by hand, or with --dry-run, one it showed a
+    /// change or a scan for. It is always this step's relay, and is cleared
+    /// once Mullvad has another, while a new reason for the same relay goes in
+    /// the log again (see `leave_alone`).
+    left_alone: Option<(String, Reason)>,
     /// The small tests with no handshake since the last one with a handshake. See `SILENT_HINT`.
     silent: usize,
     /// The last line about a missing pool written to the log, as `no_pool_line`
@@ -1125,6 +1127,37 @@ fn no_pool_line(error: &str, tested: bool) -> String {
     format!("no pool, so {then}: {error}")
 }
 
+/// Why `watch` leaves Mullvad's relay alone: see `Watch::left_alone`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reason {
+    /// The user selected the relay by hand and it is outside the pool (see `Outside::LeftAlone`).
+    OutsidePool,
+    /// The user selected the relay by hand and it is not an active relay of
+    /// the list (see `Unlisted::LeftAlone`).
+    Unlisted,
+    /// With --dry-run, a full test showed the change from this relay, which is outside the pool.
+    ChangeShown,
+    /// With --dry-run, a scan showed the change from this relay, which is not
+    /// an active relay of the list.
+    ScanShown,
+}
+
+/// Whether `left_alone` (see `Watch`) has `hostname` for this `reason`.
+fn is_left_alone(left_alone: Option<&(String, Reason)>, hostname: &str, reason: Reason) -> bool {
+    left_alone.is_some_and(|(h, r)| h == hostname && *r == reason)
+}
+
+/// Whether the log needs a line saying that `watch` leaves `hostname` alone for
+/// this `reason`, which `left_alone` (see `Watch`) then keeps: only if it hasn't
+/// said so already, so the same relay with another reason gets a line again,
+/// since the old line no longer says why, for example when the user selected a
+/// relay outside the pool by hand and Mullvad then removes it from the list.
+fn leave_alone(left_alone: &mut Option<(String, Reason)>, hostname: &str, reason: Reason) -> bool {
+    let new = !is_left_alone(left_alone.as_ref(), hostname, reason);
+    *left_alone = Some((hostname.to_owned(), reason));
+    new
+}
+
 /// What `step` does when Mullvad's relay is not an active relay of the list.
 #[derive(Debug, PartialEq)]
 enum Unlisted {
@@ -1149,11 +1182,11 @@ fn unlisted(
     selected: Option<&str>,
     setting: Option<&str>,
     saved: Option<&(String, String)>,
-    left_alone: Option<&str>,
+    left_alone: Option<&(String, Reason)>,
 ) -> Unlisted {
     match selected {
         Some(hostname) if setting == selected && !mullvad::set_by_this_program(saved, hostname) => Unlisted::LeftAlone,
-        Some(_) if dry_run && selected == left_alone => Unlisted::Shown,
+        Some(hostname) if dry_run && is_left_alone(left_alone, hostname, Reason::ScanShown) => Unlisted::Shown,
         _ => Unlisted::Scan,
     }
 }
@@ -1224,7 +1257,7 @@ impl Watch<'_> {
         let selected = now_connected.or(setting.clone());
         // Each place that sets `left_alone` sets it to this step's relay, so
         // once Mullvad has another relay, that one is new to the log.
-        if self.left_alone != selected {
+        if self.left_alone.as_ref().map(|(h, _)| h) != selected.as_ref() {
             self.left_alone = None;
         }
         // The network is not stable: a test now can make a good relay look bad.
@@ -1247,17 +1280,20 @@ impl Watch<'_> {
                 false
             }
             Outside::LeftAlone => {
-                if self.left_alone.as_deref() != Some(&current.hostname) {
+                if leave_alone(&mut self.left_alone, &current.hostname, Reason::OutsidePool) {
                     log(format!(
                         "{} is not in the pool, and it was selected by hand in Mullvad: no change while Mullvad has it",
                         current.hostname
                     ));
-                    self.left_alone = Some(current.hostname.clone());
                 }
                 return Ok(());
             }
             // With --dry-run, the change was in the log already.
-            Outside::Replace if self.dry_run && self.left_alone.as_deref() == Some(&current.hostname) => return Ok(()),
+            Outside::Replace
+                if self.dry_run && is_left_alone(self.left_alone.as_ref(), &current.hostname, Reason::ChangeShown) =>
+            {
+                return Ok(())
+            }
             Outside::Replace => {
                 log(format!(
                     "{} is not in the pool: change to a relay of the pool",
@@ -1305,22 +1341,27 @@ impl Watch<'_> {
             selected.as_deref(),
             setting,
             saved.as_ref(),
-            self.left_alone.as_deref(),
+            self.left_alone.as_ref(),
         ) {
             Unlisted::LeftAlone => {
-                if let Some(hostname) = selected.filter(|h| self.left_alone.as_ref() != Some(h)) {
+                if let Some(hostname) = selected.filter(|h| leave_alone(&mut self.left_alone, h, Reason::Unlisted)) {
                     log(format!(
                         "{hostname} is not an active relay in Mullvad's list, and it was selected by hand: no change while Mullvad has it"
                     ));
-                    self.left_alone = Some(hostname);
                 }
                 return Ok(());
             }
             Unlisted::Shown => return Ok(()),
-            // Without a pool there is nothing to scan, and a scan would only
-            // stop with the error that the log already has.
-            Unlisted::Scan if self.no_pool.is_some() => return Ok(()),
-            Unlisted::Scan => {}
+            Unlisted::Scan => {
+                // Whatever reason the log gave before to leave the relay alone
+                // no longer holds, as in `step` for a relay of the pool.
+                self.left_alone = None;
+                // Without a pool there is nothing to scan, and a scan would
+                // only stop with the error that the log already has.
+                if self.no_pool.is_some() {
+                    return Ok(());
+                }
+            }
         }
         if let Some(line) = scan_wait_line(selected.as_deref(), &mullvad::state()?) {
             if waited.as_ref() != Some(&line) {
@@ -1344,7 +1385,7 @@ impl Watch<'_> {
         )?;
         if let Some(hostname) = selected.filter(|_| self.dry_run) {
             log(format!("no more scans while Mullvad has {hostname}"));
-            self.left_alone = Some(hostname);
+            self.left_alone = Some((hostname, Reason::ScanShown));
         }
         Ok(())
     }
@@ -1566,7 +1607,7 @@ impl Watch<'_> {
             if outside {
                 // Each later step would show the same change with one more full test.
                 log(format!("no more tests while Mullvad has {}", current.hostname));
-                self.left_alone = Some(current.hostname.clone());
+                self.left_alone = Some((current.hostname.clone(), Reason::ChangeShown));
             }
         } else {
             mullvad::select(&target.hostname, &[])?;
@@ -1824,6 +1865,9 @@ mod tests {
         let dead = Some("se-got-wg-001");
         let set = ("se-got-wg-001".to_owned(), "country se".to_owned());
         let set = Some(&set);
+        let left = |hostname: &str, reason| Some((hostname.to_owned(), reason));
+        let shown = left("se-got-wg-001", Reason::ScanShown);
+        let shown = shown.as_ref();
         for dry_run in [false, true] {
             // Mullvad is set to a country and picked the dead relay, or this
             // program set it: a scan.
@@ -1832,7 +1876,13 @@ mod tests {
             // The user selected it by hand: it stays, so as not to leave
             // their country, also after this program set another relay.
             assert_eq!(unlisted(dry_run, dead, dead, None, None), Unlisted::LeftAlone);
-            assert_eq!(unlisted(dry_run, dead, dead, None, dead), Unlisted::LeftAlone);
+            for reason in [Reason::Unlisted, Reason::OutsidePool] {
+                let left_alone = left("se-got-wg-001", reason);
+                assert_eq!(
+                    unlisted(dry_run, dead, dead, None, left_alone.as_ref()),
+                    Unlisted::LeftAlone
+                );
+            }
             let other = ("se-sto-wg-001".to_owned(), "country se".to_owned());
             assert_eq!(unlisted(dry_run, dead, dead, Some(&other), None), Unlisted::LeftAlone);
             // The tunnel is up on the dead relay, while the setting is now another relay.
@@ -1844,11 +1894,33 @@ mod tests {
             assert_eq!(unlisted(dry_run, None, None, None, None), Unlisted::Scan);
         }
         // Mullvad changes to the relay that the scan found.
-        assert_eq!(unlisted(false, dead, None, None, dead), Unlisted::Scan);
+        assert_eq!(unlisted(false, dead, None, None, shown), Unlisted::Scan);
         // With --dry-run Mullvad keeps the dead relay: one scan, until Mullvad has another.
-        assert_eq!(unlisted(true, dead, None, None, dead), Unlisted::Shown);
-        assert_eq!(unlisted(true, dead, dead, set, dead), Unlisted::Shown);
-        assert_eq!(unlisted(true, dead, None, None, Some("de-fra-wg-001")), Unlisted::Scan);
+        assert_eq!(unlisted(true, dead, None, None, shown), Unlisted::Shown);
+        assert_eq!(unlisted(true, dead, dead, set, shown), Unlisted::Shown);
+        let other = left("de-fra-wg-001", Reason::ScanShown);
+        assert_eq!(unlisted(true, dead, None, None, other.as_ref()), Unlisted::Scan);
+        // The change shown was from a relay outside the pool, which has since
+        // left the list: the scan is new.
+        let change = left("se-got-wg-001", Reason::ChangeShown);
+        assert_eq!(unlisted(true, dead, None, None, change.as_ref()), Unlisted::Scan);
+    }
+
+    #[test]
+    fn a_relay_left_alone_for_a_new_reason_is_logged_again() {
+        let (got, sto) = ("se-got-wg-001", "se-sto-wg-001");
+        let mut left_alone = None;
+        assert!(leave_alone(&mut left_alone, got, Reason::OutsidePool));
+        assert!(!leave_alone(&mut left_alone, got, Reason::OutsidePool));
+        // The relay selected by hand outside the pool leaves the list, and the
+        // reverse: the log says so.
+        assert!(leave_alone(&mut left_alone, got, Reason::Unlisted));
+        assert!(!leave_alone(&mut left_alone, got, Reason::Unlisted));
+        assert!(leave_alone(&mut left_alone, got, Reason::OutsidePool));
+        assert!(leave_alone(&mut left_alone, sto, Reason::OutsidePool));
+        assert!(is_left_alone(left_alone.as_ref(), sto, Reason::OutsidePool));
+        assert!(!is_left_alone(left_alone.as_ref(), got, Reason::OutsidePool));
+        assert!(!is_left_alone(left_alone.as_ref(), sto, Reason::ChangeShown));
     }
 
     #[test]
