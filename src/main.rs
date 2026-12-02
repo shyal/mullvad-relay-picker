@@ -960,7 +960,10 @@ fn split_locations(relays: &Relays, locations: &[String]) -> (Vec<String>, Vec<S
 /// relay again.
 fn missing_line(relays: &Relays, missing: &[String], kept: &[String]) -> String {
     if missing.is_empty() {
-        return format!("each of {} has a relay again", kept.join(", "));
+        return match kept {
+            [one] => format!("{one} has a relay again"),
+            _ => format!("each of {} has a relay again", kept.join(", ")),
+        };
     }
     let (empty, unknown): (Vec<&String>, Vec<&String>) = missing.iter().partition(|l| relays.knows(l));
     let mut why = Vec::new();
@@ -1935,6 +1938,11 @@ mod tests {
             owned: None,
         };
         assert_eq!(pool_names(&[], &chosen(&["ee", "de"])).unwrap(), ["de-fra-wg-001"]);
+        let relays = relays::example();
+        assert_eq!(
+            pool_from(&relays, &[], &chosen(&["ee", "de"])).unwrap().1,
+            "de, given to scan"
+        );
         assert!(pool_names(&[], &chosen(&["ee"])).is_err());
     }
 
@@ -2492,6 +2500,7 @@ mod tests {
             Some("each of se, de has a relay again")
         );
         assert_eq!(missing_news(&mut logged, &before, &missing, &countries), None);
+        assert_eq!(missing_line(&before, &[], &["de".into()]), "de has a relay again");
     }
 
     #[test]
