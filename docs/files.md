@@ -93,10 +93,11 @@ one line per event, each with its Unix time `at`, the `relay` and a `kind`:
 
 `watch` adds a small test every two minutes, which comes to about 60 KB a
 day, so once a small test is more than 30 days old it's rolled into a `day`
-line along with the relay's other small tests from that day, and the file
-stops growing much after the first month. The days are UTC days, and a day is
-only rolled up once all of it is at least 30 days old, so its tests always
-end up in a single line. That line's `at` is the start of the day (midnight
+line along with the relay's other small tests from that day, and after the
+first month the file grows by only a few KB a day, one line for each relay
+tested and each refused relay. The days are UTC days, and a day is only
+rolled up once all of it is at least 30 days old, so its tests always end up
+in a single line. That line's `at` is the start of the day (midnight
 UTC), `tests` is how many small tests the relay had that day, `no_answer` is
 how many of those got no handshake, and `ms` is the median of the rest, the
 lower of the middle two when there's an even number of them, since a small
@@ -108,9 +109,9 @@ handshake the line has no `ms`. For example:
 ```
 
 Full tests, refused relays and changes are never rolled up, since there are
-only a few of each a day. On the history page, a `day` line is a single point
-on the small-test chart, at midday, and the table weights its median by the
-number of tests with a handshake it stands for. Older versions of the
+far fewer of them than small tests. On the history page, a `day` line is a
+single point on the small-test chart, at midday, and the table weights its
+median by the number of tests with a handshake it stands for. Older versions of the
 program, the page and the menu bar app don't know the `day` kind and just
 skip those lines.
 
