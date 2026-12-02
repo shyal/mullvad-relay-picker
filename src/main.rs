@@ -1997,6 +1997,13 @@ mod tests {
         }
     }
 
+    /// Asserts that `watch` holds a list other than `old`, where `hostname`
+    /// has `key`.
+    fn assert_new_list(watch: &Watch, old: &Arc<Relays>, hostname: &str, key: &str) {
+        assert!(!Arc::ptr_eq(old, &watch.relays));
+        assert_eq!(watch.relays.get(hostname).unwrap().public_key, key);
+    }
+
     #[test]
     fn a_new_list_forgets_the_results_of_a_relay_with_a_new_key_or_address() {
         let (got, sto, fra) = ("se-got-wg-001", "se-sto-wg-001", "de-fra-wg-001");
@@ -2018,8 +2025,9 @@ mod tests {
             results
         };
         // The same list: nothing changes.
-        let relays = watch.follow_list();
-        assert!(Arc::ptr_eq(&relays, &watch.relays));
+        let before = Arc::clone(&watch.relays);
+        watch.follow_list();
+        assert!(Arc::ptr_eq(&before, &watch.relays));
         assert_eq!(tested(&watch), [fra, got, sto]);
         assert_eq!(watch.pinged_at, pinged_at);
 
@@ -2033,23 +2041,27 @@ mod tests {
         };
         assert_eq!(relays::example().relays[2].hostname, fra);
         live.replace(rekeyed(&[(2, "B")]));
-        let relays = watch.follow_list();
-        assert!(Arc::ptr_eq(&relays, &watch.relays));
+        watch.follow_list();
+        assert_new_list(&watch, &before, fra, "B");
         assert_eq!(tested(&watch), [got, sto]);
         assert_eq!(watch.pinged_at, pinged_at);
 
         // A relay of the pool gets a new key: the pool is pinged again.
         assert_eq!(relays::example().relays[0].hostname, got);
+        let before = Arc::clone(&watch.relays);
         live.replace(rekeyed(&[(2, "B"), (0, "C")]));
         watch.follow_list();
+        assert_new_list(&watch, &before, got, "C");
         assert_eq!(tested(&watch), [sto]);
         assert_eq!(watch.pinged_at, None);
 
         // A new list with the same keys and addresses only takes the place of the old one.
         watch.pinged_at = pinged_at;
+        let before = Arc::clone(&watch.relays);
         live.replace(rekeyed(&[(2, "B"), (0, "C")]));
-        let relays = watch.follow_list();
-        assert!(Arc::ptr_eq(&relays, &watch.relays));
+        watch.follow_list();
+        assert!(!Arc::ptr_eq(&before, &watch.relays));
+        assert!(Arc::ptr_eq(&live.current(), &watch.relays));
         assert_eq!(tested(&watch), [sto]);
         assert_eq!(watch.pinged_at, pinged_at);
     }
