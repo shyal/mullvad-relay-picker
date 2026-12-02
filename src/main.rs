@@ -909,6 +909,7 @@ fn watch(relays: &Relays, interval: Duration, countries: Vec<String>, dry_run: b
         connected: None,
         left_alone: None,
         silent: 0,
+        no_pool: None,
     };
     loop {
         // An error, for example no internet, does not stop the loop.
@@ -998,6 +999,11 @@ struct Watch<'a> {
     left_alone: Option<String>,
     /// The small tests with no handshake since the last one with a handshake. See `SILENT_HINT`.
     silent: usize,
+    /// The error of the pool, while there is none, as the log has it. The same
+    /// error at the next step is not logged again, so that, for example, an
+    /// output of `mullvad relay get` that cannot be read after a Mullvad update
+    /// is in the log once, not every two minutes.
+    no_pool: Option<String>,
 }
 
 /// After this many small tests in a row with no handshake, `watch` says that
@@ -1040,22 +1046,16 @@ impl<'r> Watch<'r> {
         }
         let setting = mullvad::selected_relay()?;
         let selected = now_connected.or(setting.clone());
-        match self.refresh_pool(selected.as_deref()) {
-            Ok(true) => {}
-            // The network is not stable: a test now can make a good relay look bad.
-            Ok(false) => return Ok(()),
-            Err(e) => {
-                // For example Mullvad is set to a custom list. The old pool can be
-                // one the user no longer wants: test the current relay only.
-                log(format!("no pool ({e}): the current relay only is tested"));
-                self.pool.clear();
-                self.pinged.clear();
-                self.ping_order.clear();
-                self.pinged_at = None;
-            }
+        // The network is not stable: a test now can make a good relay look bad.
+        if !self.pool_or_none(selected.as_deref()) {
+            return Ok(());
         }
 
         let Some(current) = selected.as_deref().and_then(|h| relays.get(h)) else {
+            // With no pool, a scan stops with the error that is in the log already.
+            if self.no_pool.is_some() {
+                return Ok(());
+            }
             // Mullvad is set to a city or a country: start from a scan.
             log("no relay is selected: scan".into());
             scan(
@@ -1111,6 +1111,31 @@ impl<'r> Watch<'r> {
             return Ok(());
         }
         self.full_test_and_change(target, current, outside)
+    }
+
+    /// `refresh_pool`, or with no pool, an empty one. Returns false if the
+    /// network is not stable.
+    fn pool_or_none(&mut self, current: Option<&str>) -> bool {
+        match self.refresh_pool(current) {
+            Ok(stable) => {
+                self.no_pool = None;
+                stable
+            }
+            Err(e) => {
+                // For example Mullvad is set to a custom list. The old pool can be
+                // one the user no longer wants: test the current relay only.
+                let e = e.to_string();
+                if self.no_pool.as_ref() != Some(&e) {
+                    log(format!("no pool ({e}): the current relay only is tested"));
+                }
+                self.no_pool = Some(e);
+                self.pool.clear();
+                self.pinged.clear();
+                self.ping_order.clear();
+                self.pinged_at = None;
+                true
+            }
+        }
     }
 
     /// Read the pool again: the user can change the settings of Mullvad at any

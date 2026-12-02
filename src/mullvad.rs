@@ -101,7 +101,7 @@ fn parse_state(status_json: &str) -> Res<State> {
 /// the setting from before, so they stay the pool: see `CHOSEN`.
 pub fn select(hostname: &str, chosen: &[String]) -> Res<()> {
     let before = run(&["relay", "get"]).and_then(|text| {
-        let location = before(&text, saved().as_ref(), chosen)?;
+        let location = before(&text, saved().as_ref(), chosen).map_err(|e| unreadable(&e))?;
         Ok((parse_selected(&text), location))
     });
     let location = match before {
@@ -225,7 +225,24 @@ fn setting<'a>(relay_get: &'a str, name: &str) -> Res<&'a str> {
         .lines()
         .find_map(|l| l.trim().strip_prefix(name))
         .map(str::trim)
-        .ok_or_else(|| format!("no \"{name}\" in the output of mullvad relay get"))?)
+        .ok_or_else(|| format!("no \"{name}\" line"))?)
+}
+
+/// The error for a `mullvad relay get` that this program cannot read, with the
+/// reason. Its output is text for people, with no JSON form (as of mullvad-cli
+/// 2026.5), so a new version of Mullvad can change it. The tests read the
+/// output of each version that this program was checked against: see
+/// tests/fixtures/mullvad-relay-get.
+fn unreadable(reason: &dyn std::fmt::Display) -> String {
+    let version = run(&["--version"])
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_else(|e| format!("this version of Mullvad ({e})"));
+    cannot_read(reason, &version)
+}
+
+/// `version`: for example "mullvad-cli 2026.5", from `mullvad --version`.
+fn cannot_read(reason: &dyn std::fmt::Display, version: &str) -> String {
+    format!("cannot read the output of mullvad relay get ({reason}): its format may have changed in {version}")
 }
 
 pub fn account() -> Res<String> {
@@ -325,7 +342,7 @@ pub fn constraints() -> Res<Constraints> {
         }
         saved = Some(entry);
     }
-    parse_constraints(&relay_get, saved.as_ref())
+    Ok(parse_constraints(&relay_get, saved.as_ref()).map_err(|e| unreadable(&e))?)
 }
 
 /// A stop between the two writes of `select` leaves the relay from before the
@@ -544,6 +561,48 @@ mod tests {
         assert_eq!(parse_selected(city), None);
         assert_eq!(parse_selected("    Location:               country se\n"), None);
         assert_eq!(parse_selected(""), None);
+    }
+
+    #[test]
+    fn every_checked_version_of_relay_get_can_be_read() {
+        // One file for each version of Mullvad, named after `mullvad --version`.
+        // A new format gets a file of its own, and the old ones stay.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mullvad-relay-get");
+        let mut read = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.display();
+            parse_constraints(&text, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let location = setting(&text, "Location:").unwrap();
+            assert_eq!(
+                parse_selected(&text).is_some(),
+                location.contains("hostname "),
+                "{name}"
+            );
+            read += 1;
+        }
+        assert!(read > 0, "no output of mullvad relay get in {}", dir.display());
+        let text = include_str!("../tests/fixtures/mullvad-relay-get/2026.5.txt");
+        assert_eq!(
+            parse_constraints(text, None).unwrap(),
+            Constraints {
+                location: Location::Country("ph".into()),
+                providers: None,
+                owned: None
+            }
+        );
+        assert_eq!(parse_selected(text).as_deref(), Some("ph-mnl-wg-002"));
+    }
+
+    #[test]
+    fn unreadable_relay_get_names_the_mullvad_version() {
+        let new_format = "Relay settings\n    Exit location: city mnl, ph\n";
+        let e = parse_constraints(new_format, None).unwrap_err();
+        assert_eq!(
+            cannot_read(&e, "mullvad-cli 2027.1"),
+            "cannot read the output of mullvad relay get (no \"Location:\" line): its format may have changed in mullvad-cli 2027.1"
+        );
     }
 
     #[test]

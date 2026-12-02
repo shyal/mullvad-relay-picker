@@ -27,9 +27,10 @@ for f in $(git diff --name-only "$base" "$head"); do
     case $f in
         .github/workflows/ci.yml | .github/changes.sh) all ;;
     esac
-    # The program: cargo fmt, clippy, tests, build, coverage.
+    # The program: cargo fmt, clippy, tests, build, coverage. The unit tests
+    # read the files in tests/fixtures.
     case $f in
-        src/* | Cargo.toml | Cargo.lock | clippy.toml | rustfmt.toml | .cargo/config*) rust=true ;;
+        src/* | tests/fixtures/* | Cargo.toml | Cargo.lock | clippy.toml | rustfmt.toml | .cargo/config*) rust=true ;;
     esac
     # The menu bar app, which also bundles the program.
     case $f in

@@ -8,6 +8,21 @@ tests/macos.sh PART [LIMIT]      # the program against this Mac's Mullvad app, w
 tests/container.sh               # the program against a real Mullvad, in a Linux container
 ```
 
+### The output of `mullvad relay get`
+
+`mullvad status -j` gives JSON, but `mullvad relay get` only has text for
+people to read, so the program reads that text line by line and a new
+version of Mullvad could change it. `tests/fixtures/mullvad-relay-get` keeps
+its output for each Mullvad version the program has been checked against,
+in a file named after the version that `mullvad --version` gives (`2026.5.txt`
+for `mullvad-cli 2026.5`), and `cargo test` reads every one of them. When a
+new version changes the format, add its output as a new file and keep the old
+ones, since anyone who hasn't updated Mullvad yet still has the old format.
+If the program can't read the output, `scan` stops with an error that names
+the installed Mullvad version and says the format may have changed, and
+`watch` logs that error once and then tests only the current relay until it
+can read the output again.
+
 ### `tests/macos.sh`
 
 The macOS test is split into short parts, each with a time limit (90 seconds
