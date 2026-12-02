@@ -421,6 +421,14 @@ fn with<T: Fold, R>(follow: &Mutex<Follow<T>>, file: &str, answer: impl FnOnce(&
     answer(follow.update(&path))
 }
 
+/// Bring what is kept of both files up to date now. `watch` calls this when it
+/// starts and right after a roll-up that changed events.jsonl, so the whole
+/// reads happen then and not at some later step.
+pub fn load() {
+    with(&FULL, SAMPLES, |_| ());
+    with(&SMALL, EVENTS, |_| ());
+}
+
 /// The relay of the newest `Change` event: the relay that this program set last.
 pub fn last_change() -> Option<String> {
     with(&SMALL, EVENTS, |small| small.last_change.clone())
