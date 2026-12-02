@@ -110,8 +110,9 @@ handshake the line has no `ms`. For example:
 Full tests, refused relays and changes are never rolled up, since there are
 only a few of each a day. On the history page, a `day` line is a single point
 on the small-test chart, at midday, and the table weights its median by the
-number of tests it stands for. Older versions of the program, the page and
-the menu bar app don't know the `day` kind and just skip those lines.
+number of tests with a handshake it stands for. Older versions of the
+program, the page and the menu bar app don't know the `day` kind and just
+skip those lines.
 
 `watch`, and `run`, which the menu bar app keeps running, roll up the file
 when they start and then once a day. The new file is written next to the old

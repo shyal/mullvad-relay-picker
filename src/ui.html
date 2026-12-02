@@ -395,7 +395,7 @@ function render() {
     const all = tests.filter(x => x.relay === r), s = all.filter(x => !failed(x)), l = small.filter(e => e.relay === r);
     return { r, n: s.length, bad: all.length - s.length, score: median(s.map(score)), idle: median(s.map(x => x.idle_ms)),
       down: median(s.map(x => x.down_mbps)), small: weightedMedian(l.filter(e => e.ms != null).map(e => ({ v: e.ms, w: testCount(e) - lostCount(e) }))), lost: l.reduce((n, e) => n + lostCount(e), 0),
-      seen: Math.max(0, ...all.map(x => x.at), ...l.map(x => x.at)) };
+      seen: Math.max(0, ...all.map(x => x.at), ...l.map(x => x.kind === "day" ? x.at + 43200 : x.at)) };
   }).filter(x => x.seen).sort((a, b) => (Number.isFinite(a.score) ? a.score : 1e12) - (Number.isFinite(b.score) ? b.score : 1e12));
   const top = Math.max(...rows.map(x => x.score).filter(Number.isFinite), 1);
   const table = $("relays"); table.replaceChildren();
@@ -428,7 +428,7 @@ function render() {
     li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
   }
   const directTests = d.samples.filter(x => x.relay === "direct").length;
-  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and" + (shown() ? ", in this time range, " : " ") + events.length + " events. Updated " + clock(Date.now() / 1000) + ".";
+  $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and" + (shown() ? ", in this time range, " : " ") + small.reduce((n, e) => n + testCount(e), 0) + " small tests and " + (events.length - small.length) + " other events. Updated " + clock(Date.now() / 1000) + ".";
 }
 
 /* The server sends the events from the start of the range, or all of them for "All",

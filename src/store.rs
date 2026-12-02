@@ -208,11 +208,12 @@ struct Day {
 
 /// `text`, whole lines of events.jsonl, with the small tests from before
 /// `cutoff` rolled up: the tests of each relay on each UTC day become one `Day`
-/// line, in the place of the first of them, so each relay's lines stay in the
-/// order of time, though a `Day` line, at midnight, can come after another
-/// relay's later lines. Each other line stays as it is, even one that cannot
-/// be read. Also the number of small tests rolled up. `None` if there are
-/// none, so a second roll-up changes nothing.
+/// line, in the place of the first of them, so each relay's small tests stay
+/// in the order of time, though a `Day` line, at midnight, can come after the
+/// relay's other lines from earlier that day and after other relays' later
+/// lines. Each other line stays as it is, even one that cannot be read. Also
+/// the number of small tests rolled up. `None` if there are none, so a second
+/// roll-up changes nothing.
 fn roll(text: &[u8], cutoff: u64) -> Option<(Vec<u8>, usize)> {
     let mut slots = Vec::new();
     let mut days: Vec<Day> = Vec::new();
