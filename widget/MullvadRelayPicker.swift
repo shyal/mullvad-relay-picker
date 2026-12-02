@@ -210,6 +210,15 @@ struct History {
         return saved.filter { code in countries.contains { $0.code == code } }
     }
 
+    /// The saved countries with no relay in the list now. The job keeps them and
+    /// takes them up again once a new relay list has them, so the menu keeps
+    /// them too, though it doesn't show them.
+    var unknownSavedCountries: [String] {
+        let saved = savedCountries
+        if saved == ["all"] { return [] }
+        return saved.filter { code in !countries.contains { $0.code == code } }
+    }
+
     /// The countries with a check mark in the menu: the countries saved there, or
     /// with none saved, the countries of the location set in Mullvad.
     var checkedCountries: [String] {
@@ -1100,12 +1109,18 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Add or remove one country. The first change from "Only the country set in
     /// Mullvad" keeps Mullvad's countries; the first change from "All countries"
     /// keeps the others. The last country is not removed. A list that is again
-    /// Mullvad's countries goes back to "Only the country set in Mullvad".
+    /// Mullvad's countries goes back to "Only the country set in Mullvad". The
+    /// saved countries with no relay right now stay saved, in their place, and a
+    /// country checked for the first time goes at the end.
     @objc func toggleCountry(_ sender: NSMenuItem) {
         guard let code = sender.representedObject as? String, let h = history else { return }
-        var countries = h.checkedCountries
-        if let i = countries.firstIndex(of: code) { countries.remove(at: i) } else { countries.append(code) }
-        guard !countries.isEmpty else { return }
+        var checked = h.checkedCountries
+        if let i = checked.firstIndex(of: code) { checked.remove(at: i) } else { checked.append(code) }
+        guard !checked.isEmpty else { return }
+        let saved = savedCountries
+        let unknown = h.unknownSavedCountries
+        let countries = saved.filter { checked.contains($0) || unknown.contains($0) }
+            + checked.filter { !saved.contains($0) }
         let mullvad = h.mullvadCountries
         setCountries(!mullvad.isEmpty && Set(countries) == Set(mullvad) ? [] : countries)
     }

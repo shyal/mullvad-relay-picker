@@ -115,7 +115,9 @@ whereas a relay that Mullvad or this program (`watch` or `scan`) picked is
 replaced by the best one a scan finds once Mullvad is connected or off.
 A scan measures from outside the tunnel, so while Mullvad is reconnecting or
 stuck in an error because it can't reach that relay, `watch` says so once in
-its log and tries again at each step.
+its log and tries again at each step. Off with lockdown mode on blocks the
+scan too, until you connect Mullvad or turn lockdown mode off, and the log
+says so.
 
 ### When the network seems unstable
 

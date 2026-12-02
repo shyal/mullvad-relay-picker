@@ -1214,18 +1214,27 @@ fn unlisted(
 /// while Mullvad is in `state`, or `None` when the scan can run. A scan measures
 /// the relays from outside the tunnel, so it needs Mullvad connected or off, and
 /// while Mullvad reconnects or fails to find a relay, the step waits for the
-/// next one instead of failing with advice to run `scan` again.
+/// next one instead of failing with advice to run `scan` again. Off with
+/// lockdown mode on looks like off to the user but blocks the scan as well,
+/// and it lasts until the user changes something, so the line says what to
+/// change; every other state gives the same line, so that it's logged once
+/// while Mullvad moves between them.
 fn scan_wait_line(selected: Option<&str>, state: &mullvad::State) -> Option<String> {
-    if !matches!(state, mullvad::State::Unsettled(_)) {
+    let mullvad::State::Unsettled(state) = state else {
         return None;
-    }
+    };
     let why = match selected {
         Some(hostname) => format!("{hostname} is not an active relay in Mullvad's list"),
         None => "no relay is selected".into(),
     };
-    Some(format!(
-        "{why} and Mullvad is not connected: a scan waits until Mullvad is connected or off"
-    ))
+    Some(if mullvad::locked_down(state) {
+        format!(
+            "{why} and Mullvad is {state}: a scan waits until Mullvad is connected, \
+             or off with lockdown mode off"
+        )
+    } else {
+        format!("{why} and Mullvad is not connected: a scan waits until Mullvad is connected or off")
+    })
 }
 
 /// The relays of `relays` with these hostnames, in their order.
@@ -1962,6 +1971,15 @@ mod tests {
         assert_eq!(
             scan_wait_line(None, &error).as_deref(),
             Some("no relay is selected and Mullvad is not connected: a scan waits until Mullvad is connected or off")
+        );
+        // Off with lockdown mode on looks off, so the line says what to change.
+        let locked = State::Unsettled("disconnected with lockdown mode on".into());
+        assert_eq!(
+            scan_wait_line(dead, &locked).as_deref(),
+            Some(
+                "se-got-wg-001 is not an active relay in Mullvad's list and Mullvad is disconnected \
+                 with lockdown mode on: a scan waits until Mullvad is connected, or off with lockdown mode off"
+            )
         );
     }
 
