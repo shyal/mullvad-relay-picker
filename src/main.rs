@@ -150,14 +150,17 @@ fn main() {
 }
 
 fn run(command: Cmd) -> Res<()> {
+    // Each arm takes the relay list it reads from `live`: `watch`, `run` and
+    // `ui` never return, and a list taken here would stay in memory after
+    // their first reload.
     let live = relays::Live::load()?;
-    let relays = live.current();
     match command {
-        Cmd::Setup { new_key, no_new_key } => setup(&relays, new_key, no_new_key)?,
+        Cmd::Setup { new_key, no_new_key } => setup(&live.current(), new_key, no_new_key)?,
         Cmd::Scan(args) => {
-            scan(&relays, &args, &args.locations)?;
+            scan(&live.current(), &args, &args.locations)?;
         }
         Cmd::Test => {
+            let relays = live.current();
             let sample = match mullvad::connected_or_off("test")? {
                 Some(hostname) => {
                     check_path()?;
@@ -177,13 +180,15 @@ fn run(command: Cmd) -> Res<()> {
             let latest = store::latest();
             let mut rows: Vec<&Sample> = latest.values().collect();
             rows.sort_by(|a, b| a.score().total_cmp(&b.score()));
-            print_table(&relays, &rows, true);
+            print_table(&live.current(), &rows, true);
         }
         Cmd::Ui { port, countries } => {
+            let relays = live.current();
             let (kept, missing) = split_locations(&relays, &countries);
             if !missing.is_empty() {
                 log(missing_line(&relays, &missing, &kept));
             }
+            drop(relays);
             ui::serve(ui::listen(port)?, &live, &countries)
         }
         Cmd::Watch {
@@ -195,7 +200,7 @@ fn run(command: Cmd) -> Res<()> {
         Cmd::Uninstall {
             remove_device,
             from_app,
-        } => uninstall(&relays, remove_device, from_app)?,
+        } => uninstall(&live.current(), remove_device, from_app)?,
     }
     Ok(())
 }
