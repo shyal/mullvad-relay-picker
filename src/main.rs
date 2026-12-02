@@ -933,13 +933,35 @@ fn watch(live: &relays::Live, interval: Duration, countries: Vec<String>, dry_ru
         no_pool: None,
         waiting: None,
     };
+    let mut rolled_up = None;
     loop {
+        roll_up(&mut rolled_up);
         // An error, for example no internet, does not stop the loop.
         if let Err(e) = watch.step() {
             log(format!("error: {e}"));
             watch.connected = None;
         }
         std::thread::sleep(interval);
+    }
+}
+
+/// Roll up the old small tests of the history (see `store::roll_up`) at the
+/// first step of `watch`, and then at the first step of each new UTC day, which
+/// `done` keeps. The day comes from the clock, not from the time `watch` has
+/// run, since a computer asleep for the night stops the second but not the first.
+fn roll_up(done: &mut Option<u64>) {
+    let today = store::now() / 86400;
+    if *done == Some(today) {
+        return;
+    }
+    *done = Some(today);
+    match store::roll_up() {
+        Ok(0) => {}
+        Ok(count) => log(format!(
+            "{count} small tests older than {} days are now one line for each relay and day",
+            store::KEEP_DAYS
+        )),
+        Err(e) => log(format!("cannot roll up the old small tests: {e}")),
     }
 }
 

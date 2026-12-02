@@ -287,7 +287,10 @@ fn lines(file: &str) -> Vec<Value> {
 /// The events from the Unix time `since` on, in the order of the file. Two
 /// older events stay, as the menu bar app shows them: the newest relay change,
 /// and the newest small test of the `connected` relay. All of them if `since`
-/// is `None`.
+/// is `None`. A `day` line, the small tests of a relay on one day older than
+/// `store::KEEP_DAYS` (see `store::Event::Day`), counts as any other event for
+/// `since`, but is not the newest small test of the relay: the menu bar app only
+/// reads `light` and `no_answer`, so it would show no test then either.
 fn recent(events: Vec<Value>, since: Option<u64>, connected: Option<&str>) -> Vec<Value> {
     let Some(since) = since else {
         return events;
@@ -614,6 +617,17 @@ mod tests {
             at(recent(events[1..2].to_vec(), Some(80), Some("x"))),
             Vec::<u64>::new()
         );
+        // A day line goes by its time, and is not the newest small test.
+        let days: Vec<Value> = [
+            r#"{"at":0,"relay":"b","kind":"day","ms":4,"tests":3,"no_answer":1}"#,
+            r#"{"at":86400,"relay":"b","kind":"day","tests":2,"no_answer":2}"#,
+        ]
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+        assert_eq!(at(recent(days.clone(), Some(80), Some("b"))), [86400]);
+        assert_eq!(at(recent(days.clone(), Some(90000), Some("b"))), Vec::<u64>::new());
+        assert_eq!(at(recent(days, None, Some("b"))), [0, 86400]);
     }
 
     #[test]

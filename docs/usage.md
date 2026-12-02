@@ -69,8 +69,9 @@ send a header:
 curl -H 'X-Relay-Picker: 1' http://127.0.0.1:8765/data.json
 ```
 
-That gives the whole history. Add `?since=` and a Unix time, quoting the URL
-so the shell leaves the `?` alone:
+That gives the whole history, where the small tests older than 30 days are
+one line per relay and day (see [Files](files.md#events)). Add `?since=` and a
+Unix time, quoting the URL so the shell leaves the `?` alone:
 
 ```
 curl -H 'X-Relay-Picker: 1' 'http://127.0.0.1:8765/data.json?since=1767225600'
