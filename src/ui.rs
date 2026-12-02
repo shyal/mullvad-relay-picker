@@ -73,8 +73,9 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 /// site first asks with `OPTIONS`, which gets no reply. The page and the menu
 /// bar app send it. A request for data.json that passes the other checks but
 /// lacks it, as an old script with curl or the address typed in a tab, gets
-/// `400` and a line that names the header. That runs nothing either. So does a
-/// `since` that is not a Unix time: `400` and `BAD_SINCE`.
+/// `400` and a line that names the header, and runs nothing either. A request
+/// that passes them all but has a `since` that is not a Unix time also gets
+/// `400`, with `BAD_SINCE`, and runs nothing.
 ///
 /// A head that is too long, too slow or cut short also gets no reply, and a
 /// write of the reply gives up after `HEAD_TIME`.
@@ -153,11 +154,15 @@ fn read_head(stream: &mut impl Read) -> std::io::Result<Option<String>> {
     Ok(None)
 }
 
+/// The target of the request line, as `/data.json?since=1767225600`.
+fn target(head: &str) -> &str {
+    let line = head.split("\r\n").next().unwrap_or("");
+    line.split_whitespace().nth(1).unwrap_or("/")
+}
+
 /// The path of the request line, without the query.
 fn path(head: &str) -> &str {
-    let line = head.split("\r\n").next().unwrap_or("");
-    let target = line.split_whitespace().nth(1).unwrap_or("/");
-    target.split('?').next().unwrap_or("/")
+    target(head).split('?').next().unwrap_or("/")
 }
 
 /// The reply to a request for data.json without the header of the page.
@@ -168,11 +173,10 @@ const BAD_SINCE: &str = "since is a Unix time in seconds, such as since=17672256
 
 /// The `since` of the query, as in `/data.json?since=1767225600`: only the
 /// events from that Unix time on (see `recent`). `Ok(None)` if the query has
-/// none, `Err(())` if it is not only ASCII digits or is there more than once.
+/// none, and `Err(())` if it is not a whole number of seconds that fits in a
+/// u64, or is there more than once.
 fn since(head: &str) -> Result<Option<u64>, ()> {
-    let line = head.split("\r\n").next().unwrap_or("");
-    let target = line.split_whitespace().nth(1).unwrap_or("/");
-    let query = target.split_once('?').map_or("", |(_, q)| q);
+    let query = target(head).split_once('?').map_or("", |(_, q)| q);
     let mut values = query.split('&').filter_map(|pair| pair.strip_prefix("since="));
     match (values.next(), values.next()) {
         (None, _) => Ok(None),
@@ -299,8 +303,8 @@ fn recent(events: Vec<Value>, since: Option<u64>, connected: Option<&str>) -> Ve
 fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value {
     let connected = mullvad::connected_relay().ok().flatten();
     let selected = mullvad::selected_relay().ok().flatten();
-    // All the full tests, whatever `since` is: there is one for each comparison,
-    // so they stay few, and the ranking of the menu bar app needs them.
+    // All the full tests, whatever `since` is, since the ranking in the menu bar
+    // app needs them until #34 moves it into Rust. They grow by about 30 a day.
     let samples = lines("samples.jsonl");
     let events = recent(lines("events.jsonl"), since, connected.as_deref());
     // The city of each relay that is in the history.
