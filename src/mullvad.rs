@@ -1,7 +1,7 @@
 //! The Mullvad app, through its `mullvad` command.
 
+use crate::error::{Command, Error};
 use crate::Res;
-use std::process::Command;
 
 /// An HTTP client that gives up after some seconds, for a dead network.
 pub fn http() -> ureq::Agent {
@@ -11,7 +11,7 @@ pub fn http() -> ureq::Agent {
 }
 
 fn run(args: &[&str]) -> Res<String> {
-    let out = Command::new("mullvad")
+    let out = std::process::Command::new("mullvad")
         .args(args)
         .output()
         .map_err(|e| format!("cannot run mullvad: {e}"))?;
@@ -46,18 +46,6 @@ pub enum State {
     Unsettled(String),
 }
 
-/// The error for a command that needs Mullvad connected or off, in the
-/// `State::Unsettled` with this text. `again`: the command, for example "setup"
-/// (see `key::run_again`).
-pub fn unsettled(state: &str, again: &str) -> String {
-    let again = crate::key::run_again(again);
-    if locked_down(state) {
-        format!("Mullvad is {state}: connect it, then {again}")
-    } else {
-        format!("Mullvad is {state}: wait until it is connected (or disconnected), then {again}")
-    }
-}
-
 /// Whether `state`, the text of `State::Unsettled`, is off with lockdown mode
 /// on, which lasts until the user connects Mullvad or turns lockdown mode off.
 pub fn locked_down(state: &str) -> bool {
@@ -66,12 +54,12 @@ pub fn locked_down(state: &str) -> bool {
 
 /// The relay that Mullvad is connected to, or `None` with Mullvad off. An error
 /// in any other state, so a direct measurement never runs between two states.
-/// `again`: the command, for the advice. See `unsettled`.
-pub fn connected_or_off(again: &str) -> Res<Option<String>> {
+/// `command`: the command that runs, for the advice (see `Error::Unsettled`).
+pub fn connected_or_off(command: Command) -> Res<Option<String>> {
     match state()? {
         State::Connected(hostname) => Ok(Some(hostname)),
         State::Disconnected => Ok(None),
-        State::Unsettled(state) => Err(unsettled(&state, again).into()),
+        State::Unsettled(state) => Err(Error::Unsettled { state, command }.into()),
     }
 }
 
@@ -81,7 +69,7 @@ pub fn state() -> Res<State> {
 
 /// `mullvad status -j`. Off counts as off only with `locked_down` false: a
 /// state that this program does not know is never taken for off. The text of
-/// `State::Unsettled` follows "Mullvad is" in an error: see `unsettled`.
+/// `State::Unsettled` follows "Mullvad is" in an error: see `Error::Unsettled`.
 fn parse_state(status_json: &str) -> Res<State> {
     let v: serde_json::Value = serde_json::from_str(status_json)?;
     let state = v["state"].as_str().unwrap_or("");
@@ -589,21 +577,6 @@ mod tests {
         assert_eq!(exit_address(off, "se-got-wg-001").unwrap(), None);
         let no_exit = r#"{"state":"connected","details":{"location":{"hostname":"se-got-wg-001"}}}"#;
         assert!(exit_address(no_exit, "se-got-wg-001").is_err());
-    }
-
-    #[test]
-    fn unsettled_state_says_what_to_do() {
-        assert_eq!(
-            unsettled("connecting", "setup"),
-            "Mullvad is connecting: wait until it is connected (or disconnected), then run setup again"
-        );
-        let locked = unsettled("disconnected with lockdown mode on", "scan");
-        assert!(locked.ends_with("connect it, then run scan again"), "{locked}");
-        let error = unsettled("in an error state that blocks traffic", "test");
-        assert!(
-            error.starts_with("Mullvad is in an error state that blocks traffic: wait"),
-            "{error}"
-        );
     }
 
     #[test]

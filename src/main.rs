@@ -1,3 +1,4 @@
+mod error;
 mod key;
 mod measure;
 mod mullvad;
@@ -8,6 +9,7 @@ mod tunnel;
 mod ui;
 
 use clap::{Parser, Subcommand};
+use error::Command;
 use measure::{quantile, Sample};
 use rand_core::{OsRng, RngCore};
 use relays::{Relay, Relays};
@@ -161,7 +163,7 @@ fn run(command: Cmd) -> Res<()> {
         }
         Cmd::Test => {
             let relays = live.current();
-            let sample = match mullvad::connected_or_off("test")? {
+            let sample = match mullvad::connected_or_off(Command::Test)? {
                 Some(hostname) => {
                     check_path()?;
                     let relay = relays
@@ -207,7 +209,8 @@ fn run(command: Cmd) -> Res<()> {
 
 /// The exit code of `setup --no-new-key` when setup would add a device to the
 /// Mullvad account (see `KeyStep::AskFirst`). The menu bar app then asks the
-/// user, and after a yes runs plain `setup`. Any other error exits with 1.
+/// user, and after a yes runs plain `setup`. Any other error exits with 1. The
+/// app has it as `askFirst`: widget/build.sh checks that the two are the same.
 const ASK_FIRST: i32 = 3;
 
 /// What `setup` does with the key, before anything else.
@@ -248,7 +251,7 @@ fn setup(relays: &Relays, new_key: bool, no_new_key: bool) -> Res<()> {
             std::process::exit(ASK_FIRST);
         }
         KeyStep::Create => {
-            let command = if new_key { key::NEW_KEY } else { key::SETUP };
+            let command = if new_key { Command::NewKey } else { Command::Setup };
             Some(key::create(relays, &exe, command)?)
         }
         KeyStep::Recover => key::recover(relays, &exe).unwrap_or_else(|e| {
@@ -373,7 +376,11 @@ fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()> {
     // Before the device: its removal can fail.
     print_staying(&others, remove_device, from_app);
     if remove_device {
-        let command = if from_app { key::UNINSTALL_APP } else { key::UNINSTALL };
+        let command = if from_app {
+            Command::UninstallApp
+        } else {
+            Command::Uninstall
+        };
         println!("{}", key::remove_device(relays, &exe, command)?);
     } else if let Ok(key) = key::load() {
         let name = if key.name.is_empty() {
@@ -716,7 +723,7 @@ fn few_and_error(one_is_enough: bool, what: &str) -> (&'static str, String) {
 /// `scan`. They stay the pool after this scan: see `mullvad::select`.
 fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
     let key = key::load()?;
-    let current = mullvad::connected_or_off("scan")?;
+    let current = mullvad::connected_or_off(Command::Scan)?;
     check_path()?;
 
     let (pool, name) = pool(relays, &args.locations)?;

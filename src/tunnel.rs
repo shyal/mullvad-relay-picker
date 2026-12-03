@@ -3,6 +3,7 @@
 //! The tunnel carries only the traffic of the tests. The connection of the
 //! computer does not change. WireGuard is `boringtun`, TCP and UDP are `smoltcp`.
 
+use crate::error::Error;
 use crate::key::{self, Key};
 use crate::measure::*;
 use crate::relays::Relay;
@@ -66,7 +67,7 @@ impl Link {
         link.initiate(false);
         while link.wireguard.time_since_last_handshake().is_none() {
             if start.elapsed() > HANDSHAKE_TIMEOUT {
-                return Err("no handshake".into());
+                return Err(Error::NoHandshake.into());
             }
             if sent.elapsed() > HANDSHAKE_RETRY {
                 link.initiate(true);
