@@ -1,25 +1,27 @@
 # Architecture review
 
 This is a review of mullvad-relay-picker as it stood on 4 December 2026, at
-commit `12e9140` (v0.1.1). That's about 6,300 lines of Rust without the
+commit `186fd74` (v0.1.1). That's about 6,500 lines of Rust without the
 tests, a 1,420-line Swift menu bar app and a 450-line history page. I read
 all of the Rust, and the parts of the Swift app that run the test job and
-read its data, then ran the unit tests (all 185 pass) and clippy (clean).
+read its data, then ran the unit tests (all 195 pass) and clippy (clean).
 
 In short, the logic is careful, and well tested wherever it's pure, and the
 security thinking is better than in most projects this size. Since the first
 version of this review, two days earlier, the history has stopped growing
 without bound, errors and commands have types of their own, the relay list
 follows Mullvad's updates, each step of `watch` names its state and makes
-its decision in a pure function that tests can call, and the menu bar app
-and the history page now draw what the Rust program works out for them
-instead of working it out again. What's left is mostly about where things
-live rather than what they do: `main.rs` holds even more of the program than
-it did, and the code that carries out the decision (the tests, the switch
-and the scan) can still only be tested against a real Mullvad account. The
-two bugs I found in the earlier versions of this review (items 10 and 11)
-are both still there, and this time I found two smaller problems in what the
-menu shows and how it reads it (items 12 and 13).
+its decision in a pure function that tests can call, the menu bar app and
+the history page draw what the Rust program works out for them instead of
+working it out again, and `watch` and `scan` now reach Mullvad, the tunnels
+and the history through three traits, so that whole steps, switch and scan
+included, run in `cargo test` against fakes. What's left is mostly about
+where things live rather than what they do: `main.rs` holds even more of the
+program than it did, and the new `world` module is a third one that reaches
+back up into it. The two bugs I found in the earlier versions of this review
+(items 10 and 11) are both still there, though they're now easy to pin with
+a test, as are the two smaller problems with the menu (items 12 and 13), and
+this time I found nothing new that needs an item of its own.
 
 ## The pieces
 
@@ -74,7 +76,7 @@ the VPN in the first place.
 
 | Module | Lines (without tests) | Tests | What it does |
 |---|---:|---:|---|
-| `main.rs` | 2,117 | 42 | The command line, `setup` and `uninstall`, the pool, `scan`, the `watch` loop with its states, its pure `decide` and its rules for what goes in the log, and the result tables |
+| `main.rs` | 2,129 | 52 | The command line, `setup` and `uninstall`, the pool, `scan`, the `watch` loop with its states, its pure `decide` and its rules for what goes in the log, and the result tables (the tests include the fakes of `world`'s traits) |
 | `tunnel.rs` | 820 | 22 | One WireGuard tunnel: handshake, DNS, round trips, HTTPS and the download test |
 | `key.rs` | 792 | 41 | The program's WireGuard key, and the Mullvad API calls that add and remove its device |
 | `ui.rs` | 602 | 23 | The local web server, and `data.json` with what the app and the page show already worked out (`fill`) |
@@ -82,12 +84,13 @@ the VPN in the first place.
 | `store.rs` | 491 | 11 | The two history files, the roll-up of old small tests, and the cached reads |
 | `measure.rs` | 457 | 13 | `Sample`, the score, the medians, the constants of a test, DNS packets, and the test of your direct connection |
 | `relays.rs` | 325 | 11 | Mullvad's relay list, read again when Mullvad changes it, matching locations, scouts and nearest cities |
+| `world.rs` | 167 | 0 | The traits `Vpn`, `Tester` and `History` that `watch` and `scan` reach the outside through, and the real versions, which wrap `mullvad`, the ping, `Tunnel` and `store` |
 | `error.rs` | 155 | 4 | `Command`, and the errors that callers tell apart |
 | `ping.rs` | 73 | 3 | TCP-connect ping to many relays at once |
 
 The dependency graph between them mostly points the right way, from the
-commands down to the adapters, but it has a cycle and two arrows that point
-back up to the top.
+commands down to the adapters, but it has a cycle and three arrows that
+point back up to the top.
 
 ```mermaid
 flowchart TD
@@ -101,8 +104,9 @@ flowchart TD
     measure["measure.rs"]
     ping["ping.rs"]
     error["error.rs"]
+    world["world.rs<br/>Vpn, Tester, History"]
 
-    main --> ui & key & tunnel & mullvad & store & relays & measure & ping & error
+    main --> ui & key & tunnel & mullvad & store & relays & measure & ping & error & world
     key --> tunnel & relays & mullvad & error
     tunnel --> measure & relays & error
     tunnel -- "Key, key::decode" --> key
@@ -110,15 +114,18 @@ flowchart TD
     store --> measure
     ping --> measure
     ui --> mullvad & store & relays & measure
+    world --> key & tunnel & mullvad & store & relays & measure
     ui -- "crate::pool_from, split_locations, MIN_DOWN_RATIO" --> main
     relays -- "crate::log" --> main
+    world -- "crate::check_path, by_ping, log" --> main
 
-    linkStyle 16 stroke:#d33,stroke-width:2px
-    linkStyle 25 stroke:#d33,stroke-width:2px
-    linkStyle 26 stroke:#d33,stroke-width:2px
+    linkStyle 17 stroke:#d33,stroke-width:2px
+    linkStyle 32 stroke:#d33,stroke-width:2px
+    linkStyle 33 stroke:#d33,stroke-width:2px
+    linkStyle 34 stroke:#d33,stroke-width:2px
 ```
 
-The three red arrows are the ones to fix. `key` and `tunnel` call each other,
+The four red arrows are the ones to fix. `key` and `tunnel` call each other,
 since `tunnel` needs the `Key` type and `key::decode` to open a tunnel while
 `key` needs a `Tunnel` to reach the API without your IP address (I missed this
 cycle in the first version of this review, which drew only the one arrow).
@@ -126,8 +133,12 @@ cycle in the first version of this review, which drew only the one arrow).
 the pool rules live in the binary's root module instead of a module of their
 own, and since [#57](https://github.com/shyal/mullvad-relay-picker/pull/57)
 for `MIN_DOWN_RATIO` as well, which its ranking shares with `best`. `relays`
-does it too, for `crate::log`. The cycle between `key` and
-`mullvad` that the first version showed is gone since
+does it too, for `crate::log`, and since
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59) so does
+`world`, whose real `Vpn`, `Tester` and `History` wrap `check_path`,
+`by_ping` and `log`, three functions that are still in `main.rs`. The
+cycle between `key` and `mullvad` that the first version showed is gone
+since
 [#53](https://github.com/shyal/mullvad-relay-picker/pull/53).
 
 ## The main types
@@ -202,8 +213,7 @@ classDiagram
         live
         relays: Arc~Relays~
         seen
-        key
-        tls
+        world: World
         dry_run
         countries
         missing
@@ -248,6 +258,40 @@ classDiagram
         Log(line)
         Scan(selected, connected)
         Test(current, other, outside)
+    }
+    class World {
+        +vpn: dyn Vpn
+        +tester: dyn Tester
+        +history: dyn History
+    }
+    class Vpn {
+        <<trait>>
+        +state()
+        +selected_relay() Option~String~
+        +saved()
+        +constraints() Constraints
+        +select(hostname, chosen)
+        +keep(hostname, chosen)
+        +check_path()
+    }
+    class Tester {
+        <<trait>>
+        +ping(relays) Vec~Relay~
+        +light(relay, dns) Option~f64~
+        +full(relay, dns, usual) Sample
+        +direct() Sample
+    }
+    class History {
+        <<trait>>
+        +append(sample)
+        +event(relay, event)
+        +usual_mbps(relay)
+        +tested_since(since)
+        +log(line)
+    }
+    class Tunnels {
+        +key: Key
+        +tls
     }
     class Key {
         +private_key
@@ -305,30 +349,38 @@ classDiagram
     Sample *-- Load
     Watch --> Live
     Watch --> Relays
-    Watch --> Key
+    Watch *-- World
     Watch *-- State
     Watch ..> Look : reads each step
     Look ..> Decision : decide(state, look, ...)
     Decision *-- Action
     Decision --> State : next
-    Watch ..> Tunnel : opens one per test
+    World --> Vpn
+    World --> Tester
+    World --> History
+    Tunnels ..|> Tester
+    Tunnels --> Key
+    Tunnels ..> Tunnel : opens one per test
     Route ..|> Api
     Route --> Tunnel
     Api ..> Error : fails with
     Error --> Command : Unsettled names it
-    Watch ..> Constraints : reads each step
-    Watch ..> Event : writes
+    Vpn ..> Constraints : gives
+    History ..> Event : writes
 ```
 
 `Queue` is a nice touch: it's the `smoltcp` device, so `smoltcp` thinks it's
 talking to a network card when it's really pushing IP packets into a queue
-that `Link` encrypts and sends to the relay over UDP. `Api` is the one trait
-that stands in for the outside world, and it's there so the key tests can
-give their own replies instead of calling Mullvad. (`store` has a second
-trait, `Fold`, but it only says what a cached reader keeps of a file.)
-`decide` is a free function rather than a method of `Watch`, so it sees
-nothing but the state, the `Look` and three flags, which is what lets the
-tests call it with a made-up Mullvad.
+that `Link` encrypts and sends to the relay over UDP. Four traits stand in
+for the outside world: `Api`, so the key tests can give their own replies
+instead of calling Mullvad, and since
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59) `Vpn`, `Tester`
+and `History`, which `Watch` holds together as a `World`, so the tests of
+`watch` and `scan` can swap in a Mullvad, test results and a history of
+their own. (`store` has one more trait, `Fold`, but it only says what a
+cached reader keeps of a file.) `decide` is a free function rather than a
+method of `Watch`, so it sees nothing but the state, the `Look` and three
+flags, which is what lets the tests call it with a made-up Mullvad.
 
 ## How it runs
 
@@ -373,10 +425,10 @@ switch.
 sequenceDiagram
     participant W as Watch::step
     participant L as relays::Live
-    participant M as mullvad command
-    participant G as ping
-    participant T as Tunnel
-    participant S as store
+    participant M as Vpn (mullvad command)
+    participant G as Tester (ping)
+    participant T as Tester (tunnels)
+    participant S as History (store)
 
     Note over W,S: before the first step of each UTC day, store::roll_up<br/>turns small tests over 30 days old into one line a day
     Note over W: read
@@ -570,8 +622,11 @@ this review were written the same way: `unlisted`, `scan_wait_line`,
 `round_trips_on` for the ping, the decision of each step of `watch` in
 `decide` and `full_test_due`, and now what the menu and the page show, in
 `ranking`, `table` and `bar_speed`, which `ui::fill` runs on the history and
-which the tests call with lines of their own. That's why 185 tests run in
-under half a second without touching the network.
+which the tests call with lines of their own. What isn't pure is now behind
+`world`'s traits, so ten tests run whole steps of `watch` and `scan` against
+a fake Mullvad and made-up test results, and check what they select, what
+events they write and what they log. That's why 195 tests run in under half
+a second without touching the network.
 
 **It's careful about failure in the middle.** The key is written through a
 temporary file, `fsync` and a rename, the pending `.new` file covers a lost
@@ -638,64 +693,51 @@ covers what's left.
 
 ### 2. `main.rs` holds most of the program
 
-At 2,117 lines without its tests, up from 1,366 in the first version of this
+At 2,129 lines without its tests, up from 1,366 in the first version of this
 review, mostly from [#49](https://github.com/shyal/mullvad-relay-picker/pull/49)
 and then another 250 from the named states and `decide` of
-[#54](https://github.com/shyal/mullvad-relay-picker/pull/54),
+[#54](https://github.com/shyal/mullvad-relay-picker/pull/54) (the tests
+at the bottom of the file, with the fakes of
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59), are another
+1,400 lines),
 `main.rs` has the CLI, `setup` and `uninstall` with the split tunnel checks,
 the pool rules, the ping rounds, `scan`, the whole `Watch` state machine
 with its rules for what goes in the log, and the result tables. It's the
 reason `ui.rs` has to call `crate::pool_from` and `crate::split_locations`,
-and read `crate::MIN_DOWN_RATIO`.
+and read `crate::MIN_DOWN_RATIO`, and `world.rs` has to call
+`crate::check_path`, `crate::by_ping` and `crate::log`.
 I'd split it by job:
 
 ```
 src/
   main.rs       CLI parsing and dispatch only
-  install.rs    setup, uninstall, the split tunnel list, the writable-path check
-  pool.rs       pool_from, split_locations, ping_set, healthy, keep_set
+  install.rs    setup, uninstall, the split tunnel list, check_path, the writable-path check
+  pool.rs       pool_from, split_locations, by_ping, ping_set, healthy, keep_set
   scan.rs       scan, find_best, use_relay, candidates, best, MIN_DOWN_RATIO
-  watch.rs      Watch, State, Look, decide, read, act, full_test_and_change, and the log rules
+  watch.rs      Watch, State, Look, decide, read, act, full_test_and_change, log, and the log rules
   table.rs      header, row, print_table
 ```
 
-That's mostly moving code, with no change to what it does, and `ui.rs` would
-then depend on `pool.rs` and `scan.rs` like everything else. #54 makes the `watch.rs` part
-easier, since `State`, `Look`, `Action` and `decide` already form a unit
-with their own tests.
+That's mostly moving code, with no change to what it does, and `ui.rs` and
+`world.rs` would then depend on `pool.rs`, `scan.rs` and the rest like
+everything else. #54 and #59 make the `watch.rs` part easier, since
+`State`, `Look`, `Action` and `decide` already form a unit with their own
+tests, and the tests that run whole steps only need a `World` of fakes.
 
 ### 3. The switching logic can only be tested against a real Mullvad
 
-Half of this is done.
-[#54](https://github.com/shyal/mullvad-relay-picker/pull/54) split `step`
-into `read`, `decide` and `act`, and `decide`, which strings the rules of
-[#47](https://github.com/shyal/mullvad-relay-picker/pull/47),
-[#49](https://github.com/shyal/mullvad-relay-picker/pull/49) and
-[#55](https://github.com/shyal/mullvad-relay-picker/pull/55) together into
-an action and the next state, is pure and has seven tests of its own, so
-the choice of what a step does can now be tested without a Mullvad.
-
-What's left is the code that carries out what the step chose.
-`Watch::test`, `full_test_and_change`, `Watch::scan` and `find_best` still
-call `mullvad::*`, `store::*` and `Tunnel::open` directly, and the rule
-that decides whether a full test wins (a score under 0.8 of the current
-relay's, and at least half its speed) sits inline in
-`full_test_and_change`, as do the state changes after a switch or a dry
-run, so there's still no unit test that can say "the other relay wins the
-small test but loses the full test" and check that the result is a
-`refused` event, no switch, and no retest within the hour. `tests/macos.sh`
-and `tests/container.sh` cover that end to end, but they need an account and
-a few minutes, so they don't run in CI, and the coverage job prints a number
-with no floor. Items 10 and 11 are both in this part.
-
-`key.rs` already shows the fix with its `Api` trait. The same for `watch`
-would be two small traits, something like `Vpn` (connected relay, selected
-relay, constraints, select) and `Tester` (small test, full test), with the
-real ones wrapping `mullvad.rs` and `Tunnel`, and pulling the full test's
-verdict out into a pure function the way `full_test_due` was.
-[#59](https://github.com/shyal/mullvad-relay-picker/pull/59) is open for
-[#32](https://github.com/shyal/mullvad-relay-picker/issues/32) and adds
-traits of this kind.
+Fixed by [#54](https://github.com/shyal/mullvad-relay-picker/pull/54), which
+made the choice of each step a pure `decide`, and
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59), which puts
+Mullvad, the ping and tunnels, and the history behind the `Vpn`, `Tester`
+and `History` traits of `world.rs` and runs every case that
+[#32](https://github.com/shyal/mullvad-relay-picker/issues/32) listed as a
+whole step against fakes. The only thing left from this item is the coverage
+job, which still prints a number with no floor
+([#33](https://github.com/shyal/mullvad-relay-picker/issues/33)), and the
+full test's verdict (a score under 0.8 of the current relay's, and at least
+half its speed), which is still inline in `full_test_and_change`, though the
+fakes now test it.
 
 ### 4. The same rules are written three times, in three languages
 
@@ -765,6 +807,9 @@ calls `crate::log`, because `Live::current` writes a line when it reads the
 list again, so two modules (`ui` and `relays`) now reach up into the
 binary's root, and since [#57](https://github.com/shyal/mullvad-relay-picker/pull/57)
 `ui` reaches for `MIN_DOWN_RATIO` there as well.
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59) added a third,
+`world`, whose real `Vpn`, `Tester` and `History` call `crate::check_path`,
+`crate::by_ping` and `crate::log`.
 
 `Key` and `decode` are about WireGuard keys and the key file, not about the
 API, so a small module of their own, which `key` and `tunnel` both use,
@@ -772,7 +817,10 @@ would break the cycle. It's the only cycle left, so that change also gives
 the "no cycle in the module graph" that
 [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) asks for.
 `log` could move to wherever item 2 puts `watch`, or `Live::current` could
-say whether the list changed and leave the line to its caller.
+say whether the list changed and leave the line to its caller, which would
+also send that line through `History::log`, where the tests can see it,
+instead of straight to the standard output. `check_path` and `by_ping` go
+with the split of item 2.
 
 ### 10. In watch only, `watch` scans at every step while no relay is selected
 
@@ -793,7 +841,10 @@ which the scorecard listed for this item, without changing it, and no open
 issue covers it now. It did make the fix easy to test, though, since a dry
 run's `Action::Scan` with no relay selected could lead to a state of its own
 in `decide`, and a test can then check that the next step gives
-`Action::Nothing`.
+`Action::Nothing`, and since
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59) a test can also
+run a few whole steps with Mullvad off and no relay selected, and check that
+the fake `Tester` saw one scan's full tests and no more.
 
 That's about 10 handshakes and a minute or more of downloads every two
 minutes for as long as Mullvad stays off, from a loop that's meant to do one
@@ -828,7 +879,10 @@ ten more handshakes every two minutes make things worse, which the error
 itself says, since it ends with `KEY_HINT`. A
 failed scan should wait, as an unstable ping does with `UNSTABLE_WAIT`, for
 example with a `State::ScanFailed { since }` that `decide` keeps until a
-while has passed or what it reads has changed.
+while has passed or what it reads has changed. A `Tester` whose relays give
+no handshake, as the fakes of
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59) do by default,
+is all a test of that needs.
 
 ### 12. The menu ranks the relays by their whole history
 
@@ -869,17 +923,17 @@ fails when the ranking or the bar speed comes back empty would cover it.
 | Logic and correctness | A- | Careful rules, well reasoned, and backed by tests for the pure parts, with the decision of each step now a named state and a pure function, but watch only can scan every two minutes (item 10), and a scan that fails runs again at every step (item 11) | None open: items 10 and 11 need an issue |
 | Security | A | API calls never leak your IP, a hardened local page, and a split release pipeline | [#43](https://github.com/shyal/mullvad-relay-picker/issues/43), [#44](https://github.com/shyal/mullvad-relay-picker/issues/44) and [#45](https://github.com/shyal/mullvad-relay-picker/issues/45) go further |
 | Build, CI and releases | A | Pinned actions, lints that fail the build, audit (also weekly), secret scanning, attestation, and jobs that run only when their files change | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33) keeps it there, [#51](https://github.com/shyal/mullvad-relay-picker/issues/51) for local builds |
-| Module structure | C+ | The `key` ↔ `mullvad` cycle is gone and the `watch` code now falls into clear parts, but `main.rs` is up to 2,117 lines, `key` ↔ `tunnel` is still a cycle, and two modules reach into the root, `ui` now for three things | [#30](https://github.com/shyal/mullvad-relay-picker/issues/30), [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) |
-| Testability of the orchestration | B- | What each step of `watch` does is now decided in a pure, tested function, but the full tests, the switch and the scan that carry it out still call Mullvad and open tunnels directly ([#59](https://github.com/shyal/mullvad-relay-picker/pull/59) is open for it) | [#32](https://github.com/shyal/mullvad-relay-picker/issues/32), [#33](https://github.com/shyal/mullvad-relay-picker/issues/33) |
+| Module structure | C+ | The `key` ↔ `mullvad` cycle is gone, the `watch` code falls into clear parts, and `world` cleanly separates it from Mullvad, the tunnels and the history, but `main.rs` is up to 2,129 lines, `key` ↔ `tunnel` is still a cycle, and three modules now reach into the root, `ui` and `world` for three things each | [#30](https://github.com/shyal/mullvad-relay-picker/issues/30), [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) |
+| Testability of the orchestration | A- | What each step of `watch` does is decided in a pure, tested function, and since [#59](https://github.com/shyal/mullvad-relay-picker/pull/59) the tests, the switch and the scan that carry it out run against a fake Mullvad, tester and history, but the coverage job still has no floor | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33) |
 | Storage and data flow | B | A `since` on `data.json`, a roll-up after 30 days, cached reads, and the ranking worked out in Rust, but every full test still goes to the app every minute though it reads only the newest one or two, each request parses both files whole, and the ranking has no window (item 12) | None open: items 1 and 12 need an issue |
 | Consistency across Rust, Swift and JS | A- | Each rule is written once, in Rust, and the app and the page only draw what `data.json` gives them, but nothing checks that the app reads the fields the program sends (item 13) | None open: item 13 needs an issue |
 
 The plan for getting every row to an A, and the order to do it in, is in
 [#39](https://github.com/shyal/mullvad-relay-picker/issues/39).
 
-So the program does a hard thing well, and the problems are the kind you
-can fix by moving code around and adding two traits. I'd start with items 10
-and 11, since they're the only ones that cost you something while the app
-runs and both are now a small change to `decide` with a test to go with it,
-and then split `main.rs`, since the rest of the module work goes more easily
-once that's done.
+So the program does a hard thing well, and the problems that are left are
+the kind you can fix by moving code around, now that the traits are in. I'd
+start with items 10 and 11, since they're the only ones that cost you
+something while the app runs and both are now a small change to `decide`
+with a test to go with it, and then split `main.rs`, since the rest of the
+module work goes more easily once that's done.
