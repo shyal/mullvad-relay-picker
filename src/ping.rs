@@ -19,15 +19,17 @@ const PARALLEL: usize = 48;
 
 /// Round trip in ms to each address that answered: the lowest of the tries.
 pub fn round_trips(addresses: &[Ipv4Addr]) -> HashMap<Ipv4Addr, f64> {
-    round_trips_on(addresses, &PORTS, &|address, port| round_trip(address, port, TIMEOUT))
+    round_trips_on(addresses, &PORTS, &round_trip)
 }
 
-/// `round_trips` with the ports, and with `connect` for one try, which gives
-/// `None` when the address does not answer. The tests pass their own.
-fn round_trips_on<F>(addresses: &[Ipv4Addr], ports: &[u16], connect: &F) -> HashMap<Ipv4Addr, f64>
-where
-    F: Fn(Ipv4Addr, u16) -> Option<f64> + Sync,
-{
+/// Like `round_trips`, with the ports and the connect for one try passed in,
+/// so the tests can use their own. `connect` gives `None` when the address
+/// does not answer.
+fn round_trips_on(
+    addresses: &[Ipv4Addr],
+    ports: &[u16],
+    connect: &(dyn Fn(Ipv4Addr, u16) -> Option<f64> + Sync),
+) -> HashMap<Ipv4Addr, f64> {
     let mut best: HashMap<Ipv4Addr, f64> = HashMap::new();
     for &port in ports {
         try_all(addresses, port, connect, &mut best);
@@ -39,10 +41,12 @@ where
     best
 }
 
-fn try_all<F>(addresses: &[Ipv4Addr], port: u16, connect: &F, best: &mut HashMap<Ipv4Addr, f64>)
-where
-    F: Fn(Ipv4Addr, u16) -> Option<f64> + Sync,
-{
+fn try_all(
+    addresses: &[Ipv4Addr],
+    port: u16,
+    connect: &(dyn Fn(Ipv4Addr, u16) -> Option<f64> + Sync),
+    best: &mut HashMap<Ipv4Addr, f64>,
+) {
     for chunk in addresses.chunks(PARALLEL) {
         // The connects of one chunk run at the same time. `None` is no answer.
         let times: Vec<Option<f64>> = std::thread::scope(|scope| {
@@ -58,9 +62,9 @@ where
 }
 
 /// An accepted connect and a refused connect each take one round trip.
-fn round_trip(address: Ipv4Addr, port: u16, timeout: Duration) -> Option<f64> {
+fn round_trip(address: Ipv4Addr, port: u16) -> Option<f64> {
     let start = Instant::now();
-    match TcpStream::connect_timeout(&SocketAddr::from((address, port)), timeout) {
+    match TcpStream::connect_timeout(&SocketAddr::from((address, port)), TIMEOUT) {
         Ok(_) => Some(ms(start.elapsed())),
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => Some(ms(start.elapsed())),
         Err(_) => None,
@@ -72,8 +76,6 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::Mutex;
-
-    const SHORT: Duration = Duration::from_millis(200);
 
     /// A port on 127.0.0.1 that nothing listens on: it was free a moment ago.
     fn closed_port() -> u16 {
@@ -88,9 +90,9 @@ mod tests {
     fn a_listener_answers_and_so_does_a_closed_port() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let open = listener.local_addr().unwrap().port();
-        assert!(round_trip(Ipv4Addr::LOCALHOST, open, SHORT).is_some());
+        assert!(round_trip(Ipv4Addr::LOCALHOST, open).is_some());
         // The refusal comes back from the address, so it is a round trip too.
-        assert!(round_trip(Ipv4Addr::LOCALHOST, closed_port(), SHORT).is_some());
+        assert!(round_trip(Ipv4Addr::LOCALHOST, closed_port()).is_some());
     }
 
     #[test]
@@ -107,7 +109,7 @@ mod tests {
             if address == silent {
                 None
             } else {
-                round_trip(address, port, SHORT)
+                round_trip(address, port)
             }
         };
         let best = round_trips_on(&[Ipv4Addr::LOCALHOST, silent], &ports, &connect);
@@ -116,5 +118,12 @@ mod tests {
         let count = |address| tries.iter().filter(|t| t.0 == address).count();
         assert_eq!(count(Ipv4Addr::LOCALHOST), ports.len());
         assert_eq!(count(silent), 2 * ports.len());
+    }
+
+    #[test]
+    fn the_lowest_time_of_the_tries_is_kept() {
+        let address = Ipv4Addr::new(192, 0, 2, 1);
+        let best = round_trips_on(&[address], &[20, 10, 30], &|_, port| Some(port as f64));
+        assert_eq!(best[&address], 10.0);
     }
 }
