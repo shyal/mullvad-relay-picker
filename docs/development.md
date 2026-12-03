@@ -8,6 +8,18 @@ tests/macos.sh PART [LIMIT]      # the program against this Mac's Mullvad app, w
 tests/container.sh               # the program against a real Mullvad, in a Linux container
 ```
 
+### What `watch` and `scan` decide
+
+`watch` and `scan` only reach Mullvad, the test tunnels and the history files
+through the three traits in `src/world.rs` (`Vpn`, `Tester` and `History`), so
+`cargo test` can run them against a fake Mullvad with made-up test results,
+with no network and no Mullvad app. The tests in `src/main.rs` that build
+`Fakes` check what a step actually does: whether it switches relay, refuses
+one, scans or leaves Mullvad alone, and what it writes to the history and the
+log. If you change one of those decisions, add a case there, as
+`tests/macos.sh` and `tests/container.sh` need a Mullvad account and only run
+by hand.
+
 ### The output of `mullvad relay get`
 
 `mullvad status -j` gives JSON, but `mullvad relay get` only has text for
