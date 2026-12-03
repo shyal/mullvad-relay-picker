@@ -98,9 +98,10 @@ fn way(
 ) -> Result<Way, Error> {
     let hostname = match state {
         State::Disconnected => return Ok(Way::Direct),
-        State::Unsettled(state) => {
+        State::Unsettled { text, locked_down } => {
             return Err(Error::Unsettled {
-                state: state.clone(),
+                state: text.clone(),
+                locked_down: *locked_down,
                 command,
             })
         }
@@ -234,12 +235,13 @@ fn not_listed(hostname: &str, exe: &str, command: Command) -> Error {
         "the current relay {hostname} is not in the relay list of the Mullvad app, so no tunnel to \
          it can carry the calls to the Mullvad API"
     );
-    let advice = format!(
-        "Select a different relay in Mullvad and {}. {}",
-        command.run_again(),
-        leave_split_tunnel(exe, command)
-    );
-    tunnel_advice(error, command, exe, advice)
+    tunnel_advice(error, command, exe, || {
+        format!(
+            "Select a different relay in Mullvad and {}. {}",
+            command.run_again(),
+            leave_split_tunnel(exe, command)
+        )
+    })
 }
 
 /// The error when the old key gives no tunnel to the current relay. One line:
@@ -249,29 +251,31 @@ fn no_tunnel(hostname: &str, error: &str, exe: &str, command: Command) -> Error 
         "no tunnel to {hostname} with the old key ({error}): the key is likely blocked or removed \
          from the Mullvad account, so the calls to the Mullvad API cannot go through Mullvad"
     );
-    let advice = format!(
-        "Run {} with Mullvad disconnected (the calls then leave from the address of this \
-         computer). Or: {}",
-        command.name(),
-        leave_split_tunnel(exe, command)
-    );
-    tunnel_advice(error, command, exe, advice)
+    tunnel_advice(error, command, exe, || {
+        format!(
+            "Run {} with Mullvad disconnected (the calls then leave from the address of this \
+             computer). Or: {}",
+            command.name(),
+            leave_split_tunnel(exe, command)
+        )
+    })
 }
 
-/// `error` with `advice` after it, for `command`. Plain `setup` (see `recover`)
-/// gets no advice: it does not run again outside Mullvad, nor make a key that
-/// the user did not ask for. Its error says that the next setup tries again
-/// (see `setup` in main.rs). On macOS, uninstall has taken the program out of
-/// the split tunnel list: its next run goes through the VPN with no tunnel, so
-/// the only advice is to run it again (see `leave_split_tunnel`).
-fn tunnel_advice(error: String, command: Command, exe: &str, advice: String) -> Error {
+/// `error` with the advice that `advice` makes after it, for `command`. Plain
+/// `setup` (see `recover`) gets no advice: it does not run again outside
+/// Mullvad, nor make a key that the user did not ask for. Its error says that
+/// the next setup tries again (see `setup` in main.rs). On macOS, uninstall has
+/// taken the program out of the split tunnel list: its next run goes through
+/// the VPN with no tunnel, so the only advice is to run it again (see
+/// `leave_split_tunnel`), and `advice` does not run.
+fn tunnel_advice(error: String, command: Command, exe: &str, advice: impl FnOnce() -> String) -> Error {
     if command == Command::Setup {
         return error.into();
     }
     let advice = if command.is_uninstall() && cfg!(target_os = "macos") {
         leave_split_tunnel(exe, command)
     } else {
-        advice
+        advice()
     };
     Error::Advised { error, advice }
 }
@@ -885,19 +889,24 @@ mod tests {
 
     #[test]
     fn no_call_while_mullvad_is_between_states() {
-        for state in [
-            "connecting",
-            "disconnecting",
-            "in an error state that blocks traffic",
-            "disconnected with lockdown mode on",
+        for (state, locked_down) in [
+            ("connecting", false),
+            ("disconnecting", false),
+            ("in an error state that blocks traffic", false),
+            ("disconnected with lockdown mode on", true),
         ] {
             for command in [Command::NewKey, Command::Setup] {
-                let error = way(&State::Unsettled(state.into()), not_asked, true, "/x", command)
+                let unsettled = State::Unsettled {
+                    text: state.into(),
+                    locked_down,
+                };
+                let error = way(&unsettled, not_asked, true, "/x", command)
                     .err()
                     .unwrap()
                     .to_string();
                 assert!(error.starts_with(&format!("Mullvad is {state}: ")), "{error}");
                 assert!(error.ends_with(&format!("then {}", command.run_again())), "{error}");
+                assert_eq!(error.contains(": connect it, then"), locked_down, "{error}");
             }
         }
     }
@@ -1575,6 +1584,7 @@ mod tests {
         // An error with advice of its own gets no more.
         let unsettled = || Error::Unsettled {
             state: "connecting".into(),
+            locked_down: false,
             command: Command::Uninstall,
         };
         assert_eq!(
@@ -1611,6 +1621,7 @@ mod tests {
         let unsettled = |command| {
             Error::Unsettled {
                 state: "connecting".into(),
+                locked_down: false,
                 command,
             }
             .to_string()

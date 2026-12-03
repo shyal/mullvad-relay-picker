@@ -42,14 +42,10 @@ pub enum State {
     /// Off, with lockdown mode off: all traffic leaves from the address of the computer.
     Disconnected,
     /// Any other state, for example connecting, disconnecting, an error that
-    /// blocks the traffic, or off with lockdown mode on. The text says which.
-    Unsettled(String),
-}
-
-/// Whether `state`, the text of `State::Unsettled`, is off with lockdown mode
-/// on, which lasts until the user connects Mullvad or turns lockdown mode off.
-pub fn locked_down(state: &str) -> bool {
-    state.contains("lockdown")
+    /// blocks the traffic, or off with lockdown mode on. `text` says which.
+    /// `locked_down`: off with lockdown mode on, which lasts until the user
+    /// connects Mullvad or turns lockdown mode off.
+    Unsettled { text: String, locked_down: bool },
 }
 
 /// The relay that Mullvad is connected to, or `None` with Mullvad off. An error
@@ -59,7 +55,12 @@ pub fn connected_or_off(command: Command) -> Res<Option<String>> {
     match state()? {
         State::Connected(hostname) => Ok(Some(hostname)),
         State::Disconnected => Ok(None),
-        State::Unsettled(state) => Err(Error::Unsettled { state, command }.into()),
+        State::Unsettled { text, locked_down } => Err(Error::Unsettled {
+            state: text,
+            locked_down,
+            command,
+        }
+        .into()),
     }
 }
 
@@ -68,21 +69,29 @@ pub fn state() -> Res<State> {
 }
 
 /// `mullvad status -j`. Off counts as off only with `locked_down` false: a
-/// state that this program does not know is never taken for off. The text of
+/// state that this program does not know is never taken for off, and off with
+/// `locked_down` true or missing counts as locked down. The text of
 /// `State::Unsettled` follows "Mullvad is" in an error: see `Error::Unsettled`.
 fn parse_state(status_json: &str) -> Res<State> {
     let v: serde_json::Value = serde_json::from_str(status_json)?;
     let state = v["state"].as_str().unwrap_or("");
     let hostname = v["details"]["location"]["hostname"].as_str();
+    let unsettled = |text: &str| State::Unsettled {
+        text: text.to_owned(),
+        locked_down: false,
+    };
     Ok(match (state, hostname) {
         ("connected", Some(hostname)) => State::Connected(hostname.to_owned()),
-        ("connected", None) => State::Unsettled("connected, with no relay name yet".into()),
+        ("connected", None) => unsettled("connected, with no relay name yet"),
         ("disconnected", _) if v["details"]["locked_down"] == false => State::Disconnected,
-        ("disconnected", _) => State::Unsettled("disconnected with lockdown mode on".into()),
-        ("connecting" | "disconnecting", _) => State::Unsettled(state.to_owned()),
-        ("error", _) => State::Unsettled("in an error state that blocks traffic".into()),
-        ("", _) => State::Unsettled("in an unknown state".into()),
-        _ => State::Unsettled(format!("in the unknown state \"{state}\"")),
+        ("disconnected", _) => State::Unsettled {
+            text: "disconnected with lockdown mode on".into(),
+            locked_down: true,
+        },
+        ("connecting" | "disconnecting", _) => unsettled(state),
+        ("error", _) => unsettled("in an error state that blocks traffic"),
+        ("", _) => unsettled("in an unknown state"),
+        _ => unsettled(&format!("in the unknown state \"{state}\"")),
     })
 }
 
@@ -536,30 +545,36 @@ mod tests {
         let off = r#"{"state":"disconnected","details":{"location":{"hostname":null},"locked_down":false}}"#;
         assert_eq!(parse_state(off).unwrap(), State::Disconnected);
         let locked = r#"{"state":"disconnected","details":{"location":null,"locked_down":true}}"#;
-        assert_eq!(
-            parse_state(locked).unwrap(),
-            State::Unsettled("disconnected with lockdown mode on".into())
-        );
+        let lockdown = State::Unsettled {
+            text: "disconnected with lockdown mode on".into(),
+            locked_down: true,
+        };
+        assert_eq!(parse_state(locked).unwrap(), lockdown);
         // No "locked_down": not known, so not off.
         let unknown = r#"{"state":"disconnected","details":{}}"#;
-        assert!(matches!(parse_state(unknown).unwrap(), State::Unsettled(_)));
+        assert_eq!(parse_state(unknown).unwrap(), lockdown);
+        let unsettled = |text: &str| State::Unsettled {
+            text: text.into(),
+            locked_down: false,
+        };
         let between = [
             ("connecting", "connecting"),
             ("disconnecting", "disconnecting"),
             ("error", "in an error state that blocks traffic"),
             ("paused", "in the unknown state \"paused\""),
+            // An unknown state with "lockdown" in its name is not taken for lockdown mode.
+            ("lockdown", "in the unknown state \"lockdown\""),
         ];
         for (state, text) in between {
             let status = format!(r#"{{"state":"{state}","details":{{"location":{{"hostname":"ph-mnl-wg-002"}}}}}}"#);
-            assert_eq!(parse_state(&status).unwrap(), State::Unsettled(text.into()));
+            assert_eq!(parse_state(&status).unwrap(), unsettled(text));
         }
-        assert_eq!(
-            parse_state("{}").unwrap(),
-            State::Unsettled("in an unknown state".into())
-        );
+        assert_eq!(parse_state("{}").unwrap(), unsettled("in an unknown state"));
         let no_name = r#"{"state":"connected","details":{"location":{}}}"#;
-        assert!(matches!(parse_state(no_name).unwrap(), State::Unsettled(_)));
-        assert!(matches!(parse_state("{}").unwrap(), State::Unsettled(_)));
+        assert_eq!(
+            parse_state(no_name).unwrap(),
+            unsettled("connected, with no relay name yet")
+        );
         assert!(parse_state("not json").is_err());
     }
 

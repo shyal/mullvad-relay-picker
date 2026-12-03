@@ -1,7 +1,6 @@
-//! The command that runs, for the advice in an error, and the errors that a
-//! caller acts on. Any other error is a boxed one (`Res`).
+//! The command that runs, for the advice in an error, and the errors that
+//! have a type of their own. Any other error is a boxed one (`Res`).
 
-use crate::mullvad;
 use std::fmt;
 
 /// The command that the user ran, for the advice in an error. main.rs makes it
@@ -24,6 +23,24 @@ pub enum Command {
 }
 
 impl Command {
+    /// `setup`, or `setup --new-key` with `new_key`.
+    pub fn setup(new_key: bool) -> Command {
+        if new_key {
+            Command::NewKey
+        } else {
+            Command::Setup
+        }
+    }
+
+    /// `uninstall --remove-device`, from the menu bar app with `from_app`.
+    pub fn uninstall(from_app: bool) -> Command {
+        if from_app {
+            Command::UninstallApp
+        } else {
+            Command::Uninstall
+        }
+    }
+
     /// How the advice names the command.
     pub fn name(self) -> &'static str {
         match self {
@@ -50,24 +67,35 @@ impl Command {
     }
 }
 
-/// An error that a caller acts on, or that has the advice for the command in it.
-/// Each one is a single line: the menu bar app shows only the last line of the
-/// output.
+/// The errors with a type of their own: the ones a caller tells apart from
+/// the rest, or that can be (each variant says which), and the ones with
+/// the advice for the command in them. Each one is a single line: the menu bar
+/// app shows only the last line of the output.
 #[derive(Debug)]
 pub enum Error {
     /// The Mullvad API answered with a status that is not 2xx. `message` names
     /// the call. Any other error of a call has no reply: then the call can have
-    /// happened.
+    /// happened. `key::failed_add` acts on it, through `not_done`.
     Refused { status: u16, message: String },
-    /// The relay gave no WireGuard handshake in time.
+    /// The relay gave no WireGuard handshake in time (`tunnel::Tunnel::open`).
+    /// No caller tells it apart yet: a relay with no handshake and one that
+    /// fails in any other way count the same today.
     NoHandshake,
     /// Mullvad is in a state that is neither connected nor off, for a command
-    /// that needs one of the two. `state` is the text of `mullvad::State::Unsettled`.
-    Unsettled { state: String, command: Command },
-    /// No key file that can be read: setup has not run.
+    /// that needs one of the two. `state` and `locked_down` are those of
+    /// `mullvad::State::Unsettled`. It has the advice in it, so
+    /// `key::may_stay` adds none.
+    Unsettled {
+        state: String,
+        locked_down: bool,
+        command: Command,
+    },
+    /// No key file that can be read: setup has not run (`key::load`). No caller
+    /// tells it apart yet: setup and uninstall treat any key that does not load
+    /// as no key.
     NoKey,
     /// An error, and after it the advice for the command that was run (see
-    /// `key::tunnel_advice`). Nothing more is added to it.
+    /// `key::tunnel_advice`). Nothing more is added to it (see `key::may_stay`).
     Advised { error: String, advice: String },
     /// Any other error.
     Other(Box<dyn std::error::Error>),
@@ -86,8 +114,12 @@ impl fmt::Display for Error {
         match self {
             Error::Refused { message, .. } => f.write_str(message),
             Error::NoHandshake => f.write_str("no handshake"),
-            Error::Unsettled { state, command } => {
-                let wait = if mullvad::locked_down(state) {
+            Error::Unsettled {
+                state,
+                locked_down,
+                command,
+            } => {
+                let wait = if *locked_down {
                     "connect it"
                 } else {
                     "wait until it is connected (or disconnected)"
@@ -139,24 +171,33 @@ mod tests {
         );
         assert!(Command::Uninstall.is_uninstall() && Command::UninstallApp.is_uninstall());
         assert!(!Command::Setup.is_uninstall() && !Command::NewKey.is_uninstall());
+        // The flags of the command line.
+        assert_eq!(Command::setup(false), Command::Setup);
+        assert_eq!(Command::setup(true), Command::NewKey);
+        assert_eq!(Command::uninstall(false), Command::Uninstall);
+        assert_eq!(Command::uninstall(true), Command::UninstallApp);
     }
 
     #[test]
     fn unsettled_state_says_what_to_do() {
-        let unsettled = |state: &str, command| {
+        let unsettled = |state: &str, locked_down, command| {
             Error::Unsettled {
                 state: state.into(),
+                locked_down,
                 command,
             }
             .to_string()
         };
         assert_eq!(
-            unsettled("connecting", Command::Setup),
+            unsettled("connecting", false, Command::Setup),
             "Mullvad is connecting: wait until it is connected (or disconnected), then run setup again"
         );
-        let locked = unsettled("disconnected with lockdown mode on", Command::Scan);
+        let locked = unsettled("disconnected with lockdown mode on", true, Command::Scan);
         assert!(locked.ends_with("connect it, then run scan again"), "{locked}");
-        let error = unsettled("in an error state that blocks traffic", Command::Test);
+        // The advice follows the flag, not the words of the state.
+        let unknown = unsettled("in the unknown state \"lockdown\"", false, Command::Scan);
+        assert!(unknown.contains(": wait until"), "{unknown}");
+        let error = unsettled("in an error state that blocks traffic", false, Command::Test);
         assert!(
             error.starts_with("Mullvad is in an error state that blocks traffic: wait"),
             "{error}"
