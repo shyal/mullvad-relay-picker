@@ -522,7 +522,7 @@ fn table(samples: &[Sample], events: &[Value], since: u64) -> Vec<Value> {
 /// the relay has no full test with a result.
 fn bar_speed(samples: &[Sample], relay: &str) -> Option<Value> {
     let mut tests: Vec<&Sample> = samples.iter().filter(|s| s.relay == relay && !s.failed()).collect();
-    tests.sort_by(|a, b| b.at.cmp(&a.at));
+    tests.sort_by_key(|s| std::cmp::Reverse(s.at));
     let newest = *tests.first()?;
     let speeds: Vec<f64> = tests
         .iter()
