@@ -165,7 +165,7 @@ impl Sample {
     }
 
     /// A timeout value (DNS 4 s, round trip 2 s), or no download: no result.
-    /// The app and the page use the same rule.
+    /// data.json has it on each sample, for the app and the page: see `ui::fill`.
     pub fn failed(&self) -> bool {
         self.dns_ms >= ms(DNS_TIMEOUT) - 1.0 || self.loaded_ms >= ms(PROBE_TIMEOUT) - 1.0 || self.down_mbps <= 0.0
     }
@@ -174,6 +174,42 @@ impl Sample {
     pub fn score(&self) -> f64 {
         self.dns_ms + self.loaded_ms
     }
+}
+
+/// The median of `times`, not empty. With an even count, the lower of the two
+/// in the middle: a time can come out too long (the line busy with something
+/// else), not too short. Scores and small tests take their medians this way.
+pub fn lower_median(times: &[f64]) -> f64 {
+    let mut v = times.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[(v.len() - 1) / 2]
+}
+
+/// The median of `speeds`, not empty. With an even count, the higher of the
+/// two in the middle, for the opposite reason to `lower_median`: a run can
+/// measure a speed that is too low (the line busy with something else, a
+/// server that sends little), not one that is too high.
+pub fn higher_median(speeds: &[f64]) -> f64 {
+    let mut v = speeds.to_vec();
+    v.sort_by(|a, b| a.total_cmp(b));
+    v[v.len() / 2]
+}
+
+/// The median of `times` that each stand for a number of tests, taken as
+/// `lower_median` takes it: the time that the middle test, or the lower of the
+/// two in the middle, has. A time that stands for no test counts for nothing.
+/// `None` if they stand for no test.
+pub fn weighted_lower_median(times: &[(f64, u64)]) -> Option<f64> {
+    let mut v: Vec<(f64, u64)> = times.iter().copied().filter(|&(_, n)| n > 0).collect();
+    v.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half = v.iter().map(|&(_, n)| n).sum::<u64>().div_ceil(2);
+    let mut seen = 0;
+    v.into_iter()
+        .find(|&(_, n)| {
+            seen += n;
+            seen >= half
+        })
+        .map(|(time, _)| time)
 }
 
 pub fn quantile(values: &[f64], q: f64) -> f64 {
@@ -429,6 +465,39 @@ mod tests {
         assert_eq!(quantile(&v, 0.5), 3.0);
         assert_eq!(quantile(&v, 0.9), 5.0);
         assert_eq!(quantile(&[7.0], 0.9), 7.0);
+    }
+
+    #[test]
+    fn the_median_of_a_speed_is_the_higher_of_the_two_in_the_middle() {
+        assert_eq!(higher_median(&[3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(higher_median(&[90.0, 1.0]), 90.0);
+        assert_eq!(higher_median(&[4.0, 1.0, 3.0, 2.0]), 3.0);
+        assert_eq!(higher_median(&[7.0]), 7.0);
+    }
+
+    #[test]
+    fn the_median_of_a_time_is_the_lower_of_the_two_in_the_middle() {
+        assert_eq!(lower_median(&[3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(lower_median(&[90.0, 1.0]), 1.0);
+        assert_eq!(lower_median(&[4.0, 1.0, 3.0, 2.0]), 2.0);
+        assert_eq!(lower_median(&[7.0]), 7.0);
+    }
+
+    #[test]
+    fn a_weighted_median_counts_each_time_as_its_tests() {
+        // One test each: the same as `lower_median`.
+        assert_eq!(
+            weighted_lower_median(&[(4.0, 1), (1.0, 1), (3.0, 1), (2.0, 1)]),
+            Some(2.0)
+        );
+        // A day of 5 tests at 9 ms outweighs 2 single tests.
+        assert_eq!(weighted_lower_median(&[(9.0, 5), (1.0, 1), (2.0, 1)]), Some(9.0));
+        // 3 tests on each side: the lower of the two in the middle.
+        assert_eq!(weighted_lower_median(&[(9.0, 3), (1.0, 3)]), Some(1.0));
+        // A day with no handshake stands for no test.
+        assert_eq!(weighted_lower_median(&[(50.0, 0), (2.0, 1)]), Some(2.0));
+        assert_eq!(weighted_lower_median(&[(50.0, 0)]), None);
+        assert_eq!(weighted_lower_median(&[]), None);
     }
 
     #[test]

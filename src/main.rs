@@ -10,7 +10,7 @@ mod ui;
 
 use clap::{Parser, Subcommand};
 use error::Command;
-use measure::{quantile, Sample};
+use measure::{higher_median, Sample};
 use rand_core::{OsRng, RngCore};
 use relays::{Relay, Relays};
 use std::collections::{HashMap, HashSet};
@@ -21,7 +21,8 @@ use tunnel::Tunnel;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
-/// A relay below this part of the download speed it is compared with is not selected.
+/// A relay below this part of the download speed it is compared with is not
+/// selected, nor in the best relays of the menu bar app (see `ui::ranking`).
 const MIN_DOWN_RATIO: f64 = 0.5;
 /// `watch` changes the relay only if the score of the new relay is below this
 /// part of the score of the current relay. Each change breaks open connections.
@@ -114,6 +115,11 @@ enum Cmd {
     },
     /// `watch` and `ui` in one process. The menu bar app starts this
     Run(RunArgs),
+    /// Read a data.json with only the history and the state of Mullvad on stdin,
+    /// as docs/demo-data.py prints it, and print it with what this program works
+    /// out from them (see `ui::fill`). For the pictures of docs/screenshots.sh
+    #[command(hide = true)]
+    FillData,
     /// Undo setup. macOS: remove this program from the Mullvad split tunnel list, with
     /// the paths of copies that no longer exist. Delete the program yourself after this
     Uninstall {
@@ -155,6 +161,13 @@ fn main() {
 }
 
 fn run(command: Cmd) -> Res<()> {
+    // It needs no relay list, so it works without Mullvad.
+    if let Cmd::FillData = command {
+        let mut data: serde_json::Value = serde_json::from_reader(std::io::stdin().lock())?;
+        ui::fill(&mut data, None);
+        println!("{data}");
+        return Ok(());
+    }
     // Each arm takes the relay list it reads from `live`: `watch`, `run` and
     // `ui` never return, and a list taken here would stay in memory after
     // their first reload.
@@ -206,6 +219,7 @@ fn run(command: Cmd) -> Res<()> {
             remove_device,
             from_app,
         } => uninstall(&live.current(), remove_device, from_app)?,
+        Cmd::FillData => unreachable!("answered before the relay list is read"),
     }
     Ok(())
 }
@@ -888,7 +902,7 @@ fn best(samples: &[Sample]) -> Option<&Sample> {
         return None;
     }
     let speeds: Vec<f64> = samples.iter().map(|s| s.down_mbps).collect();
-    let floor = MIN_DOWN_RATIO * quantile(&speeds, 0.5);
+    let floor = MIN_DOWN_RATIO * higher_median(&speeds);
     samples
         .iter()
         .filter(|s| s.down_mbps >= floor)

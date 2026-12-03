@@ -8,7 +8,7 @@
 //! `latest`, `usual_mbps`, `tested_since` and `last_change` read each file once,
 //! and after that only the lines added to it since their last call: see `Follow`.
 
-use crate::measure::Sample;
+use crate::measure::{higher_median, lower_median, Sample};
 use crate::Res;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -484,26 +484,6 @@ fn usual_in(full: &Full, relay: &str, now: u64) -> Option<f64> {
     (speeds.len() >= USUAL_MIN).then(|| higher_median(&speeds))
 }
 
-/// The median of `speeds`, not empty. With an even count, the higher of the
-/// two in the middle: a run can measure a speed that is too low (the line busy
-/// with something else, a server that sends little), not one that is too
-/// high. The app takes the speed in the bar the same way.
-fn higher_median(speeds: &[f64]) -> f64 {
-    let mut v = speeds.to_vec();
-    v.sort_by(|a, b| a.total_cmp(b));
-    v[v.len() / 2]
-}
-
-/// The median of `times`, not empty. With an even count, the lower of the two
-/// in the middle, for the opposite reason to `higher_median`: a small test can
-/// take too long (the line busy with something else), not too little. The
-/// history page takes its medians the same way.
-fn lower_median(times: &[f64]) -> f64 {
-    let mut v = times.to_vec();
-    v.sort_by(|a, b| a.total_cmp(b));
-    v[(v.len() - 1) / 2]
-}
-
 /// The newest sample of each relay.
 pub fn latest() -> HashMap<String, Sample> {
     with(&FULL, SAMPLES, |full| full.latest.clone())
@@ -621,22 +601,6 @@ mod tests {
         ]
         .join("\n");
         assert_eq!(usual_in(&fold(&text), "r", now), Some(10.0));
-    }
-
-    #[test]
-    fn the_median_of_an_even_count_is_the_higher_of_the_two_in_the_middle() {
-        assert_eq!(higher_median(&[3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(higher_median(&[90.0, 1.0]), 90.0);
-        assert_eq!(higher_median(&[4.0, 1.0, 3.0, 2.0]), 3.0);
-        assert_eq!(higher_median(&[7.0]), 7.0);
-    }
-
-    #[test]
-    fn the_median_of_small_tests_is_the_lower_of_the_two_in_the_middle() {
-        assert_eq!(lower_median(&[3.0, 1.0, 2.0]), 2.0);
-        assert_eq!(lower_median(&[90.0, 1.0]), 1.0);
-        assert_eq!(lower_median(&[4.0, 1.0, 3.0, 2.0]), 2.0);
-        assert_eq!(lower_median(&[7.0]), 7.0);
     }
 
     #[test]
