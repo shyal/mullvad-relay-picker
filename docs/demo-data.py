@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Synthetic history for the pictures in the README. Prints the JSON of /data.json.
+"""Synthetic history for the pictures in the README. Prints the JSON of /data.json
+without what the program works out from the history (failed tests, scores, the
+ranking, the relay table, the speed in the bar): docs/screenshots.sh adds those
+with `mullvad-relay-picker fill-data`, so the rules stay in the program only.
 
 The data is invented: no test ran. It shows a user in Singapore for 24 hours.
 Mullvad is set to Singapore, and the user checked Malaysia and Indonesia in the

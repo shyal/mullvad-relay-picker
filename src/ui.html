@@ -108,7 +108,7 @@ ul.events .kind { display: inline-flex; align-items: center; gap: 6px; }
   <section class="card">
     <div>
       <h2>Small tests of the watch job</h2>
-      <p class="sub">DNS lookup plus idle round trip, in ms, one test each 2 minutes. Each dot is one test, except that the history keeps one dot a day for each relay after 30 days, the median of that day's tests. The line is the trend: it ignores one slow test alone. A cross on the bottom line is a test with no handshake, or a day when none had one.</p>
+      <p class="sub">DNS lookup plus idle round trip, in ms, one test each 2 minutes. Each dot is one test, except that the history keeps one dot a day for each relay after <span id="keep-days"></span> days, the median of that day's tests. The line is the trend: it ignores one slow test alone. A cross on the bottom line is a test with no handshake, or a day when none had one.</p>
     </div>
     <div class="legend" id="legend-light"></div>
     <div class="chart" id="chart-light"></div>
@@ -151,22 +151,14 @@ const state = { data: null, range: 0, dataRange: 0, relay: null };
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 const svg = (tag, attrs) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
-const score = s => s.dns_ms + s.loaded_ms;
-/* A full test that holds a timeout value (DNS 4 s, round trip 2 s) or that
-   downloaded nothing has no result. It is a failed test, not a measurement. */
-const failed = s => s.dns_ms >= 3999 || s.loaded_ms >= 1999 || !(s.down_mbps > 0);
-const median = v => { const a = [...v].sort((x, y) => x - y); return a.length ? a[Math.ceil(a.length / 2) - 1] : NaN; };
-/* The median of values [{v, w}] that each stand for w tests, taken as `median` takes it. */
-const weightedMedian = pairs => {
-  const a = pairs.filter(p => p.w > 0).sort((x, y) => x.v - y.v), half = Math.ceil(a.reduce((n, p) => n + p.w, 0) / 2);
-  let seen = 0; for (const p of a) { seen += p.w; if (seen >= half) return p.v; } return NaN;
-};
-/* After 30 days the history keeps the small tests of a relay as one "day" line for
-   each day (UTC), from `at` (the start of the day): the number of `tests`, how many
-   had no handshake (`no_answer`), and the median `ms` of the others, if any. */
+/* The program works out the rules and sends them in data.json (`ui::fill` in
+   ui.rs): each full test has its `score` and whether it `failed` (a timeout or no
+   download: no result), and `relays` is the table of all relays. The page only draws. */
+/* After `keep_days` days the history keeps the small tests of a relay as one "day"
+   line for each day (UTC), from `at` (the start of the day): the number of `tests`,
+   how many had no handshake (`no_answer`), and the median `ms` of the others, if any. */
 const isSmall = e => e.kind === "light" || e.kind === "no_answer" || e.kind === "day";
 const testCount = e => e.kind === "day" ? e.tests : 1;
-const lostCount = e => e.kind === "day" ? e.no_answer : e.kind === "no_answer" ? 1 : 0;
 const fmt = (n, d = 0) => Number.isFinite(n) ? n.toLocaleString("en", { maximumFractionDigits: d, minimumFractionDigits: d }) : "-";
 const two = n => String(n).padStart(2, "0");
 const clock = t => { const d = new Date(t * 1000); return two(d.getHours()) + ":" + two(d.getMinutes()); };
@@ -175,11 +167,10 @@ const utcDay = t => new Date(t * 1000).toLocaleDateString("en", { month: "short"
 const ago = t => { const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " d ago"; };
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
-/* The range that the page shows: the picked one if the data covers it, or else the
-   range the data was asked for, so that a wider range keeps the old view until its
-   reply comes, and keeps it if the request fails, rather than show the counts of a
-   narrower range under it. */
-const shown = () => state.range && (!state.dataRange || state.range <= state.dataRange) ? state.range : state.dataRange;
+/* The range that the page shows: the range the data was asked for, since the table
+   of all relays comes for that range. A newly picked range shows when its reply
+   comes, and the old view stays if the request fails. */
+const shown = () => state.dataRange;
 
 function inRange(rows) {
   if (!shown()) return rows;
@@ -196,13 +187,16 @@ function ticks(max, count = 4) {
   return out;
 }
 
-/* The trend of the tests. Each test becomes the median of itself and the test
-   before and after it, so one slow test alone does not move the line, but two
+/* The middle one of three values. */
+const middle = (a, b, c) => Math.max(Math.min(a, b), Math.min(Math.max(a, b), c));
+
+/* The trend of the tests, as a picture. Each test becomes the middle one of itself
+   and the test before and after it, so one slow test alone does not move the line, but two
    in a row do. Tests in the same one of `steps` parts of the time become one
    point, their mean, so a group of tests at one time is not a zigzag. */
 function trend(points, t0, t1, steps = 120) {
   const got = points.filter(p => p.v != null);
-  const calm = got.map((p, i) => ({ t: p.t, v: i && i < got.length - 1 ? median([got[i - 1].v, p.v, got[i + 1].v]) : p.v }));
+  const calm = got.map((p, i) => ({ t: p.t, v: i && i < got.length - 1 ? middle(got[i - 1].v, p.v, got[i + 1].v) : p.v }));
   const cells = new Map();
   for (const p of calm) {
     const i = Math.max(0, Math.min(steps - 1, Math.floor((p.t - t0) / (t1 - t0) * steps)));
@@ -350,8 +344,8 @@ function tile(label, value, note) {
 function render() {
   const d = state.data; if (!d) return;
   const current = d.connected || d.selected;
-  const tests = inRange(d.samples).filter(s => Number.isFinite(s.dns_ms) && Number.isFinite(s.loaded_ms));
-  const samples = tests.filter(s => !failed(s));
+  const tests = inRange(d.samples);
+  const samples = tests.filter(s => !s.failed);
   const events = inRange(d.events);
   /* The selected relay stays in the list even when the events of a narrower range
      no longer name it, so the picker keeps it rather than reset it to the current relay. */
@@ -371,8 +365,8 @@ function render() {
   const other = current && current !== state.relay ? current : null;
   const mk = (rows, value) => [{ name: state.relay, color: css("--series-1"), points: rows.filter(r => r.relay === state.relay).map(value) }]
     .concat(other ? [{ name: other + " (current)", color: css("--series-2"), points: rows.filter(r => r.relay === other).map(value) }] : []);
-  lineChart($("chart-score"), $("legend-score"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : score(s) })), "ms", shown(), "failed test");
-  lineChart($("chart-down"), $("legend-down"), mk(tests, s => ({ t: s.at, v: failed(s) ? null : s.down_mbps })), "Mbps", shown(), "failed test");
+  lineChart($("chart-score"), $("legend-score"), mk(tests, s => ({ t: s.at, v: s.failed ? null : s.score })), "ms", shown(), "failed test");
+  lineChart($("chart-down"), $("legend-down"), mk(tests, s => ({ t: s.at, v: s.failed ? null : s.down_mbps })), "Mbps", shown(), "failed test");
   const small = events.filter(isSmall);
   /* A day is one point, at its middle. */
   const point = e => e.kind === "day" ? { t: e.at + 43200, v: e.ms ?? null, n: e.tests, lost: e.no_answer } : { t: e.at, v: e.kind === "light" ? e.ms : null };
@@ -386,30 +380,26 @@ function render() {
   const lastChange = changes[changes.length - 1];
   tiles.append(
     tile("Current relay", current || "none", d.connected ? (city(current) || "Mullvad is connected") : "Mullvad is not connected"),
-    tile("Its last full test", last ? fmt(score(last)) + " ms" : "-", last ? stamp(last.at) + ", " + fmt(last.down_mbps) + " Mbps" : "No full test in this time range"),
+    tile("Its last full test", last ? fmt(last.score) + " ms" : "-", last ? stamp(last.at) + ", " + fmt(last.down_mbps) + " Mbps" : "No full test in this time range"),
     tile("Relays tested", String(new Set(tests.concat(small).map(r => r.relay).filter(r => r !== "direct")).size), tests.filter(s => s.relay !== "direct").length + " full tests and " + small.reduce((n, e) => n + testCount(e), 0) + " small tests in this time range"),
     tile("Last relay change", lastChange ? ago(lastChange.at) : "none", lastChange ? (lastChange.from || "?") + " to " + lastChange.relay + ", by " + lastChange.by : "No change is in the history"),
   );
 
-  /* The table of all relays. It is also the table view of the charts. */
-  const rows = relays.map(r => {
-    const all = tests.filter(x => x.relay === r), s = all.filter(x => !failed(x)), l = small.filter(e => e.relay === r);
-    return { r, n: s.length, bad: all.length - s.length, score: median(s.map(score)), idle: median(s.map(x => x.idle_ms)),
-      down: median(s.map(x => x.down_mbps)), small: weightedMedian(l.filter(e => e.ms != null).map(e => ({ v: e.ms, w: testCount(e) - lostCount(e) }))), lost: l.reduce((n, e) => n + lostCount(e), 0),
-      seen: Math.max(0, ...all.map(x => x.at), ...l.map(x => x.kind === "day" ? x.at + 43200 : x.at)) };
-  }).filter(x => x.seen).sort((a, b) => (Number.isFinite(a.score) ? a.score : 1e12) - (Number.isFinite(b.score) ? b.score : 1e12));
+  /* The table of all relays, best first, as the program sends it for the range. It
+     is also the table view of the charts. A median with no test is null. */
+  const rows = d.relays || [];
   const top = Math.max(...rows.map(x => x.score).filter(Number.isFinite), 1);
   const table = $("relays"); table.replaceChildren();
   const head = el("tr");
   for (const [h, cls] of [["Relay", "l"], ["City", "l"], ["Score ms", "l"], ["Idle ms", ""], ["Mbps", ""], ["Full tests", ""], ["Failed", ""], ["Small test ms", ""], ["No handshake", ""], ["Last test", ""]]) { const th = el("th", cls, h); th.scope = "col"; head.append(th); }
   const thead = el("thead"); thead.append(head); const body = el("tbody");
   for (const x of rows) {
-    const tr = el("tr"); tr.tabIndex = 0; tr.setAttribute("aria-selected", String(x.r === state.relay));
-    const name = el("td", "l", x.r);
-    if (x.r === current) { const p = el("span", "pill"); const dot = el("span", "dot"); dot.style.background = css("--series-2"); p.append(dot, document.createTextNode("current")); name.append(p); }
+    const tr = el("tr"); tr.tabIndex = 0; tr.setAttribute("aria-selected", String(x.relay === state.relay));
+    const name = el("td", "l", x.relay);
+    if (x.relay === current) { const p = el("span", "pill"); const dot = el("span", "dot"); dot.style.background = css("--series-2"); p.append(dot, document.createTextNode("current")); name.append(p); }
     const sc = el("td", "l"); if (Number.isFinite(x.score)) { const bar = el("span", "bar"); bar.style.width = Math.max(2, x.score / top * 120) + "px"; sc.append(bar); } sc.append(document.createTextNode(fmt(x.score)));
-    tr.append(name, el("td", "l", city(x.r)), sc, el("td", "", fmt(x.idle)), el("td", "", fmt(x.down)), el("td", "", String(x.n)), el("td", "", String(x.bad)), el("td", "", fmt(x.small)), el("td", "", String(x.lost)), el("td", "", ago(x.seen)));
-    const pick = () => { state.relay = x.r; render(); };
+    tr.append(name, el("td", "l", city(x.relay)), sc, el("td", "", fmt(x.idle_ms)), el("td", "", fmt(x.down_mbps)), el("td", "", String(x.tests)), el("td", "", String(x.failed)), el("td", "", fmt(x.small_ms)), el("td", "", String(x.no_handshake)), el("td", "", ago(x.last)));
+    const pick = () => { state.relay = x.relay; render(); };
     tr.onclick = pick; tr.onkeydown = ev => { if (ev.key === "Enter" || ev.key === " ") { pick(); ev.preventDefault(); } };
     body.append(tr);
   }
@@ -430,6 +420,7 @@ function render() {
       : e.relay + " scored " + fmt(e.score) + " ms in the full test. The current relay " + e.current + " scored " + fmt(e.current_score) + " ms.";
     li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
   }
+  if (d.keep_days) $("keep-days").textContent = String(d.keep_days);
   const directTests = d.samples.filter(x => x.relay === "direct").length;
   $("updated").textContent = "The history has " + (d.samples.length - directTests) + " full tests of relays, " + directTests + " of the direct line, and" + (shown() ? ", in this time range, " : " ") + small.reduce((n, e) => n + testCount(e), 0) + " small tests and " + (events.length - small.length) + " other events. Updated " + clock(Date.now() / 1000) + ".";
 }

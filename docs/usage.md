@@ -87,6 +87,12 @@ come whatever `since` is, and a `since` that isn't a Unix time gets `400`.
 The page asks for the time range you pick, and the menu bar app for the last
 2 hours.
 
+Along with the history, the program sends what it works out from it, so the
+page and the app only have to draw it: each full test's `score` and whether
+it `failed`, the best relays of the pool for the menu (`ranking`), the page's
+table of relays for the time range (`relays`), and the speed in the menu bar
+with where it comes from (`bar_speed`).
+
 ### The menu bar app
 
 <img src="screenshot-widget.png" width="470" alt="The top right corner of a desktop. The menu bar item shows a graph of thin bars with one red bar, then SIN above 10 ms and 455 Mbps. Its open menu shows the current relay and its newest small test, a chart of the last 2 hours, the best relays of the pool as bars, the last relay change, and the countries of the pool: Singapore, Malaysia, Indonesia.">

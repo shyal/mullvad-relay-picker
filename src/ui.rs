@@ -4,9 +4,11 @@
 //! It has two addresses: `/` is the page, `/data.json` is the data of the page.
 //! `/data.json?since=<Unix time>` has only the recent events: see `recent`.
 
+use crate::measure::{higher_median, lower_median, weighted_lower_median, Sample};
 use crate::relays::{Live, Relays};
 use crate::{mullvad, store, Res};
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -322,11 +324,225 @@ fn cities<'a>(relays: &Relays, rows: impl Iterator<Item = &'a Value>) -> serde_j
     cities
 }
 
+/// The speed in the bar of the menu bar app takes this many newest full tests
+/// of the relay: see `bar_speed`.
+const BAR_TESTS: usize = 3;
+/// Of these, only the tests that are at most this many seconds older than the
+/// newest one count. The usual speed of a relay (`store::usual_mbps`) takes the
+/// same 7 days, but counts them from now.
+const BAR_AGE: u64 = 7 * 24 * 3600;
+/// A `day` line stands for a whole UTC day: as the time of its last test, the
+/// relay table takes its middle.
+const HALF_DAY: u64 = 12 * 3600;
+
+/// Add to `data` what the menu bar app and the page show but do not work out
+/// themselves, so that each rule is written once, here and in `measure`:
+/// - `failed` and `score` on each sample: see `Sample::failed` and
+///   `Sample::score`. A line that is not a sample is left out;
+/// - `ranking`: the best relays of the pool, for the menu: see `ranking`;
+/// - `relays`: the table of all relays on the page, from `since` on: see `table`;
+/// - `bar_speed`: the speed in the bar for the `connected` relay, and where it
+///   comes from, or null: see `bar_speed`;
+/// - `keep_days`: see `store::KEEP_DAYS`.
+///
+/// `data` has `samples`, `events`, `connected`, `selected` and `pool` as `data`
+/// makes them: `docs/demo-data.py` prints the same, and the hidden `fill-data`
+/// command fills it.
+pub fn fill(data: &mut Value, since: Option<u64>) {
+    let (rows, samples): (Vec<Value>, Vec<Sample>) = match data["samples"].take() {
+        Value::Array(rows) => rows.into_iter().filter_map(with_result).unzip(),
+        _ => (Vec::new(), Vec::new()),
+    };
+    let connected = data["connected"].as_str().map(str::to_owned);
+    let current = connected
+        .clone()
+        .or_else(|| data["selected"].as_str().map(str::to_owned));
+    let pool: Option<HashSet<String>> = data["pool"]["relays"]
+        .as_array()
+        .map(|relays| relays.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect());
+    let events = data["events"].as_array().map_or(&[][..], Vec::as_slice);
+    let table = table(&samples, events, since.unwrap_or(0));
+    data["samples"] = json!(rows);
+    data["ranking"] = json!(ranking(&samples, pool.as_ref(), current.as_deref()));
+    data["relays"] = json!(table);
+    data["bar_speed"] = json!(connected.and_then(|relay| bar_speed(&samples, &relay)));
+    data["keep_days"] = json!(store::KEEP_DAYS);
+}
+
+/// The sample of a line of samples.jsonl, with `failed` and `score` added to the
+/// line. `None` if the line is not a sample.
+fn with_result(mut row: Value) -> Option<(Value, Sample)> {
+    let sample: Sample = serde_json::from_value(row.clone()).ok()?;
+    row["failed"] = json!(sample.failed());
+    row["score"] = json!(sample.score());
+    Some((row, sample))
+}
+
+/// The best relays of the pool, for the menu bar app, best first: each relay of
+/// the pool with a full test that gave a result in the whole history, with the
+/// median of their scores (`lower_median`), of their download speeds
+/// (`higher_median`), and their number. A relay below `MIN_DOWN_RATIO` of the
+/// median of these speeds is left out, as `best` leaves it out of a scan. The
+/// `current` relay is in it also outside the pool, to compare. With no `pool`
+/// (not known), each relay is in it.
+fn ranking(samples: &[Sample], pool: Option<&HashSet<String>>, current: Option<&str>) -> Vec<Value> {
+    let mut relays: BTreeMap<&str, Vec<&Sample>> = BTreeMap::new();
+    for s in samples {
+        let mine = pool.is_none_or(|p| p.contains(&s.relay)) || current == Some(s.relay.as_str());
+        if mine && s.relay != "direct" && !s.failed() {
+            relays.entry(&s.relay).or_default().push(s);
+        }
+    }
+    let mut rows: Vec<(&str, f64, f64, usize)> = relays
+        .into_iter()
+        .map(|(relay, tests)| {
+            let scores: Vec<f64> = tests.iter().map(|s| s.score()).collect();
+            let speeds: Vec<f64> = tests.iter().map(|s| s.down_mbps).collect();
+            (relay, lower_median(&scores), higher_median(&speeds), tests.len())
+        })
+        .collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let floor = crate::MIN_DOWN_RATIO * higher_median(&rows.iter().map(|r| r.2).collect::<Vec<_>>());
+    rows.retain(|r| r.2 >= floor);
+    rows.sort_by(|a, b| a.1.total_cmp(&b.1));
+    rows.into_iter()
+        .map(|(relay, score, mbps, tests)| json!({"relay": relay, "score": score, "mbps": mbps, "tests": tests}))
+        .collect()
+}
+
+/// The tests of one relay in the table of the page.
+#[derive(Default)]
+struct Row {
+    tests: usize,
+    failed: usize,
+    scores: Vec<f64>,
+    idle: Vec<f64>,
+    speeds: Vec<f64>,
+    /// The time of each small test with a handshake, with the number of tests it
+    /// stands for (more than 1 for a `day` line).
+    small: Vec<(f64, u64)>,
+    no_handshake: u64,
+    last: u64,
+}
+
+impl Row {
+    fn full(&mut self, s: &Sample) {
+        self.last = self.last.max(s.at);
+        if s.failed() {
+            self.failed += 1;
+            return;
+        }
+        self.tests += 1;
+        self.scores.push(s.score());
+        self.idle.push(s.idle_ms);
+        self.speeds.push(s.down_mbps);
+    }
+
+    /// A small test, a test with no handshake, or a `day` line (see
+    /// `store::Event::Day`). Any other event is not added.
+    fn small(&mut self, e: &Value, at: u64) {
+        let ms = e["ms"].as_f64();
+        let (tests, lost, last) = match e["kind"].as_str() {
+            Some("light") => (1, 0, at),
+            Some("no_answer") => (1, 1, at),
+            Some("day") => (
+                e["tests"].as_u64().unwrap_or(0),
+                e["no_answer"].as_u64().unwrap_or(0),
+                at + HALF_DAY,
+            ),
+            _ => return,
+        };
+        if let Some(ms) = ms {
+            self.small.push((ms, tests.saturating_sub(lost)));
+        }
+        self.no_handshake += lost;
+        self.last = self.last.max(last);
+    }
+
+    fn json(&self, relay: &str) -> Value {
+        let median = |v: &[f64], of: fn(&[f64]) -> f64| (!v.is_empty()).then(|| of(v));
+        json!({
+            "relay": relay,
+            "tests": self.tests,
+            "failed": self.failed,
+            "score": median(&self.scores, lower_median),
+            "idle_ms": median(&self.idle, lower_median),
+            "down_mbps": median(&self.speeds, higher_median),
+            "small_ms": weighted_lower_median(&self.small),
+            "no_handshake": self.no_handshake,
+            "last": self.last,
+        })
+    }
+}
+
+/// The table of all relays on the page: each relay with a test from the Unix
+/// time `since` on, not the direct line, best first. The full tests, the failed
+/// ones, and the medians of the full tests that gave a result: the score and
+/// the idle round trip as `lower_median`, the download speed as
+/// `higher_median`. The small tests: their median (`weighted_lower_median`,
+/// where a `day` line counts as its tests with a handshake), the tests with no
+/// handshake, and the time of the newest test. A relay with no full test that
+/// gave a result comes last, and relays with the same score are in the order
+/// of their names.
+fn table(samples: &[Sample], events: &[Value], since: u64) -> Vec<Value> {
+    let mut rows: BTreeMap<&str, Row> = BTreeMap::new();
+    for s in samples.iter().filter(|s| s.at >= since && s.relay != "direct") {
+        rows.entry(&s.relay).or_default().full(s);
+    }
+    for e in events {
+        let (Some(relay), Some(at)) = (e["relay"].as_str(), e["at"].as_u64()) else {
+            continue;
+        };
+        if at >= since && relay != "direct" {
+            rows.entry(relay).or_default().small(e, at);
+        }
+    }
+    let mut table: Vec<(&str, &Row)> = rows
+        .iter()
+        .filter(|(_, row)| row.last > 0)
+        .map(|(r, row)| (*r, row))
+        .collect();
+    let score = |row: &Row| (!row.scores.is_empty()).then(|| lower_median(&row.scores));
+    table.sort_by(|a, b| match (score(a.1), score(b.1)) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        (x, y) => y.is_some().cmp(&x.is_some()),
+    });
+    table.into_iter().map(|(relay, row)| row.json(relay)).collect()
+}
+
+/// The speed in the menu bar for `relay`: the median (`higher_median`) of its
+/// newest `BAR_TESTS` full tests with a result, of the `BAR_AGE` before the
+/// newest of them, or the newest of them if it is faster. A test can measure a
+/// speed that is too low (the line busy with something else, a server that
+/// sends little), not one that is too high. So one slow test does not lower the
+/// speed, and one fast test raises it at once. `source` says where it comes
+/// from, for the menu when it is not the speed of the newest test. `None` if
+/// the relay has no full test with a result.
+fn bar_speed(samples: &[Sample], relay: &str) -> Option<Value> {
+    let mut tests: Vec<&Sample> = samples.iter().filter(|s| s.relay == relay && !s.failed()).collect();
+    tests.sort_by_key(|s| std::cmp::Reverse(s.at));
+    let newest = *tests.first()?;
+    let speeds: Vec<f64> = tests
+        .iter()
+        .take(BAR_TESTS)
+        .filter(|s| newest.at - s.at <= BAR_AGE)
+        .map(|s| s.down_mbps)
+        .collect();
+    let source = match speeds.len() {
+        2 => "the faster of the newest 2 full tests with a result".to_owned(),
+        n => format!("the median of the newest {n} full tests with a result"),
+    };
+    Some(json!({"mbps": higher_median(&speeds).max(newest.down_mbps), "source": source}))
+}
+
 fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value {
     let connected = mullvad::connected_relay().ok().flatten();
     let selected = mullvad::selected_relay().ok().flatten();
-    // All the full tests, whatever `since` is, since the ranking in the menu bar
-    // app needs them until #34 moves it into Rust. They grow by about 30 a day.
+    // All the full tests, whatever `since` is: the ranking and the speed in the
+    // bar take the whole history (see `fill`), and the menu shows the newest full
+    // test of the relay however old it is. They grow by about 30 a day.
     let samples = lines("samples.jsonl");
     let all = lines("events.jsonl");
     // The cities come from the whole history, not only from the events after
@@ -369,7 +585,7 @@ fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value
         },
         mullvad::Location::Unknown(_) => Value::Null,
     });
-    json!({
+    let mut data = json!({
         "connected": connected,
         "selected": selected,
         "cities": cities,
@@ -379,7 +595,9 @@ fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value
         "mullvad_location_lost": mullvad_location_lost,
         "samples": samples,
         "events": events,
-    })
+    });
+    fill(&mut data, since);
+    data
 }
 
 #[cfg(test)]
@@ -802,5 +1020,143 @@ mod tests {
         let reply = String::from_utf8(ask(port, &request)).unwrap();
         assert!(reply.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{reply}");
         assert!(reply.ends_with(&format!("\r\n\r\n{BAD_SINCE}")));
+    }
+
+    /// A line of samples.jsonl: score `dns + loaded`.
+    fn full(relay: &str, at: u64, dns: f64, loaded: f64, mbps: f64) -> Value {
+        json!({"relay": relay, "at": at, "handshake_ms": 1.0, "dns_ms": dns, "idle_ms": 3.0,
+               "loaded_ms": loaded, "down_mbps": mbps})
+    }
+
+    fn filled(samples: Vec<Value>, events: Vec<Value>, pool: Option<&[&str]>, connected: Option<&str>) -> Value {
+        let mut data = json!({
+            "connected": connected,
+            "selected": connected,
+            "pool": pool.map(|relays| json!({"name": "pool", "relays": relays})),
+            "samples": samples,
+            "events": events,
+        });
+        fill(&mut data, None);
+        data
+    }
+
+    fn names(rows: &Value) -> Vec<&str> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["relay"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn each_sample_has_failed_and_score() {
+        let samples = vec![
+            full("a", 1, 6.0, 30.0, 90.0),
+            full("a", 2, 4000.0, 30.0, 90.0),
+            full("a", 3, 6.0, 2000.0, 90.0),
+            full("a", 4, 6.0, 30.0, 0.0),
+            json!({"relay": "a", "at": 5, "note": "not a sample"}),
+        ];
+        let data = filled(samples, vec![], None, None);
+        let rows = data["samples"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "the line that is not a sample is left out");
+        assert_eq!(rows[0]["score"], 36.0);
+        assert_eq!(rows[0]["dns_ms"], 6.0, "the fields of the line stay");
+        let failed: Vec<bool> = rows.iter().map(|r| r["failed"].as_bool().unwrap()).collect();
+        assert_eq!(failed, [false, true, true, true]);
+        assert_eq!(data["keep_days"], store::KEEP_DAYS);
+    }
+
+    #[test]
+    fn ranking_is_the_pool_best_median_score_first() {
+        let samples = vec![
+            full("a", 1, 10.0, 50.0, 90.0),
+            full("a", 2, 10.0, 10.0, 80.0),
+            full("b", 3, 10.0, 20.0, 100.0),
+            // A failed test does not count, nor the direct line.
+            full("b", 4, 4000.0, 20.0, 100.0),
+            full("direct", 5, 1.0, 1.0, 900.0),
+            // Not in the pool, and not the current relay.
+            full("x", 6, 1.0, 1.0, 100.0),
+            // Not in the pool, but the current relay.
+            full("c", 7, 10.0, 70.0, 95.0),
+        ];
+        let data = filled(samples, vec![], Some(&["a", "b"]), Some("c"));
+        assert_eq!(names(&data["ranking"]), ["a", "b", "c"]);
+        // Of 2 tests, the lower score and the higher speed.
+        assert_eq!(
+            data["ranking"][0],
+            json!({"relay": "a", "score": 20.0, "mbps": 90.0, "tests": 2})
+        );
+        assert_eq!(data["ranking"][1]["tests"], 1);
+    }
+
+    #[test]
+    fn ranking_leaves_out_a_slow_relay() {
+        // The median speed is 90 Mbps: "slow" is below half of it, "half" just at it.
+        let samples = vec![
+            full("slow", 1, 1.0, 1.0, 44.0),
+            full("half", 2, 1.0, 2.0, 45.0),
+            full("a", 3, 10.0, 10.0, 90.0),
+            full("b", 4, 10.0, 20.0, 95.0),
+        ];
+        let data = filled(samples, vec![], None, None);
+        assert_eq!(names(&data["ranking"]), ["half", "a", "b"]);
+    }
+
+    #[test]
+    fn table_has_each_relay_with_a_test_since() {
+        let samples = vec![
+            full("old", 50, 1.0, 1.0, 90.0),
+            full("a", 100, 10.0, 30.0, 80.0),
+            full("a", 110, 10.0, 10.0, 90.0),
+            full("a", 120, 4000.0, 10.0, 90.0),
+            full("b", 130, 5.0, 5.0, 70.0),
+        ];
+        let events = vec![
+            json!({"at": 60, "relay": "old", "kind": "light", "ms": 1.0}),
+            json!({"at": 100, "relay": "a", "kind": "light", "ms": 9.0}),
+            json!({"at": 140, "relay": "a", "kind": "no_answer"}),
+            // A day of 4 tests, 1 with no handshake: 3 tests at 20 ms.
+            json!({"at": 100, "relay": "a", "kind": "day", "ms": 20.0, "tests": 4, "no_answer": 1}),
+            json!({"at": 150, "relay": "small-only", "kind": "light", "ms": 7.0}),
+            json!({"at": 150, "relay": "b", "kind": "change", "from": "a", "by": "watch"}),
+        ];
+        let mut data = json!({"samples": samples, "events": events});
+        fill(&mut data, Some(100));
+        assert_eq!(names(&data["relays"]), ["b", "a", "small-only"]);
+        assert_eq!(
+            data["relays"][1],
+            json!({"relay": "a", "tests": 2, "failed": 1, "score": 20.0, "idle_ms": 3.0, "down_mbps": 90.0,
+                   "small_ms": 20.0, "no_handshake": 2, "last": 100 + HALF_DAY})
+        );
+        assert_eq!(data["relays"][2]["score"], Value::Null);
+        assert_eq!(data["relays"][0]["last"], 130, "a change is not a test");
+    }
+
+    #[test]
+    fn bar_speed_is_the_median_of_the_newest_tests_or_the_newest_if_faster() {
+        let day = 24 * 3600;
+        let tests = |speeds: &[(u64, f64)]| speeds.iter().map(|&(at, mbps)| full("r", at, 1.0, 1.0, mbps)).collect();
+        let speed = |samples| filled(samples, vec![], None, Some("r"))["bar_speed"].clone();
+        // The newest 3: 100, 50, 120 (the oldest, 10, is not one of them).
+        let three = speed(tests(&[(1, 10.0), (2, 120.0), (3, 50.0), (4, 100.0)]));
+        assert_eq!(
+            three,
+            json!({"mbps": 100.0, "source": "the median of the newest 3 full tests with a result"})
+        );
+        // The newest is faster than the median.
+        assert_eq!(speed(tests(&[(1, 10.0), (2, 20.0), (3, 300.0)]))["mbps"], 300.0);
+        // A failed newest test does not count; a test more than 7 days before the newest does not either.
+        let mut samples: Vec<Value> = tests(&[(1, 5.0), (8 * day, 40.0), (8 * day + 1, 60.0)]);
+        samples.push(full("r", 9 * day, 4000.0, 1.0, 999.0));
+        let two = speed(samples);
+        assert_eq!(
+            two,
+            json!({"mbps": 60.0, "source": "the faster of the newest 2 full tests with a result"})
+        );
+        // Not connected, or no test with a result: none.
+        assert_eq!(filled(tests(&[(1, 9.0)]), vec![], None, None)["bar_speed"], Value::Null);
+        assert_eq!(speed(vec![full("r", 1, 4000.0, 1.0, 9.0)]), Value::Null);
     }
 }

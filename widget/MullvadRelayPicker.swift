@@ -3,8 +3,8 @@
 // In the bar: a small graph of the recent small tests of the current relay, one
 // bar for each 6 minutes of the last 2 hours, and next to it the city code of
 // the relay above its newest small-test time and its download speed: the
-// median of its newest full tests, or the newest one if it is faster (see
-// `History.barSpeed`). A red bar is a test with no handshake. On a click: the
+// median of its newest full tests, or the newest one if it is faster, as the
+// program works it out (`bar_speed` in the data). A red bar is a test with no handshake. On a click: the
 // current relay with its newest time, a chart of its recent small tests, the
 // best relays as bars, the last relay change, and a link to the full history
 // page.
@@ -13,6 +13,9 @@
 // `mullvad-relay-picker run` (the test loop and the history page in one process)
 // and stops it on Quit. Before the first start it asks, then runs `setup`.
 // The data comes from that job at http://127.0.0.1:8765/data.json.
+// The program also works out what the app shows of it: which full tests
+// failed, their scores, the best relays and the speed in the bar (`ui::fill`
+// in the program). The app only draws them.
 //
 // "Countries" in the menu sets the pool of the job: by default the country set in
 // Mullvad, and the user can add countries. The job gets them as `--countries`.
@@ -75,34 +78,21 @@ let chartSeconds = 2.0 * 3600
 let barBuckets = 20
 /// Rows in the list of best relays.
 let bestRows = 8
-/// A relay below this part of the median download speed is not in the list of
-/// best relays. The mullvad-relay-picker program uses the same rule when it selects a relay.
-let minDownRatio = 0.5
 /// The speed in the bar, or "failed", is dim when the newest full test of the
 /// relay is older than this many seconds. A relay gets a full test only when the job compares it
 /// with another relay.
 let staleSpeedSeconds = 6.0 * 3600
-/// The speed in the bar is the median of this many newest full tests of the
-/// relay with a result, or the newest of them if it is faster, so one slow
-/// test alone does not lower it. See `History.barSpeed`.
-let barSpeedTests = 3
-/// Of these, only the tests that are at most this many seconds older than the
-/// newest one count. The mullvad-relay-picker program also takes the same 7
-/// days for the usual speed of a relay (`USUAL_AGE`), but counts them from now.
-let barSpeedAgeSeconds = 7.0 * 24 * 3600
 
 // MARK: - Data
 
+/// A full test, with its score and whether it failed as the program says.
 struct FullTest {
     let relay: String
     let at: Double
-    let dns: Double
-    let loaded: Double
+    let score: Double
     let mbps: Double
-    var score: Double { dns + loaded }
-    /// A test that holds a timeout value (DNS 4 s, round trip 2 s) or that
-    /// downloaded nothing has no result. It is a failed test, not a measurement.
-    var failed: Bool { dns >= 3999 || loaded >= 1999 || !(mbps > 0) }
+    /// No result: a timeout or no download. It is a failed test, not a measurement.
+    let failed: Bool
 }
 
 struct Event {
@@ -132,6 +122,14 @@ struct History {
     /// True if `mullvadLocation` is the country of a relay that an earlier version
     /// of the job set: the location setting from before that is not known.
     var mullvadLocationLost = false
+    /// The best relays of the pool, best first, with the median of their scores and
+    /// speeds and the number of their full tests with a result. The program leaves
+    /// out a relay that is too slow, and adds the current relay outside the pool.
+    var ranking: [(relay: String, score: Double, mbps: Double, count: Int)] = []
+    /// The speed in the bar for the connected relay, and where it comes from in
+    /// words: the median of its newest full tests, or the newest one if it is
+    /// faster. `nil` if it has no full test with a result.
+    var barSpeed: (mbps: Double, source: String)?
 
     var current: String? { connected ?? selected }
 
@@ -158,8 +156,16 @@ struct History {
         mullvadLocationLost = d["mullvad_location_lost"] as? Bool ?? false
         for row in d["samples"] as? [[String: Any]] ?? [] {
             guard let relay = row["relay"] as? String, let at = row["at"] as? Double,
-                  let dns = row["dns_ms"] as? Double, let loaded = row["loaded_ms"] as? Double else { continue }
-            tests.append(FullTest(relay: relay, at: at, dns: dns, loaded: loaded, mbps: row["down_mbps"] as? Double ?? 0))
+                  let score = row["score"] as? Double, let failed = row["failed"] as? Bool else { continue }
+            tests.append(FullTest(relay: relay, at: at, score: score, mbps: row["down_mbps"] as? Double ?? 0, failed: failed))
+        }
+        for row in d["ranking"] as? [[String: Any]] ?? [] {
+            guard let relay = row["relay"] as? String, let score = row["score"] as? Double,
+                  let mbps = row["mbps"] as? Double, let count = row["tests"] as? Int else { continue }
+            ranking.append((relay, score, mbps, count))
+        }
+        if let bar = d["bar_speed"] as? [String: Any], let mbps = bar["mbps"] as? Double, let source = bar["source"] as? String {
+            barSpeed = (mbps, source)
         }
         for row in d["events"] as? [[String: Any]] ?? [] {
             guard let relay = row["relay"] as? String, let at = row["at"] as? Double, let kind = row["kind"] as? String else { continue }
@@ -176,38 +182,6 @@ struct History {
     /// The newest full test of one relay, failed or not. `nil` if it has none.
     func newestFullTest(of relay: String) -> FullTest? {
         tests.filter { $0.relay == relay }.max { $0.at < $1.at }
-    }
-
-    /// The full tests that the speed in the bar takes for `relay`: its newest
-    /// `barSpeedTests` full tests with a result, of the `barSpeedAgeSeconds`
-    /// before the newest of them. Empty if it has none.
-    func barTests(of relay: String) -> [FullTest] {
-        let all = tests.filter { $0.relay == relay && !$0.failed }.sorted { $0.at > $1.at }
-        guard let newest = all.first else { return [] }
-        return all.prefix(barSpeedTests).filter { newest.at - $0.at <= barSpeedAgeSeconds }
-    }
-
-    /// The speed in the bar for `relay`: the median of `barTests`, or the
-    /// newest of them if it is faster. A test can measure a speed that is too
-    /// low (the line busy with something else, a server that sends little), not
-    /// one that is too high. So one slow test does not lower the speed, and one
-    /// fast test raises it at once. With an even count, the median is the
-    /// higher of the two in the middle; the program takes the usual speed of a
-    /// relay the same way. `nil` if it has none.
-    func barSpeed(of relay: String) -> Double? {
-        let bar = barTests(of: relay)
-        guard let newest = bar.first else { return nil }
-        let speeds = bar.map { $0.mbps }.sorted()
-        return max(speeds[speeds.count / 2], newest.mbps)
-    }
-
-    /// Where the speed in the bar comes from when it is not the speed of the
-    /// newest full test: the median of `barTests`.
-    func barSpeedSource(of relay: String) -> String {
-        let count = barTests(of: relay).count
-        return count == 2
-            ? "the faster of the newest 2 full tests with a result"
-            : "the median of the newest \(count) full tests with a result"
     }
 
     /// The countries of the location set in Mullvad. Empty if it is not known.
@@ -243,26 +217,6 @@ struct History {
         return saved
     }
 
-    /// The relays of the pool with a full test that gave a result: median score, best
-    /// first. A relay with a download speed that is too low is not in the list.
-    /// The current relay is in the list also outside the pool, to compare.
-    func ranking() -> [(relay: String, score: Double, mbps: Double, count: Int)] {
-        let pool = poolRelays
-        let current = self.current
-        let good = tests.filter {
-            !$0.failed && $0.relay != "direct" && (pool?.contains($0.relay) != false || $0.relay == current)
-        }
-        let all = Dictionary(grouping: good, by: { $0.relay }).map { relay, rows in
-            (relay: relay, score: median(rows.map { $0.score }), mbps: median(rows.map { $0.mbps }), count: rows.count)
-        }
-        let floor = minDownRatio * median(all.map { $0.mbps })
-        return all.filter { !($0.mbps < floor) }.sorted { $0.score < $1.score }
-    }
-}
-
-func median(_ values: [Double]) -> Double {
-    let v = values.sorted()
-    return v.isEmpty ? .nan : v[(v.count + 1) / 2 - 1]
 }
 
 /// "se-got-wg-001" -> "GOT"
@@ -917,12 +871,11 @@ func barContent(_ history: History?, problem: String?, now: Double) -> BarConten
         speed = .failed(stale: now - full.at > staleSpeedSeconds)
         said = "full test \(ago(full.at, now: now)): failed"
     } else if let full = full {
-        let mbps = h.barSpeed(of: relay) ?? full.mbps
-        speed = .mbps(mbps, stale: now - full.at > staleSpeedSeconds)
+        speed = .mbps(h.barSpeed?.mbps ?? full.mbps, stale: now - full.at > staleSpeedSeconds)
         let newest = mbpsText(full.mbps)
         said = newest == speed.text
             ? "full test \(ago(full.at, now: now)): \(speed.text)"
-            : "\(speed.text), \(h.barSpeedSource(of: relay)); full test \(ago(full.at, now: now)): \(newest)"
+            : "\(speed.text), \(h.barSpeed?.source ?? ""); full test \(ago(full.at, now: now)): \(newest)"
     } else {
         speed = .noTest
         said = "no full test yet"
@@ -941,8 +894,8 @@ func fullTestLines(_ h: History, of relay: String, now: Double) -> [String] {
     let result = { (t: FullTest) in "score \(whole(t.score)) ms, \(mbpsText(t.mbps)), \(ago(t.at, now: now))" }
     if !newest.failed {
         let last = "Last full test: " + result(newest)
-        guard relay == h.connected, let bar = h.barSpeed(of: relay), mbpsText(bar) != mbpsText(newest.mbps) else { return [last] }
-        return [last, "In the bar: \(mbpsText(bar)), \(h.barSpeedSource(of: relay))"]
+        guard relay == h.connected, let bar = h.barSpeed, mbpsText(bar.mbps) != mbpsText(newest.mbps) else { return [last] }
+        return [last, "In the bar: \(mbpsText(bar.mbps)), \(bar.source)"]
     }
     let failed = "Last full test failed, \(ago(newest.at, now: now))"
     guard let before = h.tests.filter({ $0.relay == relay && !$0.failed }).max(by: { $0.at < $1.at }) else { return [failed] }
@@ -993,7 +946,7 @@ func menuRows(_ history: History?, problem: String?, watchOnly: Bool, width: CGF
     }
 
     // The best relays.
-    let ranking = h.ranking()
+    let ranking = h.ranking
     if !ranking.isEmpty {
         rows.append(.separator())
         rows.append(textRow(styled("Best relays of the countries in the pool: median score of the full tests. A shorter bar is better. Bold is the current relay.", size: 11, dim: true), width: width))
@@ -1319,10 +1272,10 @@ if CommandLine.arguments.contains("--dump") {
         print("small tests, last 2 h: \(small.count), no handshake: \(small.filter { $0.ms == nil }.count), newest: \(small.last?.ms.map(whole) ?? "-") ms")
         for line in fullTestLines(h, of: relay, now: now) { print(line) }
     }
-    for row in h.ranking().prefix(bestRows) {
+    for row in h.ranking.prefix(bestRows) {
         print("\(row.relay) score \(whole(row.score)) ms, \(mbpsText(row.mbps)), tests \(row.count)")
     }
-    print("relays in the ranking: \(h.ranking().count) | failed tests: \(h.tests.filter { $0.failed && $0.relay != "direct" }.count)")
+    print("relays in the ranking: \(h.ranking.count) | failed tests: \(h.tests.filter { $0.failed && $0.relay != "direct" }.count)")
     print("last change: \(h.events.last(where: { $0.kind == "change" }).map { "\($0.from ?? "?") to \($0.relay)" } ?? "none")")
     exit(0)
 }

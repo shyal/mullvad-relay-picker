@@ -4,7 +4,7 @@
 #
 # The pictures show synthetic data (docs/demo-data.py: a user in Singapore), not
 # the history of this computer. The script reads no history and changes no setting.
-# It needs macOS, python3, swiftc, and Chrome, Chromium, Brave or Edge.
+# It needs macOS, python3, cargo, swiftc, and Chrome, Chromium, Brave or Edge.
 #
 # The pictures are drawn at a fixed time (NOW, Unix time) in the time zone of
 # Singapore, so two runs draw the same pictures. A picture in docs/ is replaced
@@ -43,7 +43,11 @@ trap '[ -z "$server" ] || { kill "$server" && wait "$server"; } 2>/dev/null; rm 
 sed "s|^<script>\$|<script>Date.now = () => $NOW * 1000;</script>\\
 <script>|" src/ui.html > "$site/index.html"
 grep -q "^<script>Date.now = " "$site/index.html" || { echo "src/ui.html has no line <script>" >&2; exit 1; }
-DEMO_NOW=$NOW python3 docs/demo-data.py > "$site/data.json"
+# The app, with the program in it. The program adds to the data what it works
+# out from the history, as `ui` does (the hidden command `fill-data`).
+sh widget/build.sh >/dev/null
+bin=widget/build/MullvadRelayPicker.app/Contents/MacOS
+DEMO_NOW=$NOW python3 docs/demo-data.py | "$bin/mullvad-relay-picker" fill-data > "$site/data.json"
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$site" >/dev/null 2>&1 &
 server=$!
 tries=0
@@ -56,8 +60,7 @@ done
 # The menu bar item: its own snapshot mode draws it with its menu open, in the
 # top right corner of an invented desktop. The countries are the ones that the
 # user of the demo data checked in the menu.
-sh widget/build.sh >/dev/null
-widget/build/MullvadRelayPicker.app/Contents/MacOS/MullvadRelayPicker --data "http://127.0.0.1:$port/data.json" \
+"$bin/MullvadRelayPicker" --data "http://127.0.0.1:$port/data.json" \
     --snapshot "$site" --countries sg,my,id --now "$NOW"
 update "$site/widget.png" docs/screenshot-widget.png
 
