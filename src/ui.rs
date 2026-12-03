@@ -284,8 +284,9 @@ fn lines(file: &str) -> Vec<Value> {
     text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-/// The events from the Unix time `since` on, in the order of the file. Two
+/// The events from the Unix time `since` on, in the order of the file. Three
 /// older events stay, as the menu bar app shows them: the newest relay change,
+/// the newest change that a --dry-run job would have made (`would_change`),
 /// and the newest small test of the `connected` relay. All of them if `since`
 /// is `None`. A `day` line, the small tests of a relay on one day older than
 /// `store::KEEP_DAYS` (see `store::Event::Day`), counts as any other event for
@@ -297,12 +298,13 @@ fn recent(events: Vec<Value>, since: Option<u64>, connected: Option<&str>) -> Ve
     };
     let small = |e: &Value| matches!(e["kind"].as_str(), Some("light" | "no_answer"));
     let change = events.iter().rposition(|e| e["kind"] == "change");
+    let would_change = events.iter().rposition(|e| e["kind"] == "would_change");
     let newest_small = connected.and_then(|relay| events.iter().rposition(|e| small(e) && e["relay"] == relay));
     events
         .into_iter()
         .enumerate()
         .filter(|(i, e)| {
-            e["at"].as_u64().is_some_and(|at| at >= since) || Some(*i) == change || Some(*i) == newest_small
+            e["at"].as_u64().is_some_and(|at| at >= since) || [change, would_change, newest_small].contains(&Some(*i))
         })
         .map(|(_, e)| e)
         .collect()
@@ -628,6 +630,17 @@ mod tests {
         assert_eq!(at(recent(days.clone(), Some(80), Some("b"))), [86400]);
         assert_eq!(at(recent(days.clone(), Some(90000), Some("b"))), Vec::<u64>::new());
         assert_eq!(at(recent(days, None, Some("b"))), [0, 86400]);
+        // The newest change that --dry-run showed stays too, however old.
+        let shown: Vec<Value> = [
+            r#"{"at":10,"relay":"c","kind":"would_change","from":"b","by":"watch"}"#,
+            r#"{"at":20,"relay":"d","kind":"would_change","from":"b","by":"watch"}"#,
+            r#"{"at":30,"relay":"b","kind":"light","ms":6}"#,
+        ]
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+        assert_eq!(at(recent(shown.clone(), Some(80), None)), [20]);
+        assert_eq!(at(recent(shown, Some(15), Some("b"))), [20, 30]);
     }
 
     #[test]

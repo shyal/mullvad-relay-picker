@@ -87,7 +87,10 @@ mullvad-relay-picker run
 ## Usage
 
 The first time you open the app, it asks before adding a device to your
-Mullvad account. After that it just runs in the background.
+Mullvad account, and offers to start in watch only, where it tests relays and
+shows in the menu bar which one it would switch to while leaving Mullvad
+alone. That's a good way to start: leave it on for a few days, and once its
+picks look right, untick "Watch only" in the menu to let it switch.
 
 From the terminal:
 
@@ -102,8 +105,9 @@ mullvad-relay-picker test        # test the relay you're on, or your direct conn
 mullvad-relay-picker uninstall   # undo setup
 ```
 
-Add `--dry-run` to `scan` or `watch` to see what they'd do without switching.
-They stick to the country you've picked in Mullvad. To search further, list
+Add `--dry-run` to `scan`, `watch` or `run` to see what they'd do without
+switching. If you're new to it, run with `--dry-run` for a few days first and
+check the relays it would have picked on the history page. They stick to the country you've picked in Mullvad. To search further, list
 other countries (`scan se ch`, `watch --countries se,ch`) or use `all`.
 
 ![The history page: four summary tiles, three charts of the tests of the current relay, a table of all relays, and a list of relay changes.](docs/screenshot-dashboard.png)

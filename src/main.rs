@@ -725,9 +725,10 @@ fn scan(relays: &Relays, args: &ScanArgs) -> Res<()> {
     check_path()?;
     let best = find_best(relays, args, current.as_deref(), &|line| println!("{line}"))?;
     let place = format!("{} ({})", best.relay, relays.city(&best.relay));
+    let changed = use_relay(&best.relay, &args.locations, "scan", args.dry_run)?;
     if args.dry_run {
         println!("\nFastest: {place}. Mullvad is not changed.");
-    } else if use_relay(&best.relay, &args.locations, "scan")? {
+    } else if changed {
         println!("\nFastest: {place}. Mullvad uses it now.");
     } else {
         println!("\nFastest: {place}. Mullvad uses it already.");
@@ -783,16 +784,24 @@ fn find_best(relays: &Relays, args: &ScanArgs, current: Option<&str>, show: &dyn
 }
 
 /// Step 3 of a scan: Mullvad gets `hostname`, unless it has it already, and the
-/// change goes in the history, made `by` this command. Returns whether Mullvad
-/// changed. `chosen`: see `mullvad::select`.
-fn use_relay(hostname: &str, chosen: &[String], by: &str) -> Res<bool> {
+/// change goes in the history, made `by` this command. With `dry_run`, Mullvad
+/// keeps its relay, and the history gets the change it would have been. Returns
+/// whether Mullvad changed, or would have. `chosen`: see `mullvad::select`.
+fn use_relay(hostname: &str, chosen: &[String], by: &str, dry_run: bool) -> Res<bool> {
     let from = mullvad::selected_relay()?;
     if from.as_deref() == Some(hostname) {
-        mullvad::keep(hostname, chosen)?;
+        if !dry_run {
+            mullvad::keep(hostname, chosen)?;
+        }
         return Ok(false);
     }
-    mullvad::select(hostname, chosen)?;
-    store::event(hostname, store::Event::Change { from, by: by.into() });
+    let by = by.to_owned();
+    if dry_run {
+        store::event(hostname, store::Event::WouldChange { from, by });
+    } else {
+        mullvad::select(hostname, chosen)?;
+        store::event(hostname, store::Event::Change { from, by });
+    }
     Ok(true)
 }
 
@@ -1745,6 +1754,7 @@ impl Watch<'_> {
         };
         let best = find_best(relays, &args, connected, &|_| {})?;
         let place = format!("{} ({})", best.relay, relays.city(&best.relay));
+        let changed = use_relay(&best.relay, &[], "watch", self.dry_run)?;
         if self.dry_run {
             log(format!("scan: {place} is the best. Mullvad is not changed (--dry-run)"));
             if let Some(hostname) = selected {
@@ -1756,11 +1766,7 @@ impl Watch<'_> {
             }
             return Ok(());
         }
-        let now = if use_relay(&best.relay, &[], "watch")? {
-            "now"
-        } else {
-            "already"
-        };
+        let now = if changed { "now" } else { "already" };
         log(format!("scan: {place} is the best. Mullvad uses it {now}"));
         // With Mullvad off, nothing goes through the new relay until the user
         // connects Mullvad again. The state is read again because the scan
@@ -1986,6 +1992,13 @@ impl Watch<'_> {
             log(format!("{} is not better: no change", target.hostname));
         } else if self.dry_run {
             self.refused.insert(target.hostname.clone(), Instant::now());
+            store::event(
+                &target.hostname,
+                store::Event::WouldChange {
+                    from: Some(current.hostname.clone()),
+                    by: "watch".into(),
+                },
+            );
             log(format!(
                 "{} is better. Mullvad is not changed (--dry-run)",
                 target.hostname
