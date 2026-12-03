@@ -35,7 +35,7 @@ fn parse_connected(status_json: &str) -> Res<Option<String>> {
 }
 
 /// The state of the Mullvad VPN.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum State {
     /// Connected to the relay with this hostname.
     Connected(String),
