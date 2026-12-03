@@ -17,8 +17,13 @@
 // "Countries" in the menu sets the pool of the job: by default the country set in
 // Mullvad, and the user can add countries. The job gets them as `--countries`.
 //
+// "Watch only" in the menu, saved between launches, starts the job with
+// `--dry-run`: it tests, and Mullvad is not changed. The bar then says so, and
+// names the relay that the job would switch to. The question before the first
+// setup offers it too, checked.
+//
 // `--data <address>` reads the data from a different address and starts no job.
-// `--dry-run` starts the job with `--dry-run`: it tests, and Mullvad is not changed.
+// `--dry-run` starts the job with `--dry-run` at this launch, whatever the menu saved.
 // A build with no program in the bundle starts no job: it only reads.
 
 import AppKit
@@ -129,6 +134,16 @@ struct History {
     var mullvadLocationLost = false
 
     var current: String? { connected ?? selected }
+
+    /// The change that a job with `--dry-run` showed and did not make: the newest
+    /// `would_change` event, if it is from the current relay to another one and
+    /// no relay change came after it. `nil` if there is none.
+    var wouldChange: Event? {
+        guard let current = current, let shown = events.last(where: { $0.kind == "would_change" }),
+              shown.from == current, shown.relay != current else { return nil }
+        if let change = events.last(where: { $0.kind == "change" }), change.at >= shown.at { return nil }
+        return shown
+    }
 
     init?(json: Any) {
         guard let d = json as? [String: Any] else { return nil }
@@ -262,6 +277,23 @@ let countriesKey = "countries"
 var savedCountries: [String] {
     get { UserDefaults.standard.stringArray(forKey: countriesKey) ?? [] }
     set { UserDefaults.standard.set(newValue, forKey: countriesKey) }
+}
+
+/// The job runs with `--dry-run`, as the user set it in the menu or in the first question.
+let watchOnlyKey = "watchOnly"
+var savedWatchOnly: Bool {
+    get { UserDefaults.standard.bool(forKey: watchOnlyKey) }
+    set { UserDefaults.standard.set(newValue, forKey: watchOnlyKey) }
+}
+
+/// "se-got-wg-003" -> "GOT 3": the city code and the number of the relay.
+func shortName(_ relay: String) -> String {
+    guard let number = relay.split(separator: "-").last.flatMap({ Int($0) }) else { return cityCode(relay) }
+    return "\(cityCode(relay)) \(number)"
+}
+
+extension String {
+    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
 }
 
 func whole(_ value: Double) -> String {
@@ -412,6 +444,9 @@ func mbpsText(_ v: Double) -> String {
 struct BarContent {
     var graph: [Bucket]
     var top: String
+    /// After `top`, smaller: "watch only", or the relay that a watch-only job
+    /// would switch to. `urgent` draws it in orange.
+    var note: (text: String, urgent: Bool)? = nil
     var bottom: String
     var speed: Speed?
     var label: String
@@ -429,12 +464,16 @@ func barImage(_ content: BarContent) -> NSImage {
     let barWidth = 2.0, gap = 1.0, graphHeight = 14.0, floorY = 4.0, speedGap = 5.0
     let graphWidth = Double(graph.count) * (barWidth + gap) - gap
     let topInk: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 9, weight: .semibold), .foregroundColor: NSColor.labelColor]
+    let noteFont = NSFont.systemFont(ofSize: 9, weight: .regular)
+    let topWidth = (top as NSString).size(withAttributes: topInk).width
+    let noteGap = 4.0
+    let noteWidth = content.note.map { noteGap + ($0.text as NSString).size(withAttributes: [.font: noteFont]).width } ?? 0
     let bottomFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
     let bottomInk: [NSAttributedString.Key: Any] = [.font: bottomFont, .foregroundColor: NSColor.labelColor]
     let width = { (text: String) in (text as NSString).size(withAttributes: [.font: bottomFont]).width }
     let bottomWidth = max(width("999 ms"), width(bottom))
     let speedWidth = speedGap + max(width("999 Mbps"), content.speed.map { width($0.text) } ?? 0)
-    let textWidth = ceil(max((top as NSString).size(withAttributes: topInk).width, bottomWidth + speedWidth))
+    let textWidth = ceil(max(topWidth + noteWidth, bottomWidth + speedWidth))
     let size = NSSize(width: graphWidth + 5 + textWidth, height: 22)
     // The handler runs when the bar draws the picture, so the colors agree with a light or a dark bar.
     return NSImage(size: size, flipped: false) { _ in
@@ -451,6 +490,11 @@ func barImage(_ content: BarContent) -> NSImage {
             NSRect(x: x, y: floorY, width: barWidth, height: height).fill()
         }
         (top as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 10.5), withAttributes: topInk)
+        if let note = content.note {
+            let color: NSColor = note.urgent ? .systemOrange : .secondaryLabelColor
+            (note.text as NSString).draw(at: NSPoint(x: graphWidth + 5 + topWidth + noteGap, y: 10.5),
+                                         withAttributes: [.font: noteFont, .foregroundColor: color])
+        }
         (bottom as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 0.5), withAttributes: bottomInk)
         if let speed = content.speed {
             (speed.text as NSString).draw(at: NSPoint(x: graphWidth + 5 + bottomWidth + speedGap, y: 0.5),
@@ -577,7 +621,8 @@ func ask(_ title: String, _ text: String, buttons: [String]) -> Bool {
 /// The `mullvad-relay-picker run` process of this app. All functions run on the main thread.
 final class Job {
     let picker: String
-    let dryRun: Bool
+    /// `--dry-run` at the next launch of the test process: see `restart`.
+    var dryRun: Bool
     /// Called after each change of `problem`.
     var onChange: () -> Void = {}
     /// The reason that the job does not run. `nil` if it runs or is in its start.
@@ -668,14 +713,28 @@ final class Job {
     private func askForDevice() {
         // A stop or an uninstall can have begun while `setup --no-new-key` ran.
         guard canStart else { return }
-        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see docs/setup.md)."
+        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see docs/setup.md).\n\nIn watch only, it tests the relays and shows in the menu bar which one it would switch to, but leaves Mullvad's relay as it is. Try it for a few days, then turn \"Watch only\" off in the menu to let it switch."
+        let alert = NSAlert()
+        alert.messageText = "Add one device to your Mullvad account?"
+        alert.informativeText = text
+        let watch = NSButton(checkboxWithTitle: "Start in watch only", target: nil, action: nil)
+        // A new user gets it checked. After an uninstall, or a key that is gone, it
+        // keeps the choice of the menu.
+        watch.state = savedWatchOnly || UserDefaults.standard.object(forKey: watchOnlyKey) == nil ? .on : .off
+        alert.accessoryView = watch
+        alert.addButton(withTitle: "Add the Device")
+        alert.addButton(withTitle: "Quit")
         asking = true
-        let yes = ask("Add one device to your Mullvad account?", text, buttons: ["Add the Device", "Quit"])
+        NSApp.activate(ignoringOtherApps: true)
+        let yes = alert.runModal() == .alertFirstButtonReturn
         asking = false
         guard yes else {
             NSApp.terminate(nil)
             return
         }
+        savedWatchOnly = watch.state == .on
+        dryRun = savedWatchOnly
+        onChange()
         // While the question was open, something else can have begun.
         guard canStart else { return }
         setup(addDevice: true)
@@ -817,7 +876,7 @@ final class Job {
         return (passed, output.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    /// Start the job again, with the countries saved now. A job that does not run
+    /// Start the job again, with the countries saved now and `dryRun`. A job that does not run
     /// reads them at its next start. A job that has ended, but whose end is not
     /// handled yet, is left to its termination handler, which reports it.
     func restart() {
@@ -829,8 +888,22 @@ final class Job {
 
 // MARK: - App
 
-/// The text in the bar and the graph next to it.
-func barContent(_ history: History?, problem: String?, now: Double = nowSeconds()) -> BarContent {
+/// The text in the bar and the graph next to it. With `watchOnly`, the top line
+/// says so, or names the relay that the job would switch to.
+func barContent(_ history: History?, problem: String?, watchOnly: Bool, now: Double = nowSeconds()) -> BarContent {
+    var content = barContent(history, problem: problem, now: now)
+    guard watchOnly else { return content }
+    if problem == nil, let shown = history?.wouldChange {
+        content.note = ("would switch to \(shortName(shown.relay))", true)
+        content.label += ", watch only: would switch to \(shown.relay)"
+    } else {
+        content.note = ("watch only", false)
+        content.label += ", watch only"
+    }
+    return content
+}
+
+func barContent(_ history: History?, problem: String?, now: Double) -> BarContent {
     let none = [Bucket](repeating: .empty, count: barBuckets)
     guard problem == nil, let h = history else { return BarContent(graph: none, top: "VPN", bottom: "?", speed: nil, label: "VPN ?") }
     guard let relay = h.connected else { return BarContent(graph: none, top: "VPN", bottom: "off", speed: nil, label: "VPN off") }
@@ -877,7 +950,7 @@ func fullTestLines(_ h: History, of relay: String, now: Double) -> [String] {
 }
 
 /// The rows of the menu above "Open the full history".
-func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuItem] {
+func menuRows(_ history: History?, problem: String?, watchOnly: Bool, width: CGFloat) -> [NSMenuItem] {
     guard let h = history, problem == nil else {
         return [
             textRow(styled("No data from the test job.", weight: .semibold), width: width),
@@ -933,8 +1006,16 @@ func menuRows(_ history: History?, problem: String?, width: CGFloat) -> [NSMenuI
         }
     }
 
-    // The last relay change.
+    // The last relay change, and in watch only, the change the job would make.
     rows.append(.separator())
+    if watchOnly {
+        var line = "Watch only: Mullvad's relay is not changed."
+        if let shown = h.wouldChange {
+            let city = h.cities[shown.relay].flatMap { $0 == "-" ? nil : " (\($0))" } ?? ""
+            line += " \(ago(shown.at, now: now).capitalizedFirst) it would have switched to \(shown.relay)\(city)."
+        }
+        rows.append(textRow(styled(line, size: 11, weight: .semibold), width: width))
+    }
     if let change = h.events.last(where: { $0.kind == "change" }) {
         let line = "Last change: \(change.from ?? "?") to \(change.relay), by \(change.by ?? "?"), \(ago(change.at))"
         rows.append(textRow(styled(line, size: 11, dim: true), width: width))
@@ -971,8 +1052,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
         load()
         if let picker = pickerPath, !CommandLine.arguments.contains("--data") {
-            let job = Job(picker: picker, dryRun: CommandLine.arguments.contains("--dry-run"))
+            let job = Job(picker: picker, dryRun: savedWatchOnly || CommandLine.arguments.contains("--dry-run"))
             self.job = job
+            showBar()
             // The page of a new job needs a moment before it answers.
             job.onChange = { [weak self] in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.load() }
@@ -1005,7 +1087,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !uninstalling { menu.addItem(command("Try again", #selector(startJob))) }
             menu.addItem(.separator())
         }
-        menuRows(history, problem: problem, width: width).forEach { menu.addItem($0) }
+        menuRows(history, problem: problem, watchOnly: job?.dryRun == true, width: width).forEach { menu.addItem($0) }
         menu.addItem(.separator())
         if job != nil, let h = history, !h.countries.isEmpty {
             menu.addItem(countriesItem(h))
@@ -1018,6 +1100,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // uninstall turns it off at its end.
                 menu.addItem(NSMenuItem(title: "Uninstalling…", action: nil, keyEquivalent: ""))
             } else {
+                let watch = command("Watch only", #selector(toggleWatchOnly))
+                watch.state = job?.dryRun == true ? .on : .off
+                menu.addItem(watch)
                 let login = command("Start at login", #selector(toggleLogin))
                 login.state = SMAppService.mainApp.status == .enabled ? .on : .off
                 menu.addItem(login)
@@ -1047,7 +1132,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The picture in the bar. VoiceOver and the tooltip get the same data as text.
     func showBar() {
-        let content = barContent(history, problem: problem)
+        let content = barContent(history, problem: problem, watchOnly: job?.dryRun == true)
         item.button?.image = barImage(content)
         item.button?.toolTip = content.label
         item.button?.setAccessibilityLabel(content.label)
@@ -1165,6 +1250,16 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Turn watch only on or off, save it, and start the job again with or without
+    /// `--dry-run`. A job that does not run takes it at its next start.
+    @objc func toggleWatchOnly() {
+        guard let job = job else { return }
+        job.dryRun.toggle()
+        savedWatchOnly = job.dryRun
+        job.restart()
+        showBar()
+    }
+
     @objc func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
@@ -1218,7 +1313,7 @@ if CommandLine.arguments.contains("--dump") {
     let h = readHistory()
     let now = nowSeconds()
     print("current: \(h.current ?? "none") | connected: \(h.connected != nil)")
-    print("bar: \(barContent(h, problem: nil, now: now).label)")
+    print("bar: \(barContent(h, problem: nil, watchOnly: CommandLine.arguments.contains("--dry-run"), now: now).label)")
     if let relay = h.current {
         let small = h.smallTests(of: relay, since: now - chartSeconds)
         print("small tests, last 2 h: \(small.count), no handshake: \(small.filter { $0.ms == nil }.count), newest: \(small.last?.ms.map(whole) ?? "-") ms")
@@ -1250,7 +1345,7 @@ if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < Com
     }
     dark.performAsCurrentDrawingAppearance {
         // The rows of the menu from the top down, on no background. A separator is a line.
-        var rows = menuRows(h, problem: nil, width: width)
+        var rows = menuRows(h, problem: nil, watchOnly: CommandLine.arguments.contains("--dry-run"), width: width)
         // "Countries" with the countries of `--countries`, as the menu saves them, not
         // the countries saved on this computer. The arrow is the one of a submenu.
         let saved = CommandLine.arguments.firstIndex(of: "--countries").flatMap { i in
@@ -1284,7 +1379,7 @@ if let flag = CommandLine.arguments.firstIndex(of: "--snapshot"), flag + 1 < Com
         let pageRep = bitmap(page.frame.size)
         page.cacheDisplay(in: page.bounds, to: pageRep)
 
-        let content = barContent(h, problem: nil)
+        let content = barContent(h, problem: nil, watchOnly: CommandLine.arguments.contains("--dry-run"))
         let picture = barImage(content)
         let barHeight: CGFloat = 24
         let size = NSSize(width: 470, height: barHeight + 6 + page.frame.height + 44)

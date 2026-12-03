@@ -416,15 +416,17 @@ function render() {
   if (!rows.length) { const tr = el("tr"), td = el("td", "l empty", "No tests in this time range."); td.colSpan = 10; tr.append(td); body.append(tr); }
   table.append(thead, body);
 
-  /* Changes and refused relays. A status color always has a mark and a word. */
+  /* Changes, the changes that --dry-run only showed, and refused relays. A status
+     color always has a mark and a word. */
   const list = $("events"); list.replaceChildren();
-  const notable = events.filter(e => e.kind === "change" || e.kind === "refused").reverse().slice(0, 60);
+  const notable = events.filter(e => e.kind === "change" || e.kind === "would_change" || e.kind === "refused").reverse().slice(0, 60);
   if (!notable.length) list.append(el("li", "empty", "No relay change and no refused relay in this time range."));
   for (const e of notable) {
     const li = el("li"); const kind = el("span", "kind"); const dot = el("span", "dot");
-    dot.style.background = css(e.kind === "change" ? "--good" : "--warning");
-    kind.append(dot, document.createTextNode(e.kind === "change" ? "Changed" : "Refused"));
-    const text = e.kind === "change" ? (e.from || "?") + " to " + e.relay + ", by " + e.by
+    const would = e.kind === "would_change";
+    dot.style.background = css(e.kind === "change" ? "--good" : would ? "--ink-2" : "--warning");
+    kind.append(dot, document.createTextNode(e.kind === "change" ? "Changed" : would ? "Would change" : "Refused"));
+    const text = e.kind === "change" || would ? (e.from || "?") + " to " + e.relay + ", by " + e.by + (would ? " with --dry-run. Mullvad was not changed." : "")
       : e.relay + " scored " + fmt(e.score) + " ms in the full test. The current relay " + e.current + " scored " + fmt(e.current_score) + " ms.";
     li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
   }
