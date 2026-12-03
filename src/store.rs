@@ -89,6 +89,9 @@ pub enum Event {
     },
     /// Mullvad changed to this relay.
     Change { from: Option<String>, by: String },
+    /// With --dry-run, `scan` or `watch` found this relay better than `from`
+    /// and would have changed Mullvad to it, but left Mullvad as it was.
+    WouldChange { from: Option<String>, by: String },
     /// The small tests (`Light` and `NoAnswer`) of the relay on one UTC day, in
     /// one line once they are older than `KEEP_DAYS`: see `roll_up`. The `at`
     /// of the line is the start of the day.
@@ -656,6 +659,20 @@ mod tests {
         };
         let line = serde_json::to_string(&r).unwrap();
         assert_eq!(line, r#"{"at":6,"relay":"x","kind":"change","from":"y","by":"watch"}"#);
+        let r = Record {
+            at: 7,
+            relay: "x".into(),
+            event: Event::WouldChange {
+                from: Some("y".into()),
+                by: "watch".into(),
+            },
+        };
+        let line = serde_json::to_string(&r).unwrap();
+        assert_eq!(
+            line,
+            r#"{"at":7,"relay":"x","kind":"would_change","from":"y","by":"watch"}"#
+        );
+        assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), r);
         assert_eq!(
             serde_json::from_str::<Record>(r#"{"at":7,"relay":"z","kind":"no_answer"}"#)
                 .unwrap()

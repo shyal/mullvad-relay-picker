@@ -89,7 +89,9 @@ You need the Mullvad app installed and logged in.
 When MullvadRelayPicker starts without a key it can use (always the case on
 first launch), it asks before adding a device to your Mullvad account (see
 [What setup does](setup.md)). Clicking "Add the Device" agrees to that one
-setup. If setup fails, the menu shows the error, and testing stays paused
+setup. The same question has a "Start in watch only" box, ticked by default,
+so that for a start it only shows which relay it would switch to and leaves
+Mullvad's relay alone. If setup fails, the menu shows the error, and testing stays paused
 until you click "Try again" (which asks again) or restart the app.
 
 After that it tests relays in the background, the same way `watch` does, and
@@ -97,6 +99,9 @@ shows the results in the menu bar. Quitting the app stops the tests.
 
 The menu also has:
 
+- **Watch only**, which tests without switching (the `--dry-run` of the
+  command line) and shows in the menu bar the relay it would switch to.
+  The choice is kept when you quit, and changing it restarts the tests.
 - **Start at login**
 - **Show the log**, which opens `~/Library/Logs/MullvadRelayPicker.log`
 - **Countries**, which sets where it's allowed to switch to. By default

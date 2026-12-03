@@ -89,6 +89,8 @@ one line per event, each with its Unix time `at`, the `relay` and a `kind`:
   `score`, the `current` relay and that relay's `current_score`.
 - `change`: Mullvad was switched to this relay, `from` the one before, `by`
   `scan` or `watch`.
+- `would_change`: with `--dry-run`, `scan` or `watch` would have switched
+  Mullvad to this relay but didn't, with the same `from` and `by`.
 - `day`: the small tests of one relay on one day, described below.
 
 `watch` adds a small test every two minutes, which comes to about 60 KB a
@@ -108,7 +110,7 @@ handshake the line has no `ms`. For example:
 {"at":1793404800,"relay":"se-sto-wg-001","kind":"day","ms":14.2,"tests":312,"no_answer":2}
 ```
 
-Full tests, refused relays and changes are never rolled up, since there are
+Full tests, refused relays and changes (done or not) are never rolled up, since there are
 far fewer of them than small tests. On the history page, a `day` line is a
 single point on the small-test chart, at midday, and the table weights its
 median by the number of tests with a handshake it stands for. Older versions of the

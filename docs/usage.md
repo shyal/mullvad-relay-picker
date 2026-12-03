@@ -11,7 +11,9 @@ target/release/mullvad-relay-picker list      # the latest full test of each rel
 target/release/mullvad-relay-picker test      # test the relay you're on, or your direct connection if Mullvad is off
 ```
 
-Add `--dry-run` to `scan` or `watch` to see what they'd do without switching.
+Add `--dry-run` to `scan`, `watch` or `run` to see what they'd do without
+switching. Each change they would have made goes in the history as
+`would_change`, and the history page lists it as "Would change".
 
 ## Choosing countries
 
@@ -77,9 +79,9 @@ Unix time, quoting the URL so the shell leaves the `?` alone:
 curl -H 'X-Relay-Picker: 1' 'http://127.0.0.1:8765/data.json?since=1767225600'
 ```
 
-Then you get only the small tests, relay changes and refused relays from that
-time on, plus the newest relay change however old it is and the connected
-relay's newest small test until it goes into a [day line](files.md#events)
+Then you get only the events from that time on, plus a few however old they
+are: the newest relay change, the newest change that `--dry-run` held back,
+and the connected relay's newest small test until it goes into a [day line](files.md#events)
 after 30 days, since the menu bar app always shows those. The full tests all
 come whatever `since` is, and a `since` that isn't a Unix time gets `400`.
 The page asks for the time range you pick, and the menu bar app for the last
@@ -110,6 +112,12 @@ away.
 
 The speed is dimmed when the newest full test is more than 6 hours old. If
 the newest full test failed, it shows "failed" in red instead.
+
+In watch only (the "Watch only" item in the menu, which starts the tests with
+`--dry-run`), "watch only" follows the city code, and once a test finds a
+better relay that becomes "would switch to" in orange with that relay, for
+example "would switch to SIN 3" for sg-sin-wg-003. The menu says when it
+found it. Mullvad's relay doesn't change until you untick "Watch only".
 
 The menu names the newest full test, and after a failed one, the test before
 it too. When the menu bar shows a higher speed than the newest full test

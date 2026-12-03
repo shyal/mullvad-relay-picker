@@ -757,6 +757,16 @@ fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
 
     let place = format!("{} ({})", best.relay, relays.city(&best.relay));
     if args.dry_run {
+        let from = mullvad::selected_relay()?;
+        if from.as_deref() != Some(&best.relay) {
+            store::event(
+                &best.relay,
+                store::Event::WouldChange {
+                    from,
+                    by: "scan".into(),
+                },
+            );
+        }
         println!("\nFastest: {place}. Mullvad is not changed.");
     } else if mullvad::selected_relay()?.as_deref() == Some(&best.relay) {
         mullvad::keep(&best.relay, chosen)?;
@@ -1736,6 +1746,13 @@ impl Watch<'_> {
             log(format!("{} is not better: no change", target.hostname));
         } else if self.dry_run {
             self.refused.insert(target.hostname.clone(), Instant::now());
+            store::event(
+                &target.hostname,
+                store::Event::WouldChange {
+                    from: Some(current.hostname.clone()),
+                    by: "watch".into(),
+                },
+            );
             log(format!(
                 "{} is better. Mullvad is not changed (--dry-run)",
                 target.hostname
