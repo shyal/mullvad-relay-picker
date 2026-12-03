@@ -552,6 +552,7 @@ let pickerPath: String? = {
 }()
 /// The exit code of `setup --no-new-key` when setup would add a device to the Mullvad
 /// account (`ASK_FIRST` in src/main.rs): it made no change, and the app asks the user.
+/// widget/build.sh checks that the two are the same.
 let askFirst: Int32 = 3
 let logPath = NSHomeDirectory() + "/Library/Logs/MullvadRelayPicker.log"
 /// An app that Finder starts has a short PATH. The `mullvad` command is in /usr/local/bin.

@@ -47,6 +47,17 @@ for arg in "$@"; do
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
+# The app asks before setup adds a device when setup exits with ASK_FIRST
+# (src/main.rs), which the app has as askFirst: the two must be the same number.
+# All of src/ is read, so the check still finds the constant if it moves to
+# another file.
+rust_code=$(find src -name '*.rs' -exec cat {} + | sed -n 's/^const ASK_FIRST: i32 = \([0-9][0-9]*\);$/\1/p')
+swift_code=$(sed -n 's/^let askFirst: Int32 = \([0-9][0-9]*\)$/\1/p' widget/MullvadRelayPicker.swift)
+if [ -z "$rust_code" ] || [ "$rust_code" != "$swift_code" ]; then
+  echo "ASK_FIRST in src/ is \"$rust_code\" and askFirst in widget/MullvadRelayPicker.swift is \"$swift_code\": they must be the same number" >&2
+  exit 1
+fi
+
 identity=${SIGN_IDENTITY:--}
 if [ "$notarize" = 1 ]; then
   [ "$identity" != - ] || { echo "--notarize needs SIGN_IDENTITY: Apple notarizes only a Developer ID signature" >&2; exit 2; }

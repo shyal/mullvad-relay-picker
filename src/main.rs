@@ -1,3 +1,4 @@
+mod error;
 mod key;
 mod measure;
 mod mullvad;
@@ -8,6 +9,7 @@ mod tunnel;
 mod ui;
 
 use clap::{Parser, Subcommand};
+use error::Command;
 use measure::{quantile, Sample};
 use rand_core::{OsRng, RngCore};
 use relays::{Relay, Relays};
@@ -161,7 +163,7 @@ fn run(command: Cmd) -> Res<()> {
         }
         Cmd::Test => {
             let relays = live.current();
-            let sample = match mullvad::connected_or_off("test")? {
+            let sample = match mullvad::connected_or_off(Command::Test)? {
                 Some(hostname) => {
                     check_path()?;
                     let relay = relays
@@ -207,7 +209,8 @@ fn run(command: Cmd) -> Res<()> {
 
 /// The exit code of `setup --no-new-key` when setup would add a device to the
 /// Mullvad account (see `KeyStep::AskFirst`). The menu bar app then asks the
-/// user, and after a yes runs plain `setup`. Any other error exits with 1.
+/// user, and after a yes runs plain `setup`. Any other error exits with 1. The
+/// app has it as `askFirst`: widget/build.sh checks that the two are the same.
 const ASK_FIRST: i32 = 3;
 
 /// What `setup` does with the key, before anything else.
@@ -247,10 +250,7 @@ fn setup(relays: &Relays, new_key: bool, no_new_key: bool) -> Res<()> {
             );
             std::process::exit(ASK_FIRST);
         }
-        KeyStep::Create => {
-            let command = if new_key { key::NEW_KEY } else { key::SETUP };
-            Some(key::create(relays, &exe, command)?)
-        }
+        KeyStep::Create => Some(key::create(relays, &exe, Command::setup(new_key))?),
         KeyStep::Recover => key::recover(relays, &exe).unwrap_or_else(|e| {
             eprintln!("The key of an earlier setup --new-key stays in key.json.new ({e}): the next setup tries again.");
             None
@@ -373,8 +373,7 @@ fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()> {
     // Before the device: its removal can fail.
     print_staying(&others, remove_device, from_app);
     if remove_device {
-        let command = if from_app { key::UNINSTALL_APP } else { key::UNINSTALL };
-        println!("{}", key::remove_device(relays, &exe, command)?);
+        println!("{}", key::remove_device(relays, &exe, Command::uninstall(from_app))?);
     } else if let Ok(key) = key::load() {
         let name = if key.name.is_empty() {
             String::new()
@@ -716,7 +715,7 @@ fn few_and_error(one_is_enough: bool, what: &str) -> (&'static str, String) {
 /// `scan`. They stay the pool after this scan: see `mullvad::select`.
 fn scan(relays: &Relays, args: &ScanArgs, chosen: &[String]) -> Res<String> {
     let key = key::load()?;
-    let current = mullvad::connected_or_off("scan")?;
+    let current = mullvad::connected_or_off(Command::Scan)?;
     check_path()?;
 
     let (pool, name) = pool(relays, &args.locations)?;
@@ -1285,10 +1284,14 @@ fn unlisted(
 /// the line asks instead for another relay to be selected in Mullvad, while for
 /// `None` it says that a scan shows a relay rather than picking one.
 fn scan_wait_line(dry_run: bool, selected: Option<&str>, state: &mullvad::State) -> Option<String> {
-    let mullvad::State::Unsettled(state) = state else {
+    let mullvad::State::Unsettled {
+        text: state,
+        locked_down,
+    } = state
+    else {
         return None;
     };
-    let locked_down = mullvad::locked_down(state);
+    let locked_down = *locked_down;
     let not_connected = if locked_down {
         format!("Mullvad is {state}")
     } else {
@@ -2079,6 +2082,14 @@ mod tests {
         assert!(!is_left_alone(left_alone.as_ref(), sto, Reason::ChangeShown));
     }
 
+    /// Mullvad between states, with lockdown mode off.
+    fn unsettled(text: &str) -> mullvad::State {
+        mullvad::State::Unsettled {
+            text: text.into(),
+            locked_down: false,
+        }
+    }
+
     #[test]
     fn a_scan_waits_while_mullvad_is_neither_connected_nor_off() {
         use mullvad::State;
@@ -2093,7 +2104,7 @@ mod tests {
         // Mullvad reconnects, or fails to find the relay: one line, whatever the
         // state. Mullvad can't connect to a relay set in it that left its list,
         // so the line asks for Mullvad to be off.
-        let line = scan_wait_line(false, dead, &State::Unsettled("connecting".into()));
+        let line = scan_wait_line(false, dead, &unsettled("connecting"));
         assert_eq!(
             line.as_deref(),
             Some(
@@ -2103,7 +2114,7 @@ mod tests {
                  next step, then connect it again"
             )
         );
-        let error = State::Unsettled("in an error state that blocks traffic".into());
+        let error = unsettled("in an error state that blocks traffic");
         assert_eq!(scan_wait_line(false, dead, &error), line);
         // Set to a location, Mullvad can connect to another relay there, which
         // is then tested instead.
@@ -2115,7 +2126,10 @@ mod tests {
             )
         );
         // Off with lockdown mode on looks off, so the line says what to change.
-        let locked = State::Unsettled("disconnected with lockdown mode on".into());
+        let locked = State::Unsettled {
+            text: "disconnected with lockdown mode on".into(),
+            locked_down: true,
+        };
         assert_eq!(
             scan_wait_line(false, dead, &locked).as_deref(),
             Some(
@@ -2137,7 +2151,7 @@ mod tests {
         // a relay that left the list only shows what a scan would pick, and the
         // line asks for another relay instead, the same line in every state.
         assert_eq!(scan_wait_line(true, dead, &State::Disconnected), None);
-        let line = scan_wait_line(true, dead, &State::Unsettled("connecting".into()));
+        let line = scan_wait_line(true, dead, &unsettled("connecting"));
         assert_eq!(
             line.as_deref(),
             Some(
