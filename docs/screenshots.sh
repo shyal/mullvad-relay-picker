@@ -45,7 +45,7 @@ sed "s|^<script>\$|<script>Date.now = () => $NOW * 1000;</script>\\
 grep -q "^<script>Date.now = " "$site/index.html" || { echo "src/ui.html has no line <script>" >&2; exit 1; }
 # The app, with the program in it. The program adds to the data what it works
 # out from the history, as `ui` does (the hidden command `fill-data`).
-sh widget/build.sh >/dev/null
+sh widget/build.sh --no-install >/dev/null
 bin=widget/build/MullvadRelayPicker.app/Contents/MacOS
 DEMO_NOW=$NOW python3 docs/demo-data.py | "$bin/mullvad-relay-picker" fill-data > "$site/data.json"
 python3 -m http.server "$port" --bind 127.0.0.1 --directory "$site" >/dev/null 2>&1 &

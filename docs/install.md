@@ -122,11 +122,13 @@ The menu also has:
 sh install.sh
 ```
 
-This builds the app, copies it to `/Applications` and opens it. You'll need
-Rust (`cargo`) and the Xcode command line tools (`swiftc`). An app you've
-built on your own Mac doesn't need the `xattr` step. If you only want to
-build it, `sh widget/build.sh` puts the app in
-`widget/build/MullvadRelayPicker.app`.
+This builds the app, quits any MullvadRelayPicker that's running, replaces
+the one in `/Applications` and opens the new one. You'll need Rust (`cargo`)
+and the Xcode command line tools (`swiftc`). An app you've built on your own
+Mac doesn't need the `xattr` step. `sh widget/build.sh` does the same, so
+each rebuild replaces the app and an older copy can't start again later. If
+you only want to build it, `sh widget/build.sh --no-install` leaves the app
+in `widget/build/MullvadRelayPicker.app`.
 
 ## Linux, or the command line
 
