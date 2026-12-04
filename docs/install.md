@@ -91,7 +91,11 @@ first launch), it asks before adding a device to your Mullvad account (see
 [What setup does](setup.md)). Clicking "Add the Device" agrees to that one
 setup. The same question has a "Start in watch only" box, ticked by default,
 so that for a start it only shows which relay it would switch to and leaves
-Mullvad's relay alone. If setup fails, the menu shows the error, and testing stays paused
+Mullvad's relay alone. Once you've said yes, macOS asks whether the app may
+send notifications, which it only uses for one thing: to tell you when
+Mullvad says it's connected but nothing gets through (see
+[When nothing gets through](usage.md#when-nothing-gets-through)). If you say
+no, the warning still shows in the menu bar. If setup fails, the menu shows the error, and testing stays paused
 until you click "Try again" (which asks again) or restart the app.
 
 After that it tests relays in the background, the same way `watch` does, and
@@ -104,6 +108,8 @@ The menu also has:
   The choice is kept when you quit, and changing it restarts the tests.
 - **Start at login**
 - **Show the log**, which opens `~/Library/Logs/MullvadRelayPicker.log`
+- **Diagnostics…**, which shows the checks behind the warning that nothing
+  gets through, with a button that copies them all
 - **Countries**, which sets where it's allowed to switch to. By default
   that's only the country you've picked in Mullvad. Tick more countries to
   add them, or choose "All countries". With a lot of relays to choose from

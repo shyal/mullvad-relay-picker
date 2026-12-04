@@ -92,6 +92,10 @@ shows in the menu bar which one it would switch to while leaving Mullvad
 alone. That's a good way to start: leave it on for a few days, and once its
 picks look right, untick "Watch only" in the menu to let it switch.
 
+If Mullvad ever says it's connected while nothing actually gets through, the
+menu bar says so within two minutes, tells you what it thinks is wrong, and
+offers to disconnect or try another relay.
+
 From the terminal:
 
 ```
