@@ -82,6 +82,15 @@ This switches off macOS's own check for this app, which is why the checks in
 step 2 matter. If you downloaded with `curl` or `gh`, you can skip it, as
 neither marks the file as downloaded.
 
+### 5. Optional: the hardened install
+
+Any program running as you can write to `/Applications`, so it could swap
+the app's test program for its own and get through Mullvad's split tunnelling
+list in its place. To rule that out, copy the test program to a folder only
+root can change, which takes two `sudo` commands (the program still runs as
+you). [The hardened install](setup.md#the-hardened-install) has them, along
+with what to do when you update the app.
+
 ## What happens on first launch
 
 You need the Mullvad app installed and logged in.
@@ -151,8 +160,9 @@ mullvad-relay-picker run       # watch and the history page, in one process
 ```
 
 On macOS, `setup` adds the program to Mullvad's split tunnelling list by its
-file path, so install it somewhere only root can write to first.
-[The split tunnelling list](setup.md#the-split-tunnelling-list) shows how. On
+file path, so anything you can write to at that path gets to bypass the VPN
+as well. [The hardened install](setup.md#the-hardened-install) copies it to a
+folder only root can change, and run from there, `setup` stops warning. On
 Linux this doesn't apply.
 
 ## Uninstall
@@ -185,10 +195,13 @@ it in the Mullvad app, or run `uninstall --remove-device` later.
 
 Afterwards, delete the program yourself. On macOS, running `setup` again
 would put it back on the list. On Linux, `setup` never adds a path to the
-list, so `uninstall` only matters for removing the device.
+list, so `uninstall` only matters for removing the device. After the hardened
+install, root owns the copy, so `uninstall` can't delete it and tells you the
+command, `sudo rm -r "/Library/Application Support/MullvadRelayPicker"`.
 
 In the macOS app, "Uninstall…" in the menu does the same thing, after asking
-you (with a tick box for removing the device). Then move the app to the Trash.
+you (with a tick box for removing the device). Then move the app to the Trash,
+and delete the hardened copy too if you made one.
 If uninstalling fails, testing stays paused until you click "Try again" or
 the app restarts (with "Start at login" on, that's your next login), and
 restarting puts the app back on the list.

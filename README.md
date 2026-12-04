@@ -64,6 +64,8 @@ catches a tampered one too. Neither needs a GitHub login.
 
 Then unzip it, move `MullvadRelayPicker.app` to Applications and open it.
 Keep it in Applications, since Mullvad recognises the app by its location.
+For extra safety, the optional [hardened install](docs/setup.md#the-hardened-install)
+copies its test program to a folder only root can change.
 
 If the release notes say the app isn't notarized and you downloaded it with a
 browser, macOS will refuse to open it the first time. Once you've checked the
@@ -129,11 +131,12 @@ Setup makes two changes, and `uninstall --remove-device` undoes both:
   doesn't share its key.
 - It adds the program to Mullvad's split tunnelling list, so its test tunnels
   can go around the VPN. On macOS, Mullvad identifies the program by its file
-  path, so anything placed at that path gets to bypass the VPN too. If you
-  install the command-line version on macOS, put it somewhere only root can
-  write to: [docs/setup.md](docs/setup.md#the-split-tunnelling-list) shows how.
-  On Linux, Mullvad excludes the running process instead, so the path doesn't
-  matter.
+  path, so anything placed at that path gets to bypass the VPN too, and
+  `setup` warns you about it unless only root can change the program. The
+  [hardened install](docs/setup.md#the-hardened-install) puts it there, for
+  the app as well as the command-line version, and needs `sudo` only to copy
+  it, since the program still runs as you. On Linux, Mullvad excludes the
+  running process instead, so the path doesn't matter.
 
 ## More
 

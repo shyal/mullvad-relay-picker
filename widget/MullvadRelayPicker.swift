@@ -12,6 +12,9 @@
 // The app bundle has the mullvad-relay-picker program in it. The app starts
 // `mullvad-relay-picker run` (the test loop and the history page in one process)
 // and stops it on Quit. Before the first start it asks, then runs `setup`.
+// After the hardened install (see docs/setup.md), the app runs the program's copy
+// in /Library/Application Support/MullvadRelayPicker instead, which only root can
+// change, as long as it is the same as the one in the bundle.
 // The data comes from that job at http://127.0.0.1:8765/data.json.
 // The program also works out what the app shows of it: which full tests
 // failed, their scores, the best relays and the speed in the bar (`ui::fill`
@@ -631,6 +634,18 @@ let pickerPath: String? = {
     let path = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/mullvad-relay-picker").path
     return FileManager.default.isExecutableFile(atPath: path) ? path : nil
 }()
+/// The folder of the hardened install, which root owns, with no folder above it that an
+/// admin user can write to (`HARDENED_DIR` in src/install.rs; widget/build.sh checks
+/// that the two are the same).
+let hardenedFolder = "/Library/Application Support/MullvadRelayPicker"
+/// The copy of the program in the hardened install. The job runs it when it is there.
+let hardenedPicker = hardenedFolder + "/mullvad-relay-picker"
+
+/// A path for the shell, in single quotes.
+func quoted(_ path: String) -> String {
+    "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}
+
 /// The exit code of `setup --no-new-key` when setup would add a device to the Mullvad
 /// account (`ASK_FIRST` in src/install.rs): it made no change, and the app asks the user.
 /// widget/build.sh checks that the two are the same.
@@ -657,7 +672,12 @@ func ask(_ title: String, _ text: String, buttons: [String]) -> Bool {
 
 /// The `mullvad-relay-picker run` process of this app. All functions run on the main thread.
 final class Job {
-    let picker: String
+    /// The program in the app bundle.
+    let bundled: String
+    /// The program that the job runs: `bundled`, or `hardenedPicker` (see `choose`).
+    private(set) var picker: String
+    /// A command that fixes `problem`, for "Copy the Command" in the menu.
+    private(set) var fix: String?
     /// `--dry-run` at the next launch of the test process: see `restart`.
     var dryRun: Bool
     /// Called after each change of `problem`.
@@ -682,9 +702,20 @@ final class Job {
     /// An uninstall runs: no start until it fails, and no second uninstall.
     private(set) var uninstalling = false
 
-    init(picker: String, dryRun: Bool) {
-        self.picker = picker
+    init(bundled: String, dryRun: Bool) {
+        self.bundled = bundled
+        picker = bundled
         self.dryRun = dryRun
+    }
+
+    /// The program to run, chosen at each start: the copy of the hardened install when
+    /// there is one, and `bundled` otherwise. A copy there that is not the same file as
+    /// `bundled` (after an update of the app, say) gives `nil`: an older program may not
+    /// work with this app, and `bundled` would put a path that the user can replace on
+    /// the split tunnel list, which the hardened install is there to prevent.
+    private func choose() -> String? {
+        guard FileManager.default.fileExists(atPath: hardenedPicker) else { return bundled }
+        return FileManager.default.contentsEqual(atPath: hardenedPicker, andPath: bundled) ? hardenedPicker : nil
     }
 
     private var environment: [String: String] {
@@ -704,6 +735,13 @@ final class Job {
         guard hasMullvad else {
             return fail("The mullvad command is not found. Install the Mullvad VPN app and log in to it.")
         }
+        guard let program = choose() else {
+            // A retry starts the job by itself once the user has run the command.
+            let command = "sudo install -o root -g wheel -m 755 \(quoted(bundled)) \(quoted(hardenedFolder))/"
+            fail("The test program in \(hardenedFolder) is not the same as the one in this app. Copy this app's program there in Terminal: \(command)", fix: command)
+            return
+        }
+        picker = program
         setup(addDevice: false)
     }
 
@@ -715,6 +753,7 @@ final class Job {
     private func setup(addDevice: Bool) {
         starting = true
         problem = nil
+        fix = nil
         onChange()
         DispatchQueue.global().async {
             let setup = Process()
@@ -750,7 +789,10 @@ final class Job {
     private func askForDevice() {
         // A stop or an uninstall can have begun while `setup --no-new-key` ran.
         guard canStart else { return }
-        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see docs/setup.md).\n\nIn watch only, it tests the relays and shows in the menu bar which one it would switch to, but leaves Mullvad's relay as it is. Try it for a few days, then turn \"Watch only\" off in the menu to let it switch.\n\nIf Mullvad says it's connected but nothing gets through, MullvadRelayPicker shows a warning in the menu bar and sends you one notification, so macOS will ask next whether it may. If you say no, the warning in the menu bar is still there."
+        let path = picker == hardenedPicker
+            ? "Mullvad knows the program by its path, and only root can change the copy in \(hardenedFolder) that it uses."
+            : "Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too. The hardened install prevents that (see docs/setup.md)."
+        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. \(path)\n\nIn watch only, it tests the relays and shows in the menu bar which one it would switch to, but leaves Mullvad's relay as it is. Try it for a few days, then turn \"Watch only\" off in the menu to let it switch.\n\nIf Mullvad says it's connected but nothing gets through, MullvadRelayPicker shows a warning in the menu bar and sends you one notification, so macOS will ask next whether it may. If you say no, the warning in the menu bar is still there."
         let alert = NSAlert()
         alert.messageText = "Add one device to your Mullvad account?"
         alert.informativeText = text
@@ -839,9 +881,10 @@ final class Job {
         onChange()
     }
 
-    /// Stop with the problem `text`, and start again after `retrySeconds`.
-    private func fail(_ text: String) {
+    /// Stop with the problem `text`, and start again after `retrySeconds`. `fix`: see `fix`.
+    private func fail(_ text: String, fix: String? = nil) {
         problem = text
+        self.fix = fix
         failures += 1
         retryArmed = true
         let failure = failures
@@ -855,6 +898,7 @@ final class Job {
     /// next start of the app, starts the job. A retry that is still to come does not run.
     private func stayStopped(_ text: String) {
         problem = text
+        fix = nil
         failures += 1
         retryArmed = false
         onChange()
@@ -1804,7 +1848,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         RunLoop.main.add(timer, forMode: .common)
         load()
         if let picker = pickerPath, !CommandLine.arguments.contains("--data") {
-            let job = Job(picker: picker, dryRun: savedWatchOnly || CommandLine.arguments.contains("--dry-run"))
+            let job = Job(bundled: picker, dryRun: savedWatchOnly || CommandLine.arguments.contains("--dry-run"))
             self.job = job
             showBar()
             // The page of a new job needs a moment before it answers.
@@ -1837,6 +1881,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             menu.addItem(textRow(styled("The relays are not tested.", weight: .semibold), width: width))
             menu.addItem(textRow(styled(text, size: 11, dim: true), width: width))
             if !uninstalling { menu.addItem(command("Try again", #selector(startJob))) }
+            if job?.fix != nil { menu.addItem(command("Copy the Command", #selector(copyFix))) }
             menu.addItem(.separator())
         }
         if flakyOff, let state = flaky.state {
@@ -2083,7 +2128,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     /// The hidden `use` command of the program: Mullvad gets the relay that the
     /// menu names, even in watch only, since the user asked for it.
     @objc func tryAnotherRelay(_ sender: NSMenuItem) {
-        guard let relay = sender.representedObject as? String, let picker = pickerPath else { return }
+        guard let relay = sender.representedObject as? String, let picker = job?.picker ?? pickerPath else { return }
         runTool(picker, ["use", relay], failure: "Mullvad didn't switch to \(relay)")
     }
 
@@ -2241,6 +2286,12 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
 
     @objc func startJob() {
         job?.start()
+    }
+
+    @objc func copyFix() {
+        guard let fix = job?.fix else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(fix, forType: .string)
     }
 
     /// Undo the setup of the test program, after a question: it leaves the split

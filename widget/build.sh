@@ -63,6 +63,15 @@ if [ -z "$rust_code" ] || [ "$rust_code" != "$swift_code" ]; then
   exit 1
 fi
 
+# The same for the folder of the hardened install: HARDENED_DIR in src/ and
+# hardenedFolder in the app.
+rust_dir=$(find src -name '*.rs' -exec cat {} + | sed -n 's/^const HARDENED_DIR: &str = "\(.*\)";$/\1/p')
+swift_dir=$(sed -n 's/^let hardenedFolder = "\(.*\)"$/\1/p' widget/MullvadRelayPicker.swift)
+if [ -z "$rust_dir" ] || [ "$rust_dir" != "$swift_dir" ]; then
+  echo "HARDENED_DIR in src/ is \"$rust_dir\" and hardenedFolder in widget/MullvadRelayPicker.swift is \"$swift_dir\": they must be the same" >&2
+  exit 1
+fi
+
 identity=${SIGN_IDENTITY:--}
 if [ "$notarize" = 1 ]; then
   [ "$identity" != - ] || { echo "--notarize needs SIGN_IDENTITY: Apple notarizes only a Developer ID signature" >&2; exit 2; }
@@ -181,6 +190,13 @@ if [ "$install" = 1 ]; then
   done
   rm -rf "$target"
   ditto "$app" "$target"
+  # After a hardened install, the app runs only a copy there that is the same
+  # as its own program (see docs/setup.md).
+  hardened="$rust_dir/mullvad-relay-picker"
+  if [ -e "$hardened" ] && ! cmp -s "$hardened" "$target/Contents/MacOS/mullvad-relay-picker"; then
+    echo "The app won't start its tests until you copy its program to $rust_dir:" >&2
+    echo "  sudo install -o root -g wheel -m 755 $target/Contents/MacOS/mullvad-relay-picker '$rust_dir/'" >&2
+  fi
   open "$target"
   echo "installed: $target"
 fi
