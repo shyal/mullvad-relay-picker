@@ -1152,7 +1152,58 @@ func worksAgainStatus(_ w: WorksAgain) -> String {
     let time = clock.string(from: Date(timeIntervalSince1970: last.at))
     if w.works { return "Mullvad works again: the last \(w.passes) checks got through, the newest at \(time)" }
     if last.works { return every + ", last check \(time) got through, one more to be sure" }
-    return every + ", last check \(time), nothing gets through yet"
+    return every + ", last check \(time) failed"
+}
+
+/// "6 min", "1 h 20 min".
+func duration(_ seconds: Double) -> String {
+    let minutes = max(0, Int((seconds / 60).rounded()))
+    return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h" + (minutes % 60 == 0 ? "" : " \(minutes % 60) min")
+}
+
+/// What the checks of the waiting showed, while the newest one fails: which
+/// part is down and since when, for the bar and the menu.
+struct RecheckFailure {
+    /// A few words for the bar, such as "API down".
+    let short: String
+    /// The red line of the menu, such as "api.mullvad.net not answering since 11:16 (6 min)".
+    let title: String
+    /// How each part did across the checks, and the newest error.
+    let detail: String
+}
+
+/// `checks`: the `recheck` events of the waiting, oldest first. `began`: when
+/// the waiting began, so that a run of failures that started before the
+/// oldest event the app has (the last 2 hours) says "since before". `nil`
+/// if there's no check yet or the newest one passed.
+func recheckFailure(_ checks: [Event], began: Double, now: Double = nowSeconds()) -> RecheckFailure? {
+    guard let last = checks.last, last.works == false else { return nil }
+    let clock = DateFormatter()
+    clock.dateFormat = "HH:mm"
+    let time = { (at: Double) in clock.string(from: Date(timeIntervalSince1970: at)) }
+    let tunnelDown = last.tunnel != nil
+    let failed = { (e: Event) in tunnelDown ? e.tunnel != nil : e.api != nil }
+    let streak = checks.reversed().prefix { failed($0) }
+    let start = streak.last?.at ?? last.at
+    let before = streak.count == checks.count && began < start - recheckSeconds
+    let since = (before ? "since before " : "since ") + time(start) + " (\(duration(now - start)))"
+    let first = checks[0].at, count = checks.count
+    let tunnelMisses = checks.filter { $0.tunnel != nil }.count
+    let apiMisses = checks.filter { $0.api != nil }.count
+    let tunnelLine = tunnelMisses == 0
+        ? "A tunnel to \(last.relay) carried traffic at every check since \(time(first))."
+        : "A tunnel through Mullvad got nothing through at \(tunnelMisses) of the \(count) checks since \(time(first))."
+    let apiLine = apiMisses == 0
+        ? "api.mullvad.net answered every check."
+        : "api.mullvad.net, asked directly, didn't answer \(apiMisses) of the \(count)."
+    let error = (tunnelDown ? last.tunnel : last.api).map { " Last error: \($0)." } ?? ""
+    let every = " Checking every \(Int(recheckSeconds / 60)) min."
+    if tunnelDown {
+        return RecheckFailure(short: "no tunnel", title: "Nothing gets through a tunnel to \(last.relay) \(since)",
+                              detail: tunnelLine + " " + apiLine + error + every)
+    }
+    return RecheckFailure(short: "API down", title: "api.mullvad.net not answering \(since)",
+                          detail: tunnelLine + " " + apiLine + error + every)
 }
 
 // MARK: - Flaky mode
@@ -1332,7 +1383,7 @@ func flakyStatus(_ s: FlakyState, now: Double = nowSeconds()) -> String {
     let notBefore = now < off.reconnectAfter ? ", not before \(time(off.reconnectAfter))" : ""
     lines.append("It checks every \(Int(s.checkEvery / 60)) min and reconnects once \(s.passesNeeded) checks in a row get through\(notBefore).")
     if let check = off.check {
-        lines.append("Last check \(time(check.at)): " + (check.works ? "got through, \(off.passes) in a row." : "\(check.reason ?? "nothing gets through yet")."))
+        lines.append("Last check \(time(check.at)): " + (check.works ? "got through, \(off.passes) in a row." : "\(check.reason ?? "failed")."))
     } else {
         lines.append("The first check comes within a minute.")
     }
@@ -1519,10 +1570,11 @@ func notify(_ title: String, _ body: String, id: String, category: String? = nil
 /// `Flaky`), the top line says "VPN off (flaky)", in red, ahead of anything
 /// else. With `noTraffic` (see `TunnelCheck`), it says that nothing gets
 /// through, in red, and with `worksAgain` (see `WorksAgain`), that Mullvad
-/// works again, in green. With `watchOnly`, it says so, or names the relay that
-/// the job would switch to.
+/// works again, in green, or with `offFailure`, what its newest check found
+/// down, in red. With `watchOnly`, it says so, or names the relay that the job
+/// would switch to.
 func barContent(_ history: History?, problem: String?, watchOnly: Bool, noTraffic: Bool = false, worksAgain: Bool = false,
-                flakyOff: Bool = false, now: Double = nowSeconds()) -> BarContent {
+                offFailure: String? = nil, flakyOff: Bool = false, now: Double = nowSeconds()) -> BarContent {
     var content = barContent(history, problem: problem, now: now)
     if flakyOff {
         content.note = ("off (flaky)", .systemRed)
@@ -1537,6 +1589,11 @@ func barContent(_ history: History?, problem: String?, watchOnly: Bool, noTraffi
     if worksAgain {
         content.note = ("works again", .systemGreen)
         content.label += ", Mullvad works again"
+        return content
+    }
+    if let failure = offFailure {
+        content.note = (failure, .systemRed)
+        content.label += ", Mullvad is off and its newest check failed: \(failure)"
         return content
     }
     guard watchOnly else { return content }
@@ -1703,6 +1760,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         flaky.hasMullvadOff && mullvadOff
     }
 
+    /// While "Tell me when Mullvad works again" waits and its newest check
+    /// failed: what's down and since when (see `recheckFailure`).
+    var worksAgainFailure: RecheckFailure? {
+        guard mullvadOff, !flakyOff, let since = worksAgain.since, let h = history else { return nil }
+        return recheckFailure(h.events.filter { $0.kind == "recheck" && $0.at >= since - 1 }, began: since)
+    }
+
     /// Mullvad is connected, but the last `missesForWarning` checks through the VPN had no answer.
     var noTraffic: Bool {
         check.misses >= missesForWarning && problem == nil && history?.connected != nil
@@ -1779,6 +1843,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             let title = NSAttributedString(string: "VPN off: flaky mode disconnected Mullvad", attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemRed])
             menu.addItem(textRow(title, width: width))
+            if let off = state.off, let h = history,
+               let failure = recheckFailure(h.events.filter { $0.kind == "recheck" && $0.at >= off.since - 1 }, began: off.since) {
+                menu.addItem(textRow(NSAttributedString(string: failure.title, attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.systemRed]), width: width))
+            }
             menu.addItem(textRow(styled(flakyStatus(state), size: 11, dim: true), width: width))
             menu.addItem(command("Reconnect now", #selector(reconnectNow)))
             menu.addItem(command("Turn off flaky mode", #selector(toggleFlaky)))
@@ -1807,6 +1876,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
                 menu.addItem(textRow(title, width: width))
                 menu.addItem(textRow(styled(worksAgainStatus(worksAgain) + ". The test program's tunnel uses its own key, so after you reconnect, the app checks that your own connection gets through too.", size: 11, dim: true), width: width))
                 menu.addItem(command("Reconnect", #selector(reconnectMullvad)))
+            } else if let failure = worksAgainFailure {
+                let title = NSAttributedString(string: failure.title, attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemRed])
+                menu.addItem(textRow(title, width: width))
+                menu.addItem(textRow(styled(failure.detail, size: 11, dim: true), width: width))
             } else if worksAgain.on {
                 menu.addItem(textRow(styled(worksAgainStatus(worksAgain), size: 11, weight: .semibold), width: width))
                 if let reason = worksAgain.last?.reason {
@@ -1947,7 +2021,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     /// The picture in the bar. VoiceOver and the tooltip get the same data as text.
     func showBar() {
         let content = barContent(history, problem: problem, watchOnly: job?.dryRun == true, noTraffic: noTraffic,
-                                 worksAgain: mullvadOff && worksAgain.works && !flakyOff, flakyOff: flakyOff)
+                                 worksAgain: mullvadOff && worksAgain.works && !flakyOff, offFailure: worksAgainFailure?.short,
+                                 flakyOff: flakyOff)
         item.button?.image = barImage(content)
         item.button?.toolTip = content.label
         item.button?.setAccessibilityLabel(content.label)
