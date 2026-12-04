@@ -287,7 +287,7 @@ impl Live {
         };
         match read {
             Ok((relays, version)) => {
-                crate::log(format!(
+                crate::watch::log(format!(
                     "Mullvad's relay list changed, so it was read again: {} active relays",
                     relays.relays.len()
                 ));
@@ -299,7 +299,7 @@ impl Live {
                 };
             }
             Err(e) if !state.failed => {
-                crate::log(format!(
+                crate::watch::log(format!(
                     "Mullvad's relay list changed but can't be read, so the old one stays: {e}"
                 ));
                 state.failed = true;

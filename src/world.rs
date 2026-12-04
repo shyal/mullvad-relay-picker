@@ -1,7 +1,7 @@
 //! What `watch` and `scan` need from outside this program: Mullvad (`Vpn`), the
 //! ping and the tests through a tunnel (`Tester`), and the history files and
 //! the log (`History`). The real versions below call `mullvad`, `ping`,
-//! `tunnel` and `store`, while the tests in `main` give their own, so that the
+//! `tunnel` and `store`, while the tests in `watch` give their own, so that the
 //! decisions to test, to switch and to scan run with no network and no Mullvad
 //! app, the same way `key::Api` lets the key tests give their own replies.
 
@@ -102,7 +102,7 @@ impl Vpn for Mullvad {
     }
 
     fn check_path(&self) -> Res<()> {
-        crate::check_path()
+        crate::install::check_path()
     }
 }
 
@@ -123,7 +123,7 @@ impl Tunnels {
 
 impl Tester for Tunnels {
     fn ping<'a>(&self, relays: &[&'a Relay]) -> Vec<&'a Relay> {
-        crate::by_ping(relays)
+        crate::pool::by_ping(relays)
     }
 
     fn light(&self, relay: &Relay, dns: Ipv4Addr) -> Option<f64> {
@@ -164,6 +164,6 @@ impl History for Store {
     }
 
     fn log(&self, line: String) {
-        crate::log(line);
+        crate::watch::log(line);
     }
 }

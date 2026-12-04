@@ -485,14 +485,14 @@ pub fn step(relays: &Relays, query: &Query) -> Value {
         match run(&action) {
             Ok(()) => next = after,
             Err(e) => {
-                crate::log(format!("flaky mode: {e}"));
+                crate::watch::log(format!("flaky mode: {e}"));
                 error = Some(e.to_string());
             }
         }
     }
     if decision.held != *last_held {
         if let Some(held) = decision.held {
-            crate::log(format!(
+            crate::watch::log(format!(
                 "flaky mode: nothing gets through, but Mullvad stays connected ({})",
                 held.name()
             ));
@@ -501,7 +501,7 @@ pub fn step(relays: &Relays, query: &Query) -> Value {
     }
     if next != state {
         if let Err(e) = save(&next) {
-            crate::log(format!("flaky mode: cannot save {FILE}: {e}"));
+            crate::watch::log(format!("flaky mode: cannot save {FILE}: {e}"));
         }
     }
     json(&next, query.on, lockdown, decision.held, error.as_deref())
@@ -531,7 +531,7 @@ fn run(action: &Action) -> Res<()> {
             wait: action.wait,
         },
     );
-    crate::log(match (action.action, action.wait) {
+    crate::watch::log(match (action.action, action.wait) {
         (FlakyAction::Disconnect, Some(wait)) => format!(
             "flaky mode: disconnected Mullvad from {relay}: {}; it reconnects once a tunnel carries traffic again, \
              not before {} min",

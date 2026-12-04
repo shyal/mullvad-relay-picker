@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-/// The command that the user ran, for the advice in an error. main.rs makes it
+/// The command that the user ran, for the advice in an error. install.rs makes it
 /// from the arguments (see `setup` and `uninstall` there), so nothing below it
 /// looks at the command line.
 #[derive(Clone, Copy, Debug, PartialEq)]

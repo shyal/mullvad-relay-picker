@@ -13,7 +13,7 @@ tests/container.sh               # the program against a real Mullvad, in a Linu
 `watch` and `scan` only reach Mullvad, the test tunnels and the history files
 through the three traits in `src/world.rs` (`Vpn`, `Tester` and `History`), so
 `cargo test` can run them against a fake Mullvad with made-up test results,
-with no network and no Mullvad app. The tests in `src/main.rs` that build
+with no network and no Mullvad app. The tests in `src/watch.rs` that build
 `Fakes` check what a step actually does: whether it switches relay, refuses
 one, scans or leaves Mullvad alone, and what it writes to the history and the
 log. If you change one of those decisions, add a case there, as

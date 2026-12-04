@@ -632,7 +632,7 @@ let pickerPath: String? = {
     return FileManager.default.isExecutableFile(atPath: path) ? path : nil
 }()
 /// The exit code of `setup --no-new-key` when setup would add a device to the Mullvad
-/// account (`ASK_FIRST` in src/main.rs): it made no change, and the app asks the user.
+/// account (`ASK_FIRST` in src/install.rs): it made no change, and the app asks the user.
 /// widget/build.sh checks that the two are the same.
 let askFirst: Int32 = 3
 let logPath = NSHomeDirectory() + "/Library/Logs/MullvadRelayPicker.log"
