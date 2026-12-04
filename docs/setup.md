@@ -116,7 +116,9 @@ own IP address rather than through Mullvad:
   `speed.cloudflare.com` inside it, along with the same direct requests to
   `api.mullvad.net` and `1.1.1.1` as the warning (see
   [When Mullvad works again](usage.md#when-mullvad-works-again)). With the VPN
-  off, all your traffic leaves from your own address anyway.
+  off, all your traffic leaves from your own address anyway. Flaky mode runs
+  the same checks while it has Mullvad off (see
+  [Flaky mode](usage.md#flaky-mode)).
 
 The relay list comes from the Mullvad app's cache on disk, so fetching it
 sends nothing.

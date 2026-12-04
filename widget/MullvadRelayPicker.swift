@@ -42,6 +42,15 @@
 // The waiting stops when Mullvad connects, when the user turns it off, or after
 // 24 hours.
 //
+// "Flaky mode" in the menu, off by default, saved between launches, and turned
+// on only after a warning, does both by itself (`Flaky`): the app passes the
+// program the result of its checks through the VPN once a minute
+// (`/flaky.json`: `src/flaky.rs`), and the program decides, disconnects Mullvad
+// while nothing gets through and the internet works directly, and reconnects it
+// once a tunnel carries traffic again. Each disconnect and reconnect sends a
+// notification, and while flaky mode has Mullvad off the bar says "VPN off
+// (flaky)" in red.
+//
 // `--data <address>` reads the data from a different address and starts no job.
 // `--probe <address>` checks the VPN with that address: see `probeURL`.
 // `--dry-run` starts the job with `--dry-run` at this launch, whatever the menu saved.
@@ -128,6 +137,9 @@ struct Event {
     var works: Bool? = nil
     var tunnel: String? = nil
     var api: String? = nil
+    /// A `flaky` event (see `Flaky`): "disconnect" or "reconnect", and why.
+    var action: String? = nil
+    var reason: String? = nil
 }
 
 struct History {
@@ -204,7 +216,8 @@ struct History {
         for row in d["events"] as? [[String: Any]] ?? [] {
             guard let relay = row["relay"] as? String, let at = row["at"] as? Double, let kind = row["kind"] as? String else { continue }
             events.append(Event(relay: relay, at: at, kind: kind, ms: row["ms"] as? Double, from: row["from"] as? String, by: row["by"] as? String,
-                                works: row["works"] as? Bool, tunnel: row["tunnel"] as? String, api: row["api"] as? String))
+                                works: row["works"] as? Bool, tunnel: row["tunnel"] as? String, api: row["api"] as? String,
+                                action: row["action"] as? String, reason: row["reason"] as? String))
         }
     }
 
@@ -1000,22 +1013,27 @@ let worksAgainSinceKey = "worksAgainSince"
 let worksAgainCategory = "works-again"
 let reconnectAction = "reconnect"
 
-/// The check of the program for "Tell me when Mullvad works again", at the
-/// address of the data with the path `/recheck.json`. `nil` when the data
-/// isn't read over HTTP (`--data file://…`): then there is no program to ask.
-func recheckRequest() -> URLRequest? {
+/// A request to the program at the address of the data, with `path` and
+/// `query`. `nil` when the data isn't read over HTTP (`--data file://…`): then
+/// there is no program to ask.
+func programRequest(_ path: String, _ query: [URLQueryItem] = []) -> URLRequest? {
     guard dataURL.scheme == "http" || dataURL.scheme == "https",
           var parts = URLComponents(url: dataURL, resolvingAgainstBaseURL: false) else { return nil }
-    parts.path = "/recheck.json"
-    parts.query = nil
+    parts.path = path
+    parts.queryItems = query.isEmpty ? nil : query
     guard let url = parts.url else { return nil }
     var request = URLRequest(url: url)
-    // The check waits for a test of the job that has a tunnel open, which can
-    // take a minute, then needs up to half a minute of its own.
+    // A check of a tunnel waits for a test of the job that has a tunnel open,
+    // which can take a minute, then needs up to half a minute of its own.
     request.timeoutInterval = 150
     request.cachePolicy = .reloadIgnoringLocalCacheData
     request.setValue("1", forHTTPHeaderField: "X-Relay-Picker")
     return request
+}
+
+/// The check of the program for "Tell me when Mullvad works again".
+func recheckRequest() -> URLRequest? {
+    programRequest("/recheck.json")
 }
 
 /// One check of the program (see `src/recheck.rs`).
@@ -1134,7 +1152,280 @@ func worksAgainStatus(_ w: WorksAgain) -> String {
     let time = clock.string(from: Date(timeIntervalSince1970: last.at))
     if w.works { return "Mullvad works again: the last \(w.passes) checks got through, the newest at \(time)" }
     if last.works { return every + ", last check \(time) got through, one more to be sure" }
-    return every + ", last check \(time), nothing gets through yet"
+    return every + ", last check \(time) failed"
+}
+
+/// "6 min", "1 h 20 min".
+func duration(_ seconds: Double) -> String {
+    let minutes = max(0, Int((seconds / 60).rounded()))
+    return minutes < 60 ? "\(minutes) min" : "\(minutes / 60) h" + (minutes % 60 == 0 ? "" : " \(minutes % 60) min")
+}
+
+/// What the checks of the waiting showed, while the newest one fails: which
+/// part is down and since when, for the bar and the menu.
+struct RecheckFailure {
+    /// A few words for the bar, such as "API down".
+    let short: String
+    /// The red line of the menu, such as "api.mullvad.net not answering since 11:16 (6 min)".
+    let title: String
+    /// How each part did across the checks, and the newest error.
+    let detail: String
+}
+
+/// `checks`: the `recheck` events of the waiting, oldest first. `began`: when
+/// the waiting began, so that a run of failures that started before the
+/// oldest event the app has (the last 2 hours) says "since before". `nil`
+/// if there's no check yet or the newest one passed.
+func recheckFailure(_ checks: [Event], began: Double, now: Double = nowSeconds()) -> RecheckFailure? {
+    guard let last = checks.last, last.works == false else { return nil }
+    let clock = DateFormatter()
+    clock.dateFormat = "HH:mm"
+    let time = { (at: Double) in clock.string(from: Date(timeIntervalSince1970: at)) }
+    let tunnelDown = last.tunnel != nil
+    let failed = { (e: Event) in tunnelDown ? e.tunnel != nil : e.api != nil }
+    let streak = checks.reversed().prefix { failed($0) }
+    let start = streak.last?.at ?? last.at
+    let before = streak.count == checks.count && began < start - recheckSeconds
+    let since = (before ? "since before " : "since ") + time(start) + " (\(duration(now - start)))"
+    let first = checks[0].at, count = checks.count
+    let tunnelMisses = checks.filter { $0.tunnel != nil }.count
+    let apiMisses = checks.filter { $0.api != nil }.count
+    let tunnelLine = tunnelMisses == 0
+        ? "A tunnel to \(last.relay) carried traffic at every check since \(time(first))."
+        : "A tunnel through Mullvad got nothing through at \(tunnelMisses) of the \(count) checks since \(time(first))."
+    let apiLine = apiMisses == 0
+        ? "api.mullvad.net answered every check."
+        : "api.mullvad.net, asked directly, didn't answer \(apiMisses) of the \(count)."
+    let error = (tunnelDown ? last.tunnel : last.api).map { " Last error: \($0)." } ?? ""
+    let every = " Checking every \(Int(recheckSeconds / 60)) min."
+    if tunnelDown {
+        return RecheckFailure(short: "no tunnel", title: "Nothing gets through a tunnel to \(last.relay) \(since)",
+                              detail: tunnelLine + " " + apiLine + error + every)
+    }
+    return RecheckFailure(short: "API down", title: "api.mullvad.net not answering \(since)",
+                          detail: tunnelLine + " " + apiLine + error + every)
+}
+
+// MARK: - Flaky mode
+
+/// Flaky mode is on, as the user set it in the menu after its warning.
+let flakyKey = "flakyMode"
+/// The time of the newest disconnect or reconnect of flaky mode that the app
+/// has seen, saved so that a restart of the app doesn't notify it again.
+let flakySeenKey = "flakySeenAt"
+/// A disconnect or reconnect older than this when the app first sees it gets no
+/// notification: it's from before the app started.
+let flakyNotifyWithin = 15.0 * 60
+
+/// What flaky mode in the program answers (see `src/flaky.rs`).
+struct FlakyState {
+    /// A disconnect or a reconnect.
+    struct Action {
+        let at: Double
+        let disconnect: Bool
+        /// Flaky mode did it by itself, not on a click in the menu.
+        let automatic: Bool
+        let relay: String?
+        let reason: String
+    }
+    /// While flaky mode has Mullvad off.
+    struct Off {
+        let since: Double
+        /// It doesn't reconnect before this time.
+        let reconnectAfter: Double
+        /// The checks in a row that got through.
+        let passes: Int
+        /// The newest check that counted.
+        let check: Recheck?
+    }
+    /// Mullvad's lockdown mode. `nil`: not known.
+    let lockdown: Bool?
+    /// Why it leaves Mullvad connected although nothing gets through:
+    /// "lockdown", "lockdown_unknown", "no_internet" or "unknown".
+    let held: String?
+    let off: Off?
+    /// The newest disconnect or reconnect.
+    let last: Action?
+    /// The rules of the program: the checks in a row it needs to reconnect,
+    /// and the seconds between two of them.
+    let passesNeeded: Int
+    let checkEvery: Double
+    /// The error of the step, if any.
+    let error: String?
+
+    init?(json: Any) {
+        guard let d = json as? [String: Any], let rules = d["rules"] as? [String: Any] else { return nil }
+        lockdown = d["lockdown"] as? Bool
+        held = d["held"] as? String
+        error = d["error"] as? String
+        passesNeeded = rules["passes"] as? Int ?? 0
+        checkEvery = rules["check_every"] as? Double ?? 0
+        if let o = d["off"] as? [String: Any], let since = o["since"] as? Double, let after = o["reconnect_after"] as? Double {
+            off = Off(since: since, reconnectAfter: after, passes: o["passes"] as? Int ?? 0,
+                      check: o["check"].flatMap { Recheck(json: $0) })
+        } else {
+            off = nil
+        }
+        if let a = d["last"] as? [String: Any], let at = a["at"] as? Double, let action = a["action"] as? String {
+            last = Action(at: at, disconnect: action == "disconnect", automatic: a["automatic"] as? Bool ?? false,
+                          relay: a["relay"] as? String, reason: a["reason"] as? String ?? "")
+        } else {
+            last = nil
+        }
+    }
+}
+
+/// Flaky mode: once a minute, the app passes the program the result of its
+/// checks through the VPN (`TunnelCheck`), and the program disconnects or
+/// reconnects Mullvad as its rules say. All functions run on the main thread.
+final class Flaky {
+    private let check: TunnelCheck
+    /// Called after each answer of the program, before the `done` of `step`.
+    var onAnswer: () -> Void = {}
+    /// The newest answer of the program.
+    private(set) var state: FlakyState?
+    private var asking = false
+    /// A step was asked for while one ran: another follows it.
+    private var again = false
+    /// "Reconnect now" is still to be sent.
+    private var reconnect = false
+    /// The program is still to hear that flaky mode is off, so that it
+    /// reconnects Mullvad if flaky mode has it off. Also at each start of the
+    /// app with flaky mode off, in case the app ended before it was told.
+    private var tellOff: Bool
+
+    init(check: TunnelCheck) {
+        self.check = check
+        tellOff = !UserDefaults.standard.bool(forKey: flakyKey)
+    }
+
+    var on: Bool { UserDefaults.standard.bool(forKey: flakyKey) }
+
+    func turn(on: Bool) {
+        UserDefaults.standard.set(on, forKey: flakyKey)
+        if !on { tellOff = true }
+    }
+
+    /// The program needs to hear from the app.
+    var needed: Bool { on || tellOff }
+
+    /// Mullvad is off because of flaky mode, as the program last said.
+    var hasMullvadOff: Bool { state?.off != nil }
+
+    /// Pass the checks through the VPN to the program (with "Reconnect now" if
+    /// `reconnectNow`), and keep its answer. While a step runs, this one
+    /// follows it, and `done` is called at once.
+    func step(reconnectNow: Bool = false, done: @escaping () -> Void = {}) {
+        reconnect = reconnect || reconnectNow
+        guard !asking else {
+            again = true
+            return done()
+        }
+        let sentOn = on, sentReconnect = reconnect
+        var query = [URLQueryItem(name: "on", value: sentOn ? "1" : "0"), URLQueryItem(name: "misses", value: String(check.misses))]
+        if let newest = check.probes.last { query.append(URLQueryItem(name: "checked", value: String(Int(newest.at)))) }
+        if sentReconnect { query.append(URLQueryItem(name: "reconnect", value: "1")) }
+        guard let request = programRequest("/flaky.json", query) else { return done() }
+        asking = true
+        reconnect = false
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            let answer = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap { FlakyState(json: $0) }
+            DispatchQueue.main.async {
+                self.asking = false
+                if let answer = answer {
+                    self.state = answer
+                    if !sentOn && !self.on { self.tellOff = false }
+                } else if sentReconnect {
+                    self.reconnect = true
+                }
+                self.onAnswer()
+                done()
+                if self.again {
+                    self.again = false
+                    self.step()
+                }
+            }
+        }.resume()
+    }
+
+    /// The newest disconnect or reconnect, once, if flaky mode did it by itself
+    /// and it's recent: the app notifies it.
+    func unseenAction(now: Double = nowSeconds()) -> FlakyState.Action? {
+        guard let last = state?.last else { return nil }
+        let seen = UserDefaults.standard.double(forKey: flakySeenKey)
+        guard last.at > seen else { return nil }
+        UserDefaults.standard.set(last.at, forKey: flakySeenKey)
+        return last.automatic && now - last.at < flakyNotifyWithin ? last : nil
+    }
+}
+
+/// The warning before flaky mode is turned on.
+let flakyWarning = """
+When Mullvad stops passing traffic, this disconnects it, so your traffic goes out without the VPN, with your own IP address, until it reconnects. Connections already open carry on outside the VPN.
+
+It disconnects only when the app's checks through the VPN keep failing while the internet works directly, and reconnects once a tunnel through Mullvad carries traffic again. You get a notification each time.
+
+This happens even in watch only, since flaky mode is its own choice. If Mullvad's "Block traffic when the VPN is disconnected" is on, flaky mode does nothing, as that setting wins.
+"""
+
+/// The lines of the menu while flaky mode has Mullvad off.
+func flakyStatus(_ s: FlakyState, now: Double = nowSeconds()) -> String {
+    guard let off = s.off else { return "" }
+    let clock = DateFormatter()
+    clock.dateFormat = "HH:mm"
+    let time = { (at: Double) in clock.string(from: Date(timeIntervalSince1970: at)) }
+    var lines = ["Your traffic goes out with your own IP address until Mullvad reconnects."]
+    if let last = s.last, last.disconnect, last.at >= off.since - 1 {
+        lines.append("Disconnected at \(time(off.since)): \(last.reason).")
+    } else {
+        lines.append("Disconnected at \(time(off.since)).")
+    }
+    let notBefore = now < off.reconnectAfter ? ", not before \(time(off.reconnectAfter))" : ""
+    lines.append("It checks every \(Int(s.checkEvery / 60)) min and reconnects once \(s.passesNeeded) checks in a row get through\(notBefore).")
+    if let check = off.check {
+        lines.append("Last check \(time(check.at)): " + (check.works ? "got through, \(off.passes) in a row." : "\(check.reason ?? "failed")."))
+    } else {
+        lines.append("The first check comes within a minute.")
+    }
+    if let error = s.error { lines.append("Error: \(error)") }
+    return lines.joined(separator: " ")
+}
+
+/// Why flaky mode leaves Mullvad connected although nothing gets through
+/// (`FlakyState.held`), for the menu and Diagnostics. `nil`: it doesn't.
+func flakyHeldText(_ held: String?) -> String? {
+    switch held {
+    case "lockdown":
+        return "Flaky mode leaves Mullvad connected: Mullvad's \"Block traffic when the VPN is disconnected\" is on, so disconnecting would only cut you off."
+    case "lockdown_unknown":
+        return "Flaky mode leaves Mullvad connected: it can't read whether Mullvad blocks traffic when the VPN is disconnected."
+    case "no_internet":
+        return "Flaky mode leaves Mullvad connected: nothing answers outside the VPN either, so disconnecting wouldn't help."
+    case "unknown":
+        return "Flaky mode leaves Mullvad connected until the checks outside the VPN show that the internet works directly."
+    default:
+        return nil
+    }
+}
+
+/// The lines of Diagnostics about flaky mode: whether it's on, what it does
+/// now, and its disconnects and reconnects in the history the app has (the
+/// last 2 hours).
+func flakyDiagnostics(on: Bool, state: FlakyState?, events: [Event], now: Double = nowSeconds()) -> [String] {
+    let clock = DateFormatter()
+    clock.dateFormat = "HH:mm:ss"
+    var lines = ["Flaky mode (disconnects Mullvad while nothing gets through, reconnects when it works again):"]
+    lines.append("  " + (on ? "on" : "off") + (state?.lockdown == true ? ", but lockdown mode is on, so it does nothing" : ""))
+    if let s = state, s.off != nil { lines.append("  Mullvad off by flaky mode. " + flakyStatus(s, now: now)) }
+    if let held = flakyHeldText(state?.held) { lines.append("  " + held) }
+    if let error = state?.error, state?.off == nil { lines.append("  Error: \(error)") }
+    let done = events.filter { $0.kind == "flaky" }.suffix(probesKept)
+    if done.isEmpty { lines.append("  no disconnect or reconnect in the last 2 hours") }
+    for e in done.reversed() {
+        let what = e.action == "disconnect" ? "disconnected from \(e.relay)" : "reconnected"
+        lines.append("  \(clock.string(from: Date(timeIntervalSince1970: e.at)))  \(what): \(e.reason ?? "")")
+    }
+    return lines
 }
 
 /// Why nothing gets through, as the program sees it from outside the VPN (see
@@ -1182,8 +1473,8 @@ func daemonLogTail() -> String? {
 /// Everything Diagnostics shows, as plain text to copy: the state of Mullvad,
 /// the checks through the VPN, what the program sees outside it, and the
 /// daemon's newest errors.
-func diagnosticsText(_ h: History?, problem: String?, probes: [Probe], misses: Int, waiting: String? = nil, log: String?,
-                     now: Double = nowSeconds()) -> String {
+func diagnosticsText(_ h: History?, problem: String?, probes: [Probe], misses: Int, waiting: String? = nil, flaky: [String] = [],
+                     log: String?, now: Double = nowSeconds()) -> String {
     let clock = DateFormatter()
     clock.dateFormat = "HH:mm:ss"
     let time = { (at: Double) in clock.string(from: Date(timeIntervalSince1970: at)) }
@@ -1233,6 +1524,8 @@ func diagnosticsText(_ h: History?, problem: String?, probes: [Probe], misses: I
         lines.append("  \(time(r.at))  \(r.relay)  " + (r.works == true ? "got through" : "nothing gets through (\(why))"))
     }
 
+    if !flaky.isEmpty { lines += [""] + flaky }
+
     lines += ["", "Mullvad daemon log, newest errors (\(daemonLogPath)):"]
     if let log = log {
         let errors = daemonErrors(log)
@@ -1273,14 +1566,21 @@ func notify(_ title: String, _ body: String, id: String, category: String? = nil
 
 // MARK: - App
 
-/// The text in the bar and the graph next to it. With `noTraffic` (see
-/// `TunnelCheck`), the top line says that nothing gets through, in red, ahead
-/// of anything else, and with `worksAgain` (see `WorksAgain`), that Mullvad
-/// works again, in green. With `watchOnly`, it says so, or names the relay that
-/// the job would switch to.
+/// The text in the bar and the graph next to it. With `flakyOff` (see
+/// `Flaky`), the top line says "VPN off (flaky)", in red, ahead of anything
+/// else. With `noTraffic` (see `TunnelCheck`), it says that nothing gets
+/// through, in red, and with `worksAgain` (see `WorksAgain`), that Mullvad
+/// works again, in green, or with `offFailure`, what its newest check found
+/// down, in red. With `watchOnly`, it says so, or names the relay that the job
+/// would switch to.
 func barContent(_ history: History?, problem: String?, watchOnly: Bool, noTraffic: Bool = false, worksAgain: Bool = false,
-                now: Double = nowSeconds()) -> BarContent {
+                offFailure: String? = nil, flakyOff: Bool = false, now: Double = nowSeconds()) -> BarContent {
     var content = barContent(history, problem: problem, now: now)
+    if flakyOff {
+        content.note = ("off (flaky)", .systemRed)
+        content.label += ", flaky mode disconnected Mullvad: your traffic is not on the VPN"
+        return content
+    }
     if noTraffic {
         content.note = ("nothing gets through", .systemRed)
         content.label += ", Mullvad is connected but nothing gets through"
@@ -1289,6 +1589,11 @@ func barContent(_ history: History?, problem: String?, watchOnly: Bool, noTraffi
     if worksAgain {
         content.note = ("works again", .systemGreen)
         content.label += ", Mullvad works again"
+        return content
+    }
+    if let failure = offFailure {
+        content.note = (failure, .systemRed)
+        content.label += ", Mullvad is off and its newest check failed: \(failure)"
         return content
     }
     guard watchOnly else { return content }
@@ -1433,6 +1738,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     /// The notification of the warning that shows now went out: see `warn`.
     var warned = false
     let worksAgain = WorksAgain()
+    lazy var flaky = Flaky(check: check)
 
     /// Mullvad is off, as the data says now.
     var mullvadOff: Bool {
@@ -1442,6 +1748,23 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     /// "Tell me when Mullvad works again" can run: there is a program to ask.
     var canRecheck: Bool {
         recheckRequest() != nil && job?.uninstalling != true
+    }
+
+    /// Flaky mode can run: there is a program to ask.
+    var canFlaky: Bool {
+        programRequest("/flaky.json") != nil && job?.uninstalling != true
+    }
+
+    /// Flaky mode has Mullvad off, as the program and the data say now.
+    var flakyOff: Bool {
+        flaky.hasMullvadOff && mullvadOff
+    }
+
+    /// While "Tell me when Mullvad works again" waits and its newest check
+    /// failed: what's down and since when (see `recheckFailure`).
+    var worksAgainFailure: RecheckFailure? {
+        guard mullvadOff, !flakyOff, let since = worksAgain.since, let h = history else { return nil }
+        return recheckFailure(h.events.filter { $0.kind == "recheck" && $0.at >= since - 1 }, began: since)
     }
 
     /// Mullvad is connected, but the last `missesForWarning` checks through the VPN had no answer.
@@ -1472,6 +1795,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
                 UNNotificationCategory(identifier: worksAgainCategory, actions: [reconnect], intentIdentifiers: [], options: []),
             ])
         }
+        flaky.onAnswer = { [weak self] in self?.flakyAnswered() }
         let timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in
             self?.load()
             self?.probe()
@@ -1515,11 +1839,28 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             if !uninstalling { menu.addItem(command("Try again", #selector(startJob))) }
             menu.addItem(.separator())
         }
+        if flakyOff, let state = flaky.state {
+            let title = NSAttributedString(string: "VPN off: flaky mode disconnected Mullvad", attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemRed])
+            menu.addItem(textRow(title, width: width))
+            if let off = state.off, let h = history,
+               let failure = recheckFailure(h.events.filter { $0.kind == "recheck" && $0.at >= off.since - 1 }, began: off.since) {
+                menu.addItem(textRow(NSAttributedString(string: failure.title, attributes: [
+                    .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: NSColor.systemRed]), width: width))
+            }
+            menu.addItem(textRow(styled(flakyStatus(state), size: 11, dim: true), width: width))
+            menu.addItem(command("Reconnect now", #selector(reconnectNow)))
+            menu.addItem(command("Turn off flaky mode", #selector(toggleFlaky)))
+            menu.addItem(.separator())
+        }
         if noTraffic {
             let title = NSAttributedString(string: "Mullvad is connected, but nothing gets through", attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemRed])
             menu.addItem(textRow(title, width: width))
             menu.addItem(textRow(styled(diagnosisText(history?.outside), size: 11, dim: true), width: width))
+            if flaky.on, let held = flakyHeldText(flaky.state?.held) {
+                menu.addItem(textRow(styled(held, size: 11, dim: true), width: width))
+            }
             menu.addItem(command("Disconnect Mullvad", #selector(disconnectMullvad)))
             if job != nil, !uninstalling, let another = history?.another {
                 let item = command("Try another relay: \(another)", #selector(tryAnotherRelay(_:)))
@@ -1528,13 +1869,18 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             }
             menu.addItem(.separator())
         }
-        if mullvadOff && canRecheck {
+        if mullvadOff && canRecheck && !flakyOff {
             if worksAgain.works {
                 let title = NSAttributedString(string: "Mullvad works again", attributes: [
                     .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemGreen])
                 menu.addItem(textRow(title, width: width))
                 menu.addItem(textRow(styled(worksAgainStatus(worksAgain) + ". The test program's tunnel uses its own key, so after you reconnect, the app checks that your own connection gets through too.", size: 11, dim: true), width: width))
                 menu.addItem(command("Reconnect", #selector(reconnectMullvad)))
+            } else if let failure = worksAgainFailure {
+                let title = NSAttributedString(string: failure.title, attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemRed])
+                menu.addItem(textRow(title, width: width))
+                menu.addItem(textRow(styled(failure.detail, size: 11, dim: true), width: width))
             } else if worksAgain.on {
                 menu.addItem(textRow(styled(worksAgainStatus(worksAgain), size: 11, weight: .semibold), width: width))
                 if let reason = worksAgain.last?.reason {
@@ -1563,6 +1909,14 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
                 let watch = command("Watch only", #selector(toggleWatchOnly))
                 watch.state = job?.dryRun == true ? .on : .off
                 menu.addItem(watch)
+                if canFlaky {
+                    let item = command("Flaky mode", #selector(toggleFlaky))
+                    item.state = flaky.on ? .on : .off
+                    menu.addItem(item)
+                    if flaky.on && flaky.state?.lockdown == true {
+                        menu.addItem(textRow(styled("Flaky mode does nothing while Mullvad's \"Block traffic when the VPN is disconnected\" is on.", size: 11, dim: true), width: width))
+                    }
+                }
                 let login = command("Start at login", #selector(toggleLogin))
                 login.state = SMAppService.mainApp.status == .enabled ? .on : .off
                 menu.addItem(login)
@@ -1601,21 +1955,55 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     /// Check through the VPN, while Mullvad is connected. After a miss, read the
     /// data with the program's checks around the VPN, so the reason is there by
     /// the second miss, and check again sooner.
+    ///
+    /// With flaky mode on, each check goes to the program first (see
+    /// `stepFlaky`), and with Mullvad off, the program gets a step all the same.
     func probe() {
         guard problem == nil, history?.connected != nil else {
             check.forget()
             warn()
+            stepFlaky()
             return
         }
         check.run {
-            guard self.check.misses > 0 else { return self.warn() }
-            self.load { self.warn() }
-            if self.check.misses == 1 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + probeAgainSeconds) {
-                    if self.check.misses == 1 { self.probe() }
+            self.stepFlaky {
+                guard self.check.misses > 0 else { return self.warn() }
+                self.load { self.warn() }
+                if self.check.misses == 1 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + probeAgainSeconds) {
+                        if self.check.misses == 1 { self.probe() }
+                    }
                 }
             }
         }
+    }
+
+    /// A step of flaky mode, if it's on (or the program has yet to hear it's
+    /// off), then `then`.
+    func stepFlaky(reconnectNow: Bool = false, then: @escaping () -> Void = {}) {
+        guard canFlaky, flaky.needed || reconnectNow else { return then() }
+        flaky.step(reconnectNow: reconnectNow, done: then)
+    }
+
+    /// After each answer of flaky mode: while it has Mullvad off, a miss from
+    /// before says nothing about the next connection, so the warning that
+    /// nothing gets through doesn't come as well. A new disconnect or
+    /// reconnect gets a notification, even if the app's other notifications
+    /// went out already, and the data is read again.
+    func flakyAnswered() {
+        if flaky.hasMullvadOff { check.forget() }
+        if let action = flaky.unseenAction() {
+            if action.disconnect {
+                let clock = DateFormatter()
+                clock.dateFormat = "HH:mm"
+                let after = flaky.state?.off.map { " Flaky mode reconnects once a tunnel carries traffic again, not before \(clock.string(from: Date(timeIntervalSince1970: $0.reconnectAfter)))." } ?? ""
+                notify("Mullvad disconnected: nothing got through.", "Your traffic is not on the VPN." + after, id: "flaky")
+            } else {
+                notify("Mullvad reconnected.", action.reason.capitalizedFirst + ".", id: "flaky")
+            }
+            load()
+        }
+        showBar()
     }
 
     /// Show the warning, or clear it, and post one notification when it starts.
@@ -1633,7 +2021,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     /// The picture in the bar. VoiceOver and the tooltip get the same data as text.
     func showBar() {
         let content = barContent(history, problem: problem, watchOnly: job?.dryRun == true, noTraffic: noTraffic,
-                                 worksAgain: mullvadOff && worksAgain.works)
+                                 worksAgain: mullvadOff && worksAgain.works && !flakyOff, offFailure: worksAgainFailure?.short,
+                                 flakyOff: flakyOff)
         item.button?.image = barImage(content)
         item.button?.toolTip = content.label
         item.button?.setAccessibilityLabel(content.label)
@@ -1677,7 +2066,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             worksAgain.stop()
             return showBar()
         }
-        guard mullvadOff, worksAgain.due() else { return }
+        // Flaky mode checks and reconnects by itself.
+        guard mullvadOff, !flakyOff, worksAgain.due() else { return }
         worksAgain.run {
             if self.worksAgain.works && !self.worksAgain.notified && self.mullvadOff {
                 self.worksAgain.notified = true
@@ -1739,8 +2129,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         group.notify(queue: .main) {
             self.warn()
             let waiting = self.worksAgain.on ? worksAgainStatus(self.worksAgain) : nil
+            let flaky = flakyDiagnostics(on: self.flaky.on, state: self.flaky.state, events: self.history?.events ?? [])
             let text = diagnosticsText(self.history, problem: self.problem, probes: self.check.probes,
-                                       misses: self.check.misses, waiting: waiting, log: daemonLogTail())
+                                       misses: self.check.misses, waiting: waiting, flaky: flaky, log: daemonLogTail())
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 620, height: 360))
             scroll.hasVerticalScroller = true
             scroll.borderType = .bezelBorder
@@ -1752,7 +2143,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             scroll.documentView = view
             let alert = NSAlert()
             alert.messageText = "Diagnostics"
-            alert.informativeText = "The checks behind the warning that Mullvad is connected but nothing gets through, and behind \"Tell me when Mullvad works again\"."
+            alert.informativeText = "The checks behind the warning that Mullvad is connected but nothing gets through, behind \"Tell me when Mullvad works again\", and behind flaky mode."
             alert.accessoryView = scroll
             alert.addButton(withTitle: "Copy All")
             alert.addButton(withTitle: "Close")
@@ -1894,6 +2285,33 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         showBar()
     }
 
+    /// Turn flaky mode on, after its warning, or off. Turned off while it has
+    /// Mullvad off, the program reconnects Mullvad at once.
+    @objc func toggleFlaky() {
+        if flaky.on {
+            flaky.turn(on: false)
+            stepFlaky()
+            return showBar()
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Turn on flaky mode?"
+        alert.informativeText = flakyWarning
+        alert.addButton(withTitle: "Turn On Flaky Mode")
+        alert.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        flaky.turn(on: true)
+        if !UserDefaults.standard.bool(forKey: notificationsAskedKey) { askToNotify() }
+        stepFlaky()
+    }
+
+    /// "Reconnect now" while flaky mode has Mullvad off: the program reconnects
+    /// it and keeps flaky mode on.
+    @objc func reconnectNow() {
+        stepFlaky(reconnectNow: true)
+    }
+
     @objc func toggleLogin() {
         do {
             if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
@@ -1967,7 +2385,8 @@ if CommandLine.arguments.contains("--diagnostics") {
     let h = readHistory(outside: true)
     let check = TunnelCheck()
     check.run {
-        print(diagnosticsText(h, problem: nil, probes: check.probes, misses: check.misses, log: daemonLogTail()))
+        let flaky = flakyDiagnostics(on: UserDefaults.standard.bool(forKey: flakyKey), state: nil, events: h.events)
+        print(diagnosticsText(h, problem: nil, probes: check.probes, misses: check.misses, flaky: flaky, log: daemonLogTail()))
         exit(0)
     }
     RunLoop.main.run()

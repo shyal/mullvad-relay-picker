@@ -96,7 +96,9 @@ If Mullvad ever says it's connected while nothing actually gets through, the
 menu bar says so within two minutes, tells you what it thinks is wrong, and
 offers to disconnect or try another relay. Once you've disconnected, it
 checks every 5 minutes and tells you when Mullvad works again, with a button
-to reconnect.
+to reconnect. On a line where that happens often, "Flaky mode" in the menu
+disconnects and reconnects for you, telling you each time, since while
+Mullvad is off your traffic goes out with your own IP address.
 
 From the terminal:
 

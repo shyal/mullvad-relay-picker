@@ -97,6 +97,21 @@ one line per event, each with its Unix time `at`, the `relay` and a `kind`:
   `works` is true when the request through the tunnel got an answer and
   `api.mullvad.net` answered directly, and otherwise `tunnel` or `api` (or
   both) says why not, the other being `null`.
+- `flaky`: flaky mode in the menu bar app disconnected Mullvad from this
+  relay, or reconnected it (see [Flaky mode](usage.md#flaky-mode)), with the
+  `action`, `disconnect` or `reconnect`, and the `reason` in words.
+  `automatic` is false when you asked for it in the menu, with "Reconnect
+  now" or by turning flaky mode off, and after a disconnect, `wait` is how
+  many seconds it waits at least before reconnecting. A reconnect's `relay`
+  is the one its last check went through, or `-` if there wasn't one.
+
+Next to these files, `flaky.json` keeps what flaky mode needs between two
+starts of the program: whether it has Mullvad off, since when, how long it
+waits and how its checks went, and its last reconnect, which a quick
+disconnect after it makes the next wait twice as long. It's rewritten
+whole, through a temporary file, at each change, and if it's missing or
+can't be read, flaky mode starts afresh, as if it had never disconnected
+Mullvad.
 
 `watch` adds a small test every two minutes, which comes to about 60 KB a
 day, so once a small test is more than 30 days old it's rolled into a `day`

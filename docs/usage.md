@@ -224,6 +224,56 @@ minutes gets the same check back rather than another tunnel:
 curl -H 'X-Relay-Picker: 1' http://127.0.0.1:8765/recheck.json
 ```
 
+### Flaky mode
+
+On a line where Mullvad works most of the time but now and then stops passing
+traffic for a while, you end up doing by hand what the two sections above
+describe, disconnecting when nothing gets through and reconnecting once it
+works again. "Flaky mode" in the menu does that for you.
+
+Disconnecting is a security event, though, because while Mullvad is off your
+traffic goes out with your own IP address, where your ISP and the sites you
+use can see it, and connections that were already open carry on outside the
+VPN. So flaky mode stays off until you turn it on and confirm a warning that
+says so, and it sends a notification every time it disconnects or
+reconnects, whatever else the app has already told you. It acts even in watch
+only, since it's a choice of its own and has nothing to do with switching
+relays. If Mullvad's "Block traffic when the VPN is disconnected" (lockdown
+mode) is on, disconnecting would only cut you off, so flaky mode does nothing,
+and the menu says why.
+
+Once a minute the app passes the program the result of its check through the
+VPN, and the program decides and runs the `mullvad` command itself:
+
+- It disconnects when two checks in a row get nothing through and the checks
+  from outside the VPN show that the internet works directly, which is when
+  the reason in the menu is the tunnel, the key or Mullvad's API. When nothing
+  answers outside the VPN either, or it can't tell yet, disconnecting wouldn't
+  help, so it leaves Mullvad on.
+- While it has Mullvad off, it runs the check of
+  [When Mullvad works again](#when-mullvad-works-again) every 5 minutes, and
+  reconnects once two in a row have passed.
+- It never reconnects sooner than 5 minutes after the disconnect. If it has to
+  disconnect again within 10 minutes of a reconnect, the wait doubles each
+  time, to 10, 20 and 40 minutes and then an hour at most, so that a line that
+  keeps failing doesn't flap every few minutes, and a reconnect that lasts 10
+  minutes brings it back to 5.
+
+While flaky mode has Mullvad off, the menu bar says "VPN off (flaky)" in red,
+and the menu says when and why it disconnected, how the last check went and
+when it may reconnect, with "Reconnect now" and "Turn off flaky mode". Turning
+flaky mode off while it has Mullvad off reconnects at once. If you connect
+Mullvad yourself in the meantime, flaky mode counts that as a reconnect, and
+if you disconnect it yourself, flaky mode leaves it off, as "Tell me when
+Mullvad works again" is there for that.
+
+Each disconnect and reconnect goes in the history as a `flaky` event with its
+reason (see [Events](files.md#events)), which the history page lists with the
+relay changes, and in the log and "Diagnostics…" too. What flaky mode is
+waiting for is kept in `~/.local/share/mullvad-relay-picker/flaky.json`, so if
+the app restarts while flaky mode has Mullvad off, it still reconnects it
+later.
+
 The pictures use made-up data for someone in Singapore, and the desktop
 around the menu bar is drawn. To regenerate them, see
 [Pictures](development.md#pictures).

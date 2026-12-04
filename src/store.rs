@@ -114,6 +114,26 @@ pub enum Event {
         tunnel: Option<String>,
         api: Option<String>,
     },
+    /// Flaky mode of the menu bar app disconnected Mullvad from this relay, or
+    /// reconnected it (to this relay, as far as the program knows: `-` if not
+    /// known): see `flaky`. `automatic`: flaky mode did it by itself, not on a
+    /// click in the menu. `reason`: why, in words. `wait`: after a disconnect,
+    /// the seconds before flaky mode may reconnect.
+    Flaky {
+        action: FlakyAction,
+        automatic: bool,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<u64>,
+    },
+}
+
+/// What flaky mode did to Mullvad: see `Event::Flaky`.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum FlakyAction {
+    Disconnect,
+    Reconnect,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
