@@ -1,6 +1,7 @@
 //! `setup` and `uninstall`: the key, and on macOS the split tunnel list, with
-//! the check that nobody else can put a different program at the path in it.
-//! Also `check_path`, which makes sure that the test tunnels go around Mullvad.
+//! the check that nobody else can put a different program at the path in it,
+//! and the hardened install that makes sure of it. Also `check_path`, which
+//! makes sure that the test tunnels go around Mullvad.
 
 use crate::error::Command;
 use crate::relays::Relays;
@@ -68,9 +69,12 @@ pub fn setup(relays: &Relays, new_key: bool, no_new_key: bool) -> Res<()> {
             mullvad::exclude(&exe)?;
             println!("Added {exe} to the Mullvad split tunnel list.");
         }
-        remove_stale(&mullvad::excluded_paths()?)?;
+        let excluded = mullvad::excluded_paths()?;
+        remove_stale(&excluded)?;
         if user_writable(Path::new(&exe)) {
             println!("{}", writable_warning(&exe));
+        } else {
+            remove_replaceable(&excluded, &exe)?;
         }
     }
     println!("Setup is complete.");
@@ -139,20 +143,74 @@ fn can_write(path: &Path) -> bool {
     unsafe { libc::access(text.as_ptr(), libc::W_OK) == 0 }
 }
 
+/// The folder of the hardened install. Root owns it and every folder above it,
+/// and an admin user can't write to any of them, so only `sudo` can change the
+/// program in it. The program still runs as the user: only the copy needs root.
+/// The menu bar app runs the copy here when there is one (`hardenedFolder` in
+/// widget/MullvadRelayPicker.swift): widget/build.sh checks that the two are the same.
+const HARDENED_DIR: &str = "/Library/Application Support/MullvadRelayPicker";
+
+/// True if `exe` is the copy of the hardened install.
+fn is_hardened(exe: &str) -> bool {
+    Path::new(exe).parent() == Some(Path::new(HARDENED_DIR))
+}
+
+/// A path for the shell, in single quotes.
+fn quoted(path: &str) -> String {
+    format!("'{}'", path.replace('\'', r"'\''"))
+}
+
+/// The commands of the hardened install of the program at `exe`: see docs/setup.md.
+fn hardened_install(exe: &str) -> String {
+    let dir = quoted(HARDENED_DIR);
+    format!(
+        "sudo install -d -o root -g wheel -m 755 {dir} && sudo install -o root -g wheel -m 755 {} {dir}/",
+        quoted(exe)
+    )
+}
+
 /// The warning of `setup` for a program that this user can replace. Any
 /// program at that path goes around the VPN.
 fn writable_warning(exe: &str) -> String {
-    let advice = if exe.contains(".app/Contents/MacOS/") {
-        "macOS protects an app in /Applications from other programs only if the app is signed \
-         with a Developer ID and notarized."
+    let then = if exe.contains(".app/Contents/MacOS/") {
+        "then quit MullvadRelayPicker and open it again: it runs that copy".to_owned()
     } else {
-        "Install it in a folder that root owns, with no folder above it that you can write to: \
-         see \"The split tunnelling list\" in docs/setup.md."
+        format!("then run setup with {}", quoted(&format!("{HARDENED_DIR}/{PROGRAM}")))
     };
     format!(
         "Warning: you can write to {exe} or a folder above it, so any program of yours can put a \
-         different program there, and that program goes around the VPN too. {advice}"
+         different program there, and that program goes around the VPN too. To put a copy where only \
+         root can change it (it still runs as you), run: {}\n{then}. See \"The hardened install\" in docs/setup.md.",
+        hardened_install(exe)
     )
+}
+
+/// The copies of this program in `excluded`, other than `exe`, that are not
+/// `gone` and that this user can replace (`writable`).
+fn replaceable_copies(
+    excluded: &[String],
+    exe: &str,
+    gone: impl Fn(&str) -> bool,
+    writable: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    staying(excluded, exe, gone)
+        .into_iter()
+        .filter(|p| writable(p))
+        .collect()
+}
+
+/// macOS, for `setup` with a copy that this user can't replace, such as the
+/// hardened install: take the copies of this program that the user can replace
+/// (the one in the app, say) off the split tunnel list, or any program of the
+/// user's could still take their place there.
+fn remove_replaceable(excluded: &[String], exe: &str) -> Res<()> {
+    for path in replaceable_copies(excluded, exe, surely_gone, |p| user_writable(Path::new(p))) {
+        mullvad::include(&path)?;
+        println!(
+            "Removed {path} from the Mullvad split tunnel list: you can replace that copy, and only root can change {exe}."
+        );
+    }
+    Ok(())
 }
 
 /// Undo `setup`: the split tunnel list (macOS), then the device (with
@@ -190,10 +248,19 @@ pub fn uninstall(relays: &Relays, remove_device: bool, from_app: bool) -> Res<()
              share, stays on your Mullvad account: {how}."
         );
     }
+    // Root owns the copy of the hardened install: only sudo can delete it.
+    let sudo_rm = format!("sudo rm -r {}", quoted(HARDENED_DIR));
     if from_app {
+        if is_hardened(&exe) {
+            println!("Root owns the test program in {HARDENED_DIR}, so delete it in Terminal with: {sudo_rm}");
+        }
         return Ok(());
     }
-    if cfg!(target_os = "macos") {
+    if is_hardened(&exe) {
+        println!(
+            "Uninstall is complete. Root owns the program, so delete it with: {sudo_rm}\nA later setup would add it back to the split tunnel list."
+        );
+    } else if cfg!(target_os = "macos") {
         println!("Uninstall is complete. Delete the program now: a later setup adds it back to the split tunnel list.");
     } else {
         println!("Uninstall is complete. Delete the program now.");
@@ -342,10 +409,50 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_for_the_app_names_what_macos_protects() {
-        let app = writable_warning("/Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker");
-        assert!(app.contains("Developer ID") && app.contains("notarized"), "{app}");
+    fn the_warning_gives_the_hardened_install() {
+        let app = "/Applications/My Apps/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker";
+        let warning = writable_warning(app);
+        assert!(
+            warning.contains(&format!(
+                "sudo install -o root -g wheel -m 755 '{app}' '/Library/Application Support/MullvadRelayPicker'/"
+            )),
+            "{warning}"
+        );
+        assert!(warning.contains("open it again"), "{warning}");
         let program = writable_warning("/Users/me/.cargo/bin/mullvad-relay-picker");
-        assert!(program.contains("a folder that root owns"), "{program}");
+        assert!(
+            program.contains("run setup with '/Library/Application Support/MullvadRelayPicker/mullvad-relay-picker'"),
+            "{program}"
+        );
+        assert_eq!(quoted("/a b/it's"), r"'/a b/it'\''s'");
+        assert!(is_hardened(
+            "/Library/Application Support/MullvadRelayPicker/mullvad-relay-picker"
+        ));
+        assert!(!is_hardened(app));
+    }
+
+    #[test]
+    fn setup_with_the_hardened_copy_removes_the_copies_that_the_user_can_replace() {
+        let hardened = "/Library/Application Support/MullvadRelayPicker/mullvad-relay-picker";
+        let excluded = [
+            "/Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker".to_owned(),
+            hardened.to_owned(),
+            "/usr/local/libexec/mullvad-relay-picker/mullvad-relay-picker".to_owned(),
+            "/old/target/release/mullvad-relay-picker".to_owned(),
+            "/Users/me/bin/other-program".to_owned(),
+        ];
+        let gone = |p: &str| p.starts_with("/old/");
+        let writable = |p: &str| p.starts_with("/Applications/") || p.starts_with("/old/") || p.starts_with("/Users/");
+        // Not itself, not one that is gone (remove_stale does that), not another
+        // program, and not another copy that only root can change.
+        assert_eq!(
+            replaceable_copies(&excluded, hardened, gone, writable),
+            [excluded[0].as_str()]
+        );
+        // A real system path: root owns all of /Library/Application Support.
+        // SAFETY: getuid has no arguments and cannot fail.
+        if unsafe { libc::getuid() } != 0 {
+            assert!(!user_writable(Path::new(HARDENED_DIR)));
+        }
     }
 }

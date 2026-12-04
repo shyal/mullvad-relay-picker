@@ -30,41 +30,86 @@ When Mullvad is connected, the test tunnels have to go around your current
 relay's tunnel, not through it, so `setup` adds the program to Mullvad's
 split tunnelling list.
 
-On macOS, Mullvad identifies the program by its file path, and lets whatever
+On macOS, Mullvad identifies the program by its file path and lets whatever
 is at that path bypass the VPN. So if you can write to the program file, or
-to any folder above it, then any program running as you could replace it and
-get the same pass. That's true of `target/release/` and `~/.cargo/bin/`, and
-also of the app in `/Applications` when it's signed ad hoc and not notarized,
-since admin users can write to `/Applications`. macOS only protects an app
-there from other apps if it's signed with a Developer ID and notarized (see
-[Releases](development.md#releases)).
+to any folder above it, then any program running as you could swap in its own
+and get the same pass. That's true of `target/release/` and `~/.cargo/bin/`,
+and of the app in `/Applications` too, since admin users can write there and
+macOS only shields an app in it from other apps when it's signed with a
+Developer ID and notarized (see [Releases](development.md#releases)).
 
-`setup` checks the folder permissions and warns you when this applies. It
-can't tell whether an app is notarized, so it warns for a notarized app too.
-The command-line version warns every time. The app only shows `setup`'s
-output when something goes wrong, so it tells you once, in its first
-question, before it adds the device.
+`setup` checks the folder permissions and warns you when this applies, with
+the commands for the hardened install below. It can't tell whether an app is
+notarized, so it warns for a notarized app too. The command-line version warns
+every time you run `setup`, while the app, which only shows `setup`'s output
+when something goes wrong, mentions it in the question it asks before adding
+the device.
 
-To be safe with the command-line version, install it in a folder owned by
-root, with no folder above it that you can write to, and run `setup` from
-there:
-
-```
-ls -ld / /usr /usr/local /usr/local/libexec  # each should be owned by root and not writable by you
-sudo mkdir -p /usr/local/libexec/mullvad-relay-picker
-sudo install -m 755 target/release/mullvad-relay-picker /usr/local/libexec/mullvad-relay-picker/
-/usr/local/libexec/mullvad-relay-picker/mullvad-relay-picker setup
-```
-
-Check those folders on your own Mac first, as Homebrew on Intel Macs makes
-some folders in `/usr/local` yours. If `/usr/local/libexec` already exists
-and belongs to you, or `setup` still warns, pick another folder. A symlink to
-the program from a folder you can write to is fine, as Mullvad sees the real
-path. Then run `uninstall` with the old copy. `setup` also clears out list
-entries for copies that no longer exist.
-
-On Linux, Mullvad excludes the running process instead of a path (the
+On Linux, Mullvad excludes the running process rather than a path (the
 program adds itself each time it starts), so none of this applies.
+
+### The hardened install
+
+You don't need Apple to fix this. `/Library/Application Support` belongs to
+root and admin users can't write to it, and the same goes for every folder
+above it, so a copy of the program in
+`/Library/Application Support/MullvadRelayPicker/` can only be replaced with
+`sudo`. The hardened install puts a copy there, and it's optional: without it,
+everything works as before, warning included.
+
+Only the copying needs root. The program itself still runs as you, exactly as
+it does from the app, and no part of it ever runs as root (the Mullvad app,
+for comparison, runs a root daemon all the time).
+
+For the app, copy the program out of it:
+
+```
+sudo install -d -o root -g wheel -m 755 "/Library/Application Support/MullvadRelayPicker"
+sudo install -o root -g wheel -m 755 /Applications/MullvadRelayPicker.app/Contents/MacOS/mullvad-relay-picker "/Library/Application Support/MullvadRelayPicker/"
+```
+
+Then quit MullvadRelayPicker and open it again. From then on the app runs that
+copy instead of its own, and the copy's `setup` puts its path on the split
+tunnelling list and takes the app's path off it, so the only entry left is one
+that root owns, and `setup` has nothing to warn about.
+
+The app only runs the copy while it's identical to the program inside the
+app, since an older program might not work with a newer app. So each time you
+update the app, run the second line again. Until you do, the menu says the
+relays aren't being tested and gives you that command, with a "Copy the
+Command" item, and the tests start again within a minute of you running it.
+The app never falls back to its own program while the copy is there, as that
+would put a path you can write to back on the list. `sh install.sh` reminds
+you too.
+
+For the command-line version, copy it from wherever `cargo` put it and run
+`setup` from the new path:
+
+```
+sudo install -d -o root -g wheel -m 755 "/Library/Application Support/MullvadRelayPicker"
+sudo install -o root -g wheel -m 755 ~/.cargo/bin/mullvad-relay-picker "/Library/Application Support/MullvadRelayPicker/"
+"/Library/Application Support/MullvadRelayPicker/mullvad-relay-picker" setup
+```
+
+Use that copy from then on. A symlink or alias to it from somewhere handier is
+fine, as Mullvad sees the real path. If you use the app as well, both share
+this one copy, so copy the app's program instead, as above.
+
+Whichever you copied, `setup` run from the hardened copy takes any other copy
+of the program that you could replace off the list. A copy elsewhere that only
+root can change stays, so if you'd followed the old advice to use
+`/usr/local/libexec`, run `uninstall` with that copy and delete it. `setup`
+also clears out list entries for copies that no longer exist.
+
+`uninstall` can't delete the hardened copy, as root owns it, so it tells you
+to do it yourself:
+
+```
+sudo rm -r "/Library/Application Support/MullvadRelayPicker"
+```
+
+Once it's gone, the app goes back to running its own program the next time it
+starts.
 
 ## Calls to the Mullvad API
 
