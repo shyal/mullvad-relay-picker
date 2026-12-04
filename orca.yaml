@@ -1,0 +1,32 @@
+# Orca reads this file for every workspace of this repository.
+#
+# issueCommand is the first message of an agent that's started from an issue
+# in Orca's issue list: one agent implements, a separate Orca worker reviews,
+# and they go round until the reviewer has nothing left. {{issue}} is the
+# issue's number and {{artifact_url}} its link.
+issueCommand: |
+  Implement GitHub issue #{{issue}} ({{artifact_url}}), then get it through a review loop and open a PR.
+
+  1. Read the issue with `gh issue view {{issue}}`. Work only in this workspace. The branch should be named `{{issue}}` and be based on origin/dev: rename it or rebase if it isn't. Check open PRs (`gh pr list`) for overlapping work. If the issue depends on another open issue or PR, or if what to do is unclear, stop and ask before writing code.
+
+  2. Implement it. Every commit subject ends with `[#{{issue}}]`, with no Co-Authored-By trailer. Before each commit, run `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. To build the app, use `sh widget/build.sh --no-install` only. Never run `widget/build.sh` without `--no-install`, and never run `install.sh`: both quit the menu bar app the user is running and replace it with your build.
+
+  3. Get it reviewed by a separate Orca worker. Load the orchestration guide first (`orca skills get orchestration`). Write the reviewer's brief to a file and start the reviewer with `orca orchestration worker-start --environment local --worktree current --agent claude --keep-open --task-title "#{{issue}} review" --spec-file <file>`. The brief says:
+     - review `git diff origin/dev..HEAD` against the issue
+     - review only: no edits, commits or pushes
+     - run fmt, clippy and the tests itself, and only ever build with `sh widget/build.sh --no-install`
+     - check for user-visible changes nobody mentioned, tests that wouldn't catch a regression, and style that doesn't match the repo
+     - report through worker_done: a list tagged HIGH, MEDIUM or LOW, each with file:line, the problem and a fix, or exactly `NO FINDINGS`
+
+     Then end your turn. Orca wakes you with the report. Don't skip this step, even for a small change.
+
+  4. Fix every HIGH and MEDIUM item. Fix LOW items too, unless you think one is wrong, and then say why. If a finding contradicts what the issue asks for, follow the issue. Make new commits, not amends. Ask the same reviewer to check again with `orca orchestration send --to dispatch:<its latest dispatch id> --subject "#{{issue}} re-review" --body-file <file>`. Say which commits are new, how you dealt with each finding, and ask it to say whether each earlier finding is resolved. End your turn, and repeat until it reports NO FINDINGS. After 4 rounds without that, stop and ask me.
+
+  5. Push the branch and open a PR against dev with `gh pr create --base dev`. In the body:
+     - put `Fixes #{{issue}}`, or `Refs #{{issue}}` if part of the issue is left
+     - say what changed
+     - list any change in what users see
+     - say which checks pass
+     - add a "Review" section with the number of rounds, each round's findings by severity, and anything you overruled
+
+     Then tell me the PR link, the number of review rounds and anything you overruled.
