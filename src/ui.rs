@@ -3,10 +3,12 @@
 //! The server listens on 127.0.0.1, so no other computer can read the history.
 //! It has two addresses: `/` is the page, `/data.json` is the data of the page.
 //! `/data.json?since=<Unix time>` has only the recent events: see `recent`.
+//! `/data.json?outside=1` also checks Mullvad's API and the internet directly:
+//! see `crate::outside`.
 
 use crate::measure::{higher_median, lower_median, weighted_lower_median, Sample};
 use crate::relays::{Live, Relays};
-use crate::{mullvad, store, Res};
+use crate::{mullvad, outside, store, Res};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
@@ -99,7 +101,7 @@ fn answer(mut stream: TcpStream, live: &Live, countries: &[String]) -> std::io::
                 Ok(since) => (
                     "200 OK",
                     "application/json",
-                    data(&live.current(), countries, since).to_string(),
+                    data(&live.current(), countries, since, wants_outside(&head)).to_string(),
                 ),
                 Err(()) => ("400 Bad Request", "text/plain", BAD_SINCE.to_owned()),
             },
@@ -172,6 +174,18 @@ fn path(head: &str) -> &str {
     target(head).split('?').next().unwrap_or("/")
 }
 
+/// The query of the request line, after the `?`, or "".
+fn query(head: &str) -> &str {
+    target(head).split_once('?').map_or("", |(_, q)| q)
+}
+
+/// True if the query has `outside=1`: the menu bar app asks for the direct
+/// checks of `outside::checks` when its own check through the VPN fails, and
+/// when Diagnostics opens. Anything else is the same as no `outside`.
+fn wants_outside(head: &str) -> bool {
+    query(head).split('&').any(|pair| pair == "outside=1")
+}
+
 /// The reply to a request for data.json without the header of the page.
 const NEEDS_HEADER: &str = "send the header X-Relay-Picker: 1\n";
 
@@ -183,8 +197,7 @@ const BAD_SINCE: &str = "since is a Unix time in seconds, such as since=17672256
 /// none, and `Err(())` if it is not a whole number of seconds that fits in a
 /// u64, or is there more than once.
 fn since(head: &str) -> Result<Option<u64>, ()> {
-    let query = target(head).split_once('?').map_or("", |(_, q)| q);
-    let mut values = query.split('&').filter_map(|pair| pair.strip_prefix("since="));
+    let mut values = query(head).split('&').filter_map(|pair| pair.strip_prefix("since="));
     match (values.next(), values.next()) {
         (None, _) => Ok(None),
         (Some(v), None) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
@@ -343,7 +356,9 @@ const HALF_DAY: u64 = 12 * 3600;
 /// - `relays`: the table of all relays on the page, from `since` on: see `table`;
 /// - `bar_speed`: the speed in the bar for the `connected` relay, and where it
 ///   comes from, or null: see `bar_speed`;
-/// - `keep_days`: see `store::KEEP_DAYS`.
+/// - `keep_days`: see `store::KEEP_DAYS`;
+/// - `another`: the relay that "Try another relay" in the menu switches to,
+///   the best relay of the ranking other than the current one, or null.
 ///
 /// `data` has `samples`, `events`, `connected`, `selected` and `pool` as `data`
 /// makes them: `docs/demo-data.py` prints the same, and the hidden `fill-data`
@@ -363,7 +378,12 @@ pub fn fill(data: &mut Value, since: Option<u64>) {
     let events = data["events"].as_array().map_or(&[][..], Vec::as_slice);
     let table = table(&samples, events, since.unwrap_or(0));
     data["samples"] = json!(rows);
-    data["ranking"] = json!(ranking(&samples, pool.as_ref(), current.as_deref()));
+    let ranking = ranking(&samples, pool.as_ref(), current.as_deref());
+    data["another"] = json!(ranking
+        .iter()
+        .filter_map(|r| r["relay"].as_str())
+        .find(|&relay| Some(relay) != current.as_deref()));
+    data["ranking"] = json!(ranking);
     data["relays"] = json!(table);
     data["bar_speed"] = json!(connected.and_then(|relay| bar_speed(&samples, &relay)));
     data["keep_days"] = json!(store::KEEP_DAYS);
@@ -537,7 +557,9 @@ fn bar_speed(samples: &[Sample], relay: &str) -> Option<Value> {
     Some(json!({"mbps": higher_median(&speeds).max(newest.down_mbps), "source": source}))
 }
 
-fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value {
+/// The data of the page and the menu bar app. `checks`: run the direct checks
+/// of `outside::checks` (or take their last result), for `outside`.
+fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>, checks: bool) -> Value {
     let connected = mullvad::connected_relay().ok().flatten();
     let selected = mullvad::selected_relay().ok().flatten();
     // All the full tests, whatever `since` is: the ranking and the speed in the
@@ -548,6 +570,8 @@ fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value
     // The cities come from the whole history, not only from the events after
     // `since`, so that a relay the page or the menu still shows keeps its city.
     let cities = cities(relays, samples.iter().chain(&all));
+    let handshakes = outside::handshakes(&all, store::now());
+    let checked = checks.then(outside::checks);
     let events = recent(all, since, connected.as_deref());
     // The menu bar app lists these, so the user can add countries to the pool.
     let countries: Vec<Value> = relays
@@ -595,6 +619,7 @@ fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>) -> Value
         "mullvad_location_lost": mullvad_location_lost,
         "samples": samples,
         "events": events,
+        "outside": outside::json(&handshakes, checked.as_ref()),
     });
     fill(&mut data, since);
     data
@@ -785,6 +810,19 @@ mod tests {
         assert_eq!(path(""), "/");
         // Only the request line has the path, not the headers after it.
         assert_eq!(path("GET\r\nHost: 127.0.0.1:8765"), "/");
+    }
+
+    #[test]
+    fn outside_is_asked_with_outside_1() {
+        let asks = |target: &str| wants_outside(&format!("GET {target} HTTP/1.1\r\nHost: x"));
+        assert!(asks("/data.json?outside=1"));
+        assert!(asks("/data.json?since=5&outside=1"));
+        assert!(!asks("/data.json"));
+        assert!(!asks("/data.json?outside=0"));
+        assert!(!asks("/data.json?outside=1x"));
+        assert!(!asks("/data.json?since=5"));
+        // A query with outside=1 has a since that can still be read.
+        assert_eq!(since("GET /data.json?outside=1&since=5 HTTP/1.1"), Ok(Some(5)));
     }
 
     #[test]
@@ -1083,6 +1121,12 @@ mod tests {
         ];
         let data = filled(samples, vec![], Some(&["a", "b"]), Some("c"));
         assert_eq!(names(&data["ranking"]), ["a", "b", "c"]);
+        // The best relay that isn't the current one.
+        assert_eq!(data["another"], "a");
+        assert_eq!(
+            filled(vec![full("a", 1, 1.0, 1.0, 90.0)], vec![], None, Some("a"))["another"],
+            Value::Null
+        );
         // Of 2 tests, the lower score and the higher speed.
         assert_eq!(
             data["ranking"][0],

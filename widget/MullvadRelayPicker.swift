@@ -25,12 +25,22 @@
 // names the relay that the job would switch to. The question before the first
 // setup offers it too, checked.
 //
+// While Mullvad is connected, the app checks once a minute that a request
+// through the VPN gets an answer (`TunnelCheck`): the program can't, since it's
+// on the split tunnelling list and its traffic goes around the VPN. After two
+// misses in a row, the bar shows a warning, the menu says why from what the
+// program sees outside the VPN (`outside` in the data: `src/outside.rs`) and
+// offers to disconnect Mullvad or try another relay, and macOS shows one
+// notification. "Diagnostics…" shows the checks behind it.
+//
 // `--data <address>` reads the data from a different address and starts no job.
+// `--probe <address>` checks the VPN with that address: see `probeURL`.
 // `--dry-run` starts the job with `--dry-run` at this launch, whatever the menu saved.
 // A build with no program in the bundle starts no job: it only reads.
 
 import AppKit
 import ServiceManagement
+import UserNotifications
 
 let dataURL: URL = {
     let args = CommandLine.arguments
@@ -56,16 +66,18 @@ func nowSeconds() -> Double {
 /// `X-Relay-Picker: 1`: another website cannot send it. A `file://` address works too.
 /// It asks only for the events of the chart (`since`): the server adds the newest
 /// relay change and the newest small test of the connected relay, which the menu
-/// shows however old they are. The full tests all come.
-func dataRequest() -> URLRequest {
+/// shows however old they are. The full tests all come. With `outside`, the
+/// program also checks Mullvad's API and the internet directly, which takes up
+/// to 5 seconds more: see `TunnelCheck`.
+func dataRequest(outside: Bool = false) -> URLRequest {
     var url = dataURL
     if url.scheme == "http" || url.scheme == "https", var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
         let since = URLQueryItem(name: "since", value: String(Int(nowSeconds() - chartSeconds)))
-        parts.queryItems = (parts.queryItems ?? []) + [since]
+        parts.queryItems = (parts.queryItems ?? []) + [since] + (outside ? [URLQueryItem(name: "outside", value: "1")] : [])
         url = parts.url ?? url
     }
     var request = URLRequest(url: url)
-    request.timeoutInterval = 8
+    request.timeoutInterval = outside ? 15 : 8
     request.cachePolicy = .reloadIgnoringLocalCacheData
     request.setValue("1", forHTTPHeaderField: "X-Relay-Picker")
     return request
@@ -130,6 +142,12 @@ struct History {
     /// words: the median of its newest full tests, or the newest one if it is
     /// faster. `nil` if it has no full test with a result.
     var barSpeed: (mbps: Double, source: String)?
+    /// The relay that "Try another relay" switches to: the best of the ranking
+    /// other than the current one. `nil` if there is none.
+    var another: String?
+    /// What the program sees from outside the VPN. `nil` from a program that
+    /// doesn't send it.
+    var outside: Outside?
 
     var current: String? { connected ?? selected }
 
@@ -167,6 +185,8 @@ struct History {
         if let bar = d["bar_speed"] as? [String: Any], let mbps = bar["mbps"] as? Double, let source = bar["source"] as? String {
             barSpeed = (mbps, source)
         }
+        another = d["another"] as? String
+        outside = (d["outside"] as? [String: Any]).map(Outside.init)
         for row in d["events"] as? [[String: Any]] ?? [] {
             guard let relay = row["relay"] as? String, let at = row["at"] as? Double, let kind = row["kind"] as? String else { continue }
             events.append(Event(relay: relay, at: at, kind: kind, ms: row["ms"] as? Double, from: row["from"] as? String, by: row["by"] as? String))
@@ -217,6 +237,41 @@ struct History {
         return saved
     }
 
+}
+
+/// What the program sees from outside the VPN (`outside` in the data, from
+/// `src/outside.rs`): the handshakes of its small tests in the last minutes,
+/// and, when the app asked for them, its direct checks of Mullvad's API and of
+/// the internet, with the reason they give for a VPN that carries nothing.
+struct Outside {
+    struct Check {
+        let at: Double
+        let answered: Bool
+        let error: String?
+    }
+    var since: Double = 0
+    var answered = 0
+    var noAnswer = 0
+    var newestAnswer: Double?
+    var api: Check?
+    var internet: Check?
+    /// "tunnel", "key", "mullvad_api" or "no_internet". `nil`: too little to tell.
+    var diagnosis: String?
+
+    init(_ d: [String: Any]) {
+        let handshakes = d["handshakes"] as? [String: Any] ?? [:]
+        since = handshakes["since"] as? Double ?? 0
+        answered = handshakes["answered"] as? Int ?? 0
+        noAnswer = handshakes["no_answer"] as? Int ?? 0
+        newestAnswer = handshakes["newest_answer"] as? Double
+        let check = { (key: String) -> Check? in
+            guard let c = d[key] as? [String: Any], let at = c["at"] as? Double, let answered = c["answered"] as? Bool else { return nil }
+            return Check(at: at, answered: answered, error: c["error"] as? String)
+        }
+        api = check("api")
+        internet = check("internet")
+        diagnosis = d["diagnosis"] as? String
+    }
 }
 
 /// "se-got-wg-001" -> "GOT"
@@ -398,9 +453,10 @@ func mbpsText(_ v: Double) -> String {
 struct BarContent {
     var graph: [Bucket]
     var top: String
-    /// After `top`, smaller: "watch only", or the relay that a watch-only job
-    /// would switch to. `urgent` draws it in orange.
-    var note: (text: String, urgent: Bool)? = nil
+    /// After `top`, smaller: "watch only", the relay that a watch-only job
+    /// would switch to, or that nothing gets through the VPN. A system color,
+    /// so it agrees with a light or a dark bar when it draws.
+    var note: (text: String, color: NSColor)? = nil
     var bottom: String
     var speed: Speed?
     var label: String
@@ -445,9 +501,8 @@ func barImage(_ content: BarContent) -> NSImage {
         }
         (top as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 10.5), withAttributes: topInk)
         if let note = content.note {
-            let color: NSColor = note.urgent ? .systemOrange : .secondaryLabelColor
             (note.text as NSString).draw(at: NSPoint(x: graphWidth + 5 + topWidth + noteGap, y: 10.5),
-                                         withAttributes: [.font: noteFont, .foregroundColor: color])
+                                         withAttributes: [.font: noteFont, .foregroundColor: note.color])
         }
         (bottom as NSString).draw(at: NSPoint(x: graphWidth + 5, y: 0.5), withAttributes: bottomInk)
         if let speed = content.speed {
@@ -667,7 +722,7 @@ final class Job {
     private func askForDevice() {
         // A stop or an uninstall can have begun while `setup --no-new-key` ran.
         guard canStart else { return }
-        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see docs/setup.md).\n\nIn watch only, it tests the relays and shows in the menu bar which one it would switch to, but leaves Mullvad's relay as it is. Try it for a few days, then turn \"Watch only\" off in the menu to let it switch."
+        let text = "MullvadRelayPicker tests relays in WireGuard tunnels of its own, and they need a key of their own. The key is one device on your Mullvad account. An account has five device slots.\n\nMullvadRelayPicker also adds its test program to the split tunnel list of Mullvad, so that the tests go around the VPN. Mullvad knows the program by its path: a program that replaces the app there goes around the VPN too (see docs/setup.md).\n\nIn watch only, it tests the relays and shows in the menu bar which one it would switch to, but leaves Mullvad's relay as it is. Try it for a few days, then turn \"Watch only\" off in the menu to let it switch.\n\nIf Mullvad says it's connected but nothing gets through, MullvadRelayPicker shows a warning in the menu bar and sends you one notification, so macOS will ask next whether it may. If you say no, the warning in the menu bar is still there."
         let alert = NSAlert()
         alert.messageText = "Add one device to your Mullvad account?"
         alert.informativeText = text
@@ -688,6 +743,7 @@ final class Job {
         }
         savedWatchOnly = watch.state == .on
         dryRun = savedWatchOnly
+        askToNotify()
         onChange()
         // While the question was open, something else can have begun.
         guard canStart else { return }
@@ -749,6 +805,9 @@ final class Job {
         }
         do { try run.run() } catch { return fail("The test job did not start. \(error.localizedDescription)") }
         process = run
+        // An install from before the notifications asks here, once: a new one
+        // asked in the first question, before this.
+        if !UserDefaults.standard.bool(forKey: notificationsAskedKey) { askToNotify() }
         onChange()
     }
 
@@ -840,18 +899,219 @@ final class Job {
     }
 }
 
+// MARK: - The check through the VPN
+
+/// The address that the app asks through the VPN. Any answer counts, whatever
+/// its status. `--probe <address>` gives another, for example one that never
+/// answers, to try the warning.
+let probeURL: URL = {
+    let args = CommandLine.arguments
+    if let flag = args.firstIndex(of: "--probe"), flag + 1 < args.count, let url = URL(string: args[flag + 1]) { return url }
+    return URL(string: "https://speed.cloudflare.com/")!
+}()
+/// Seconds before a check through the VPN gives up.
+let probeTimeout = 5.0
+/// After a miss, the next check comes this many seconds later rather than at
+/// the next minute, so that a warning shows within two minutes.
+let probeAgainSeconds = 30.0
+/// The bar shows the warning after this many misses in a row.
+let missesForWarning = 2
+/// The checks that Diagnostics lists.
+let probesKept = 10
+/// The Mullvad daemon's log, which anyone can read on macOS.
+let daemonLogPath = "/var/log/mullvad-vpn/daemon.log"
+/// The error lines of the daemon's log that Diagnostics shows, the newest last.
+let daemonErrorsShown = 8
+
+/// One check through the VPN: when, and how long the answer took, or why there was none.
+struct Probe {
+    let at: Double
+    let ms: Double?
+    let error: String?
+}
+
+/// The check through the VPN: a `HEAD` request to `probeURL`, which goes
+/// through Mullvad's tunnel like any app's traffic. The program can't make it,
+/// as it's on the split tunnelling list. All functions run on the main thread.
+final class TunnelCheck {
+    /// The newest checks, oldest first, at most `probesKept`.
+    private(set) var probes: [Probe] = []
+    /// The misses since the last answer.
+    private(set) var misses = 0
+    private let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = probeTimeout
+        config.timeoutIntervalForResource = probeTimeout
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config)
+    }()
+
+    /// Check once, then call `done`.
+    func run(done: @escaping () -> Void) {
+        var request = URLRequest(url: probeURL)
+        request.httpMethod = "HEAD"
+        let start = Date()
+        session.dataTask(with: request) { _, response, error in
+            let ms = Date().timeIntervalSince(start) * 1000
+            DispatchQueue.main.async {
+                let answered = response != nil && error == nil
+                self.probes.append(Probe(at: nowSeconds(), ms: answered ? ms : nil,
+                                         error: answered ? nil : error?.localizedDescription ?? "No answer."))
+                self.probes = Array(self.probes.suffix(probesKept))
+                self.misses = answered ? 0 : self.misses + 1
+                done()
+            }
+        }.resume()
+    }
+
+    /// Mullvad isn't connected: a miss from before says nothing about the next connection.
+    func forget() {
+        misses = 0
+    }
+}
+
+/// Why nothing gets through, as the program sees it from outside the VPN (see
+/// `Outside.diagnosis`), and what to do, for the menu and Diagnostics.
+func diagnosisText(_ outside: Outside?) -> String {
+    switch outside?.diagnosis {
+    case "tunnel":
+        return "Relays still answer the test program from outside the VPN, and Mullvad's API answers it directly, so the trouble is in this tunnel. Try another relay, turn on WireGuard obfuscation in Mullvad's settings, or disconnect."
+    case "key":
+        return "No relay has answered the test program's handshakes lately either, so its key may be blocked, or removed from your Mullvad account. See \"When no relay answers your key\" in docs/setup.md."
+    case "mullvad_api":
+        return "Mullvad's API doesn't answer even outside the VPN, so the problem is on Mullvad's side or on the way to it, not your key. Disconnecting gets you back online until it's fixed."
+    case "no_internet":
+        return "Nothing answers outside the VPN either, not even 1.1.1.1, so it's the internet connection itself that's down."
+    default:
+        return "The checks from outside the VPN aren't in yet. Try another relay, or disconnect."
+    }
+}
+
+/// The newest `daemonErrorsShown` errors of the Mullvad daemon's log `text`,
+/// each with its "Caused by" lines, oldest first.
+func daemonErrors(_ text: String) -> [String] {
+    var errors: [String] = []
+    var inError = false
+    for line in text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init) {
+        if line.hasPrefix("[") {
+            inError = line.contains("] ERROR ")
+            if inError { errors.append(line) }
+        } else if inError, !errors.isEmpty {
+            errors[errors.count - 1] += "\n" + line.trimmingCharacters(in: .whitespaces)
+        }
+    }
+    return Array(errors.suffix(daemonErrorsShown))
+}
+
+/// The end of the Mullvad daemon's log, enough for its newest errors. `nil` if it can't be read.
+func daemonLogTail() -> String? {
+    guard let file = FileHandle(forReadingAtPath: daemonLogPath) else { return nil }
+    defer { try? file.close() }
+    let end = file.seekToEndOfFile()
+    file.seek(toFileOffset: end > 200_000 ? end - 200_000 : 0)
+    return String(decoding: file.readDataToEndOfFile(), as: UTF8.self)
+}
+
+/// Everything Diagnostics shows, as plain text to copy: the state of Mullvad,
+/// the checks through the VPN, what the program sees outside it, and the
+/// daemon's newest errors.
+func diagnosticsText(_ h: History?, problem: String?, probes: [Probe], misses: Int, log: String?, now: Double = nowSeconds()) -> String {
+    let clock = DateFormatter()
+    clock.dateFormat = "HH:mm:ss"
+    let time = { (at: Double) in clock.string(from: Date(timeIntervalSince1970: at)) }
+    let day = DateFormatter()
+    day.dateFormat = "yyyy-MM-dd HH:mm:ss ZZZZZ"
+    var lines = ["MullvadRelayPicker diagnostics, \(day.string(from: Date(timeIntervalSince1970: now)))", ""]
+
+    if let h = h, problem == nil {
+        if let relay = h.connected {
+            let city = h.cities[relay].flatMap { $0 == "-" ? nil : " (\($0))" } ?? ""
+            lines.append("Mullvad: connected to \(relay)\(city)")
+        } else {
+            lines.append("Mullvad: not connected")
+        }
+    } else {
+        lines.append("Mullvad: not known, no data from the test job (\(problem ?? "no read yet"))")
+    }
+    let warning = misses >= missesForWarning && h?.connected != nil
+    lines.append(warning ? "Warning: Mullvad is connected, but nothing gets through (\(misses) misses in a row)" : "Warning: none")
+
+    lines += ["", "Through the VPN (this app, HEAD \(probeURL.absoluteString), once a minute while Mullvad is connected):"]
+    if probes.isEmpty { lines.append("  no check yet") }
+    for p in probes.reversed() {
+        lines.append("  \(time(p.at))  " + (p.ms.map { "answered in \(whole($0)) ms" } ?? "no answer (\(p.error ?? ""))"))
+    }
+
+    lines += ["", "Outside the VPN (the test program, on the split tunnelling list):"]
+    if let o = h?.outside {
+        let newest = o.newestAnswer.map { ", the newest at \(time($0))" } ?? ", none in the history"
+        lines.append("  Relay handshakes in the small tests since \(time(o.since)): \(o.answered) answered, \(o.noAnswer) didn't\(newest)")
+        let check = { (name: String, c: Outside.Check?) in
+            "  \(name), directly: " + (c.map { $0.answered ? "answered at \(time($0.at))" : "no answer at \(time($0.at)) (\($0.error ?? ""))" } ?? "not checked")
+        }
+        lines.append(check("api.mullvad.net", o.api))
+        lines.append(check("1.1.1.1", o.internet))
+        lines.append("  If nothing gets through: " + diagnosisText(o))
+    } else {
+        lines.append("  not known: the test program sent nothing about it")
+    }
+
+    lines += ["", "Mullvad daemon log, newest errors (\(daemonLogPath)):"]
+    if let log = log {
+        let errors = daemonErrors(log)
+        lines += errors.isEmpty ? ["  none in its last part"] : errors.map { "  " + $0.replacingOccurrences(of: "\n", with: "\n      ") }
+    } else {
+        lines.append("  can't be read")
+    }
+    return lines.joined(separator: "\n")
+}
+
+// MARK: - Notifications
+
+/// The app asked once whether it may send notifications: in the first
+/// question, or for an earlier install, at the first start of the job after it.
+let notificationsAskedKey = "notificationsAsked"
+
+/// Notifications need the app bundle: a bare build of this file has no bundle ID.
+let canNotify = Bundle.main.bundleIdentifier != nil
+
+/// Let macOS ask whether the app may send notifications, once. A no leaves the
+/// warning in the menu bar as it is.
+func askToNotify() {
+    guard canNotify else { return }
+    UserDefaults.standard.set(true, forKey: notificationsAskedKey)
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+}
+
+/// One notification. A new one with the same `id` replaces the old one.
+func notify(_ title: String, _ body: String, id: String) {
+    guard canNotify else { return }
+    let content = UNMutableNotificationContent()
+    content.title = title
+    content.body = body
+    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+}
+
 // MARK: - App
 
-/// The text in the bar and the graph next to it. With `watchOnly`, the top line
-/// says so, or names the relay that the job would switch to.
-func barContent(_ history: History?, problem: String?, watchOnly: Bool, now: Double = nowSeconds()) -> BarContent {
+/// The text in the bar and the graph next to it. With `noTraffic` (see
+/// `TunnelCheck`), the top line says that nothing gets through, in red, ahead
+/// of anything else. With `watchOnly`, it says so, or names the relay that the
+/// job would switch to.
+func barContent(_ history: History?, problem: String?, watchOnly: Bool, noTraffic: Bool = false, now: Double = nowSeconds()) -> BarContent {
     var content = barContent(history, problem: problem, now: now)
+    if noTraffic {
+        content.note = ("nothing gets through", .systemRed)
+        content.label += ", Mullvad is connected but nothing gets through"
+        return content
+    }
     guard watchOnly else { return content }
     if problem == nil, let shown = history?.wouldChange {
-        content.note = ("would switch to \(shortName(shown.relay))", true)
+        content.note = ("would switch to \(shortName(shown.relay))", .systemOrange)
         content.label += ", watch only: would switch to \(shown.relay)"
     } else {
-        content.note = ("watch only", false)
+        content.note = ("watch only", .secondaryLabelColor)
         content.label += ", watch only"
     }
     return content
@@ -978,12 +1238,20 @@ func menuRows(_ history: History?, problem: String?, watchOnly: Bool, width: CGF
     return rows
 }
 
-final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     let width: CGFloat = 320
     var item: NSStatusItem!
     var history: History?
     var problem: String?
     var job: Job?
+    let check = TunnelCheck()
+    /// The notification of the warning that shows now went out: see `warn`.
+    var warned = false
+
+    /// Mullvad is connected, but the last `missesForWarning` checks through the VPN had no answer.
+    var noTraffic: Bool {
+        check.misses >= missesForWarning && problem == nil && history?.connected != nil
+    }
 
     func applicationDidFinishLaunching(_ note: Notification) {
         // macOS runs an app that was downloaded and not moved from a random read-only
@@ -1001,7 +1269,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
-        let timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in self?.load() }
+        if canNotify { UNUserNotificationCenter.current().delegate = self }
+        let timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in
+            self?.load()
+            self?.probe()
+        }
         RunLoop.main.add(timer, forMode: .common)
         load()
         if let picker = pickerPath, !CommandLine.arguments.contains("--data") {
@@ -1040,12 +1312,26 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !uninstalling { menu.addItem(command("Try again", #selector(startJob))) }
             menu.addItem(.separator())
         }
+        if noTraffic {
+            let title = NSAttributedString(string: "Mullvad is connected, but nothing gets through", attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemRed])
+            menu.addItem(textRow(title, width: width))
+            menu.addItem(textRow(styled(diagnosisText(history?.outside), size: 11, dim: true), width: width))
+            menu.addItem(command("Disconnect Mullvad", #selector(disconnectMullvad)))
+            if job != nil, !uninstalling, let another = history?.another {
+                let item = command("Try another relay: \(another)", #selector(tryAnotherRelay(_:)))
+                item.representedObject = another
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+        }
         menuRows(history, problem: problem, watchOnly: job?.dryRun == true, width: width).forEach { menu.addItem($0) }
         menu.addItem(.separator())
         if job != nil, let h = history, !h.countries.isEmpty {
             menu.addItem(countriesItem(h))
         }
         menu.addItem(command("Open the full history", #selector(openPage)))
+        menu.addItem(command("Diagnostics…", #selector(showDiagnostics)))
         if job != nil {
             menu.addItem(command("Show the log", #selector(openLog)))
             if uninstalling {
@@ -1068,8 +1354,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         load()
     }
 
-    func load() {
-        URLSession.shared.dataTask(with: dataRequest()) { data, _, error in
+    /// Read the data. After a miss of the check through the VPN, or with
+    /// `outside`, the program checks around the VPN too (see `dataRequest`).
+    func load(outside: Bool = false, done: @escaping () -> Void = {}) {
+        URLSession.shared.dataTask(with: dataRequest(outside: outside || check.misses > 0)) { data, _, error in
             let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap { History(json: $0) }
             DispatchQueue.main.async {
                 if let parsed = parsed {
@@ -1079,13 +1367,46 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.problem = error?.localizedDescription ?? "The data is not valid."
                 }
                 self.showBar()
+                done()
             }
         }.resume()
     }
 
+    /// Check through the VPN, while Mullvad is connected. After a miss, read the
+    /// data with the program's checks around the VPN, so the reason is there by
+    /// the second miss, and check again sooner.
+    func probe() {
+        guard problem == nil, history?.connected != nil else {
+            check.forget()
+            warn()
+            return
+        }
+        check.run {
+            guard self.check.misses > 0 else { return self.warn() }
+            self.load { self.warn() }
+            if self.check.misses == 1 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + probeAgainSeconds) {
+                    if self.check.misses == 1 { self.probe() }
+                }
+            }
+        }
+    }
+
+    /// Show the warning, or clear it, and post one notification when it starts.
+    /// It clears with no notification.
+    func warn() {
+        if noTraffic && !warned {
+            warned = true
+            notify("Mullvad is connected, but nothing gets through", diagnosisText(history?.outside), id: "no-traffic")
+        } else if !noTraffic {
+            warned = false
+        }
+        showBar()
+    }
+
     /// The picture in the bar. VoiceOver and the tooltip get the same data as text.
     func showBar() {
-        let content = barContent(history, problem: problem, watchOnly: job?.dryRun == true)
+        let content = barContent(history, problem: problem, watchOnly: job?.dryRun == true, noTraffic: noTraffic)
         item.button?.image = barImage(content)
         item.button?.toolTip = content.label
         item.button?.setAccessibilityLabel(content.label)
@@ -1097,6 +1418,89 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func openLog() {
         NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
+    }
+
+    /// `mullvad disconnect`. Mullvad's own app connects it again.
+    @objc func disconnectMullvad() {
+        runTool("mullvad", ["disconnect"], failure: "Mullvad didn't disconnect")
+    }
+
+    /// The hidden `use` command of the program: Mullvad gets the relay that the
+    /// menu names, even in watch only, since the user asked for it.
+    @objc func tryAnotherRelay(_ sender: NSMenuItem) {
+        guard let relay = sender.representedObject as? String, let picker = pickerPath else { return }
+        runTool(picker, ["use", relay], failure: "Mullvad didn't switch to \(relay)")
+    }
+
+    /// Run `tool` (a path, or a name on `toolPath`) off the main thread, then read
+    /// the data again. On a failure, a dialog with `failure` and its last line.
+    func runTool(_ tool: String, _ arguments: [String], failure: String) {
+        DispatchQueue.global().async {
+            let process = Process()
+            let pipe = Pipe()
+            let path = tool.hasPrefix("/") ? tool : toolPath.split(separator: ":").map { "\($0)/\(tool)" }
+                .first { FileManager.default.isExecutableFile(atPath: $0) } ?? tool
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = arguments
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = toolPath
+            process.environment = env
+            process.standardOutput = pipe
+            process.standardError = pipe
+            var output = "It did not start."
+            var passed = false
+            if (try? process.run()) != nil {
+                output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                process.waitUntilExit()
+                passed = process.terminationReason == .exit && process.terminationStatus == 0
+            }
+            DispatchQueue.main.async {
+                if !passed { _ = ask(failure, lastLine(output), buttons: ["OK"]) }
+                self.load()
+            }
+        }
+    }
+
+    /// A fresh check through the VPN and a read with the program's checks
+    /// around it, then all of it in a window, with a button that copies it.
+    @objc func showDiagnostics() {
+        let group = DispatchGroup()
+        group.enter()
+        check.run { group.leave() }
+        group.enter()
+        load(outside: true) { group.leave() }
+        group.notify(queue: .main) {
+            self.warn()
+            let text = diagnosticsText(self.history, problem: self.problem, probes: self.check.probes,
+                                       misses: self.check.misses, log: daemonLogTail())
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 620, height: 360))
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            let view = NSTextView(frame: scroll.bounds)
+            view.isEditable = false
+            view.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            view.string = text
+            view.autoresizingMask = [.width]
+            scroll.documentView = view
+            let alert = NSAlert()
+            alert.messageText = "Diagnostics"
+            alert.informativeText = "The checks behind the warning that Mullvad is connected but nothing gets through."
+            alert.accessoryView = scroll
+            alert.addButton(withTitle: "Copy All")
+            alert.addButton(withTitle: "Close")
+            NSApp.activate(ignoringOtherApps: true)
+            if alert.runModal() == .alertFirstButtonReturn {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+    }
+
+    /// Show the notification even when the app counts as active, which a menu
+    /// bar app does while its menu or a dialog is open.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
     }
 
     /// "Countries", with a submenu: the country set in Mullvad, all countries, or the
@@ -1235,11 +1639,11 @@ func countriesTitle(_ h: History, saved: [String]) -> String {
 }
 
 /// The data, read once. It runs before the run loop starts: it waits here for the
-/// reply, which comes on a queue of URLSession.
-func readHistory() -> History {
+/// reply, which comes on a queue of URLSession. `outside`: see `dataRequest`.
+func readHistory(outside: Bool = false) -> History {
     var body: Data?
     let done = DispatchSemaphore(value: 0)
-    URLSession.shared.dataTask(with: dataRequest()) { data, _, _ in
+    URLSession.shared.dataTask(with: dataRequest(outside: outside)) { data, _, _ in
         body = data
         done.signal()
     }.resume()
@@ -1278,6 +1682,18 @@ if CommandLine.arguments.contains("--dump") {
     print("relays in the ranking: \(h.ranking.count) | failed tests: \(h.tests.filter { $0.failed && $0.relay != "direct" }.count)")
     print("last change: \(h.events.last(where: { $0.kind == "change" }).map { "\($0.from ?? "?") to \($0.relay)" } ?? "none")")
     exit(0)
+}
+
+// `--diagnostics` prints what "Diagnostics…" in the menu shows, after one check
+// through the VPN, and stops. It makes no menu bar item.
+if CommandLine.arguments.contains("--diagnostics") {
+    let h = readHistory(outside: true)
+    let check = TunnelCheck()
+    check.run {
+        print(diagnosticsText(h, problem: nil, probes: check.probes, misses: check.misses, log: daemonLogTail()))
+        exit(0)
+    }
+    RunLoop.main.run()
 }
 
 // `--snapshot <directory> [--countries sg,my] [--now <Unix time>]` draws widget.png

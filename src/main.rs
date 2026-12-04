@@ -2,6 +2,7 @@ mod error;
 mod key;
 mod measure;
 mod mullvad;
+mod outside;
 mod ping;
 mod relays;
 mod store;
@@ -122,6 +123,14 @@ enum Cmd {
     /// out from them (see `ui::fill`). For the pictures of docs/screenshots.sh
     #[command(hide = true)]
     FillData,
+    /// Set Mullvad to this relay now, and record the change as made by the
+    /// menu bar app: its "Try another relay", when nothing gets through the
+    /// VPN (see `outside`). The app names the relay, from `another` in data.json
+    #[command(hide = true)]
+    Use {
+        /// The hostname of the relay, for example se-got-wg-001
+        relay: String,
+    },
     /// Undo setup. macOS: remove this program from the Mullvad split tunnel list, with
     /// the paths of copies that no longer exist. Delete the program yourself after this
     Uninstall {
@@ -217,6 +226,7 @@ fn run(command: Cmd) -> Res<()> {
             dry_run,
         } => watch(&live, Duration::from_secs(interval), countries, dry_run)?,
         Cmd::Run(args) => run_both(&live, &args)?,
+        Cmd::Use { relay } => use_from_menu(&live.current(), &relay)?,
         Cmd::Uninstall {
             remove_device,
             from_app,
@@ -828,6 +838,28 @@ fn use_relay(world: World, hostname: &str, chosen: &[String], by: &str, dry_run:
         world.history.event(hostname, store::Event::Change { from, by });
     }
     Ok(true)
+}
+
+/// The hidden `use` command, for the menu bar app's "Try another relay": a
+/// change to `hostname` by "menu", unless Mullvad has it already. Unlike
+/// `--dry-run`, it always changes Mullvad, since the user asked for it.
+fn use_from_menu(relays: &Relays, hostname: &str) -> Res<()> {
+    if relays.get(hostname).is_none() {
+        return Err(format!("{hostname} is not in Mullvad's relay list").into());
+    }
+    let from = mullvad::selected_relay()?;
+    if from.as_deref() != Some(hostname) {
+        mullvad::select(hostname, &[])?;
+        store::event(
+            hostname,
+            store::Event::Change {
+                from,
+                by: "menu".into(),
+            },
+        );
+    }
+    println!("Mullvad is set to {hostname}");
+    Ok(())
 }
 
 /// The relays of `pool` that get the full test of `scan`, the fastest ping

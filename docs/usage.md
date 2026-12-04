@@ -91,7 +91,16 @@ Along with the history, the program sends what it works out from it, so the
 page and the app only have to draw it: each full test's `score` and whether
 it `failed`, the best relays of the pool for the menu (`ranking`), the page's
 table of relays for the time range (`relays`), and the speed in the menu bar
-with where it comes from (`bar_speed`).
+with where it comes from (`bar_speed`), and the relay that "Try another
+relay" switches to (`another`).
+
+`outside` has what the program sees of Mullvad from outside the VPN: how many
+of its small tests in the last 15 minutes got a handshake, and when the newest
+one did. Add `outside=1` to the query and it also asks `api.mullvad.net` and
+`1.1.1.1` directly, and says which of the cases in
+[When nothing gets through](#when-nothing-gets-through) it points to
+(`diagnosis`). Those two requests take up to 5 seconds, so they only run when
+asked for, and at most once every 50 seconds, however often you ask.
 
 ### The menu bar app
 
@@ -129,6 +138,53 @@ The menu names the newest full test, and after a failed one, the test before
 it too. When the menu bar shows a higher speed than the newest full test
 got, the menu explains why, for example: "In the bar: 106 Mbps, the median
 of the newest 3 full tests with a result".
+
+### When nothing gets through
+
+Mullvad can say it's connected while nothing gets through its tunnel, and
+because the test program is on the split tunnelling list, its own traffic
+goes around the VPN and can't notice. The app's traffic does go through it,
+so while Mullvad is connected, the app sends a `HEAD` request to
+`speed.cloudflare.com` once a minute, giving up after 5 seconds, and after a
+miss it tries again 30 seconds later. Two misses in a row put "nothing gets
+through" in red in the menu bar, and macOS shows one notification (not one a
+minute). When a request gets an answer again, the warning goes away quietly.
+
+From the first miss, the app also asks the program what it sees from outside
+the VPN (`outside=1` in [the data](#the-history-page)), and the menu puts that
+into words:
+
+- **Relays answer, and so does Mullvad's API**: the trouble is in this
+  tunnel. Try another relay, turn on WireGuard obfuscation in Mullvad's
+  settings, or disconnect.
+- **No relay answers the program's handshakes**: its key may be blocked (see
+  [When no relay answers your key](setup.md#when-no-relay-answers-your-key)).
+- **`api.mullvad.net` doesn't answer, even directly**: the problem is on
+  Mullvad's side or somewhere on the way to it, not your key.
+- **Nothing answers at all**, not the relays, the API or `1.1.1.1`: your
+  internet connection is down.
+
+Some networks drop `1.1.1.1` while everything else works, so it only counts
+as no internet when the relays and Mullvad's API are silent too.
+
+The warning comes with "Disconnect Mullvad" (`mullvad disconnect`) and "Try
+another relay", which switches Mullvad to the best relay in the ranking
+other than the current one, even in watch only, since you asked for it. The
+history lists that switch as made by `menu`.
+
+"Diagnostics…" in the menu runs both checks again and shows them with their
+times, along with the relay Mullvad is on and the newest errors in the
+Mullvad daemon's log (`/var/log/mullvad-vpn/daemon.log`, which anyone can
+read on macOS). "Copy All" copies the lot, ready to paste into a bug report.
+To see the same thing in the terminal, run the app with `--diagnostics`:
+
+```
+/Applications/MullvadRelayPicker.app/Contents/MacOS/MullvadRelayPicker --diagnostics
+```
+
+To try the warning without breaking anything, start the app with
+`--probe` and an address that never answers, for example
+`--probe https://10.255.255.1/`.
 
 The pictures use made-up data for someone in Singapore, and the desktop
 around the menu bar is drawn. To regenerate them, see

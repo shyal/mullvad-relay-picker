@@ -105,13 +105,22 @@ own IP address rather than through Mullvad:
   `https://1.1.1.1/cdn-cgi/trace`. It runs on every `scan` and `test`, in
   `setup` before calling the Mullvad API, and in `watch` at startup, whenever
   Mullvad's connection changes, and after every error.
+- **The checks behind the menu bar app's warning**: a `HEAD` request to
+  `https://api.mullvad.net/` and one to `https://1.1.1.1/cdn-cgi/trace`, which
+  carry nothing about your account. They only run when the app's own check
+  through the VPN has just failed, or when you open "Diagnostics…", and at
+  most once every 50 seconds (see
+  [When nothing gets through](usage.md#when-nothing-gets-through)).
 
 The relay list comes from the Mullvad app's cache on disk, so fetching it
 sends nothing.
 
 While the VPN is on, none of the calls to the Mullvad API leave from your own
-IP address, so Mullvad's API never sees your account number come from it, and
-someone watching your line sees no connection to the API. The test
+IP address, so Mullvad's API never sees your account number come from it.
+The one request to the API that does leave from your address is the bare
+`HEAD` request of the warning check above, which has no account number in it,
+and someone watching your line only sees that connection when the VPN has
+just failed the check, or when you open Diagnostics. The test
 handshakes are different: each one carries the public key of the program's
 device, which is tied to your account, from your IP address to the relay
 being tested. It's encrypted on the wire, but Mullvad's relays can see it.
