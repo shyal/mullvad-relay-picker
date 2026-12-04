@@ -53,7 +53,7 @@ for arg in "$@"; do
   esac
 done
 # The app asks before setup adds a device when setup exits with ASK_FIRST
-# (src/main.rs), which the app has as askFirst: the two must be the same number.
+# (src/install.rs), which the app has as askFirst: the two must be the same number.
 # All of src/ is read, so the check still finds the constant if it moves to
 # another file.
 rust_code=$(find src -name '*.rs' -exec cat {} + | sed -n 's/^const ASK_FIRST: i32 = \([0-9][0-9]*\);$/\1/p')

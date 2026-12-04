@@ -29,7 +29,7 @@ pub fn listen(port: u16) -> Res<TcpListener> {
 }
 
 /// Answer each request. This function has no end. `countries` are the
-/// `--countries` of the test loop, for the pool in the data. See `crate::pool`.
+/// `--countries` of the test loop, for the pool in the data. See `crate::pool::pool`.
 /// Each data.json has the relay list as it is then: see `Live::current`.
 pub fn serve(listener: TcpListener, live: &Live, countries: &[String]) {
     std::thread::scope(|scope| {
@@ -446,7 +446,7 @@ fn ranking(samples: &[Sample], pool: Option<&HashSet<String>>, current: Option<&
     if rows.is_empty() {
         return Vec::new();
     }
-    let floor = crate::MIN_DOWN_RATIO * higher_median(&rows.iter().map(|r| r.2).collect::<Vec<_>>());
+    let floor = crate::scan::MIN_DOWN_RATIO * higher_median(&rows.iter().map(|r| r.2).collect::<Vec<_>>());
     rows.retain(|r| r.2 >= floor);
     rows.sort_by(|a, b| a.1.total_cmp(&b.1));
     rows.into_iter()
@@ -602,7 +602,7 @@ fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>, checks: 
         .map(|(code, name)| json!({"code": code, "name": name}))
         .collect();
     // The relays that the test loop can select from now (of a large pool, it
-    // pings and tests only the part near the user: see `crate::ping_set`), and
+    // pings and tests only the part near the user: see `crate::pool::ping_set`), and
     // the location set in Mullvad: a country code, "all" for any location, or
     // null if not known.
     // With "mullvad_location_lost", the code is the country of the relay that an
@@ -611,9 +611,9 @@ fn data(relays: &Relays, pool_countries: &[String], since: Option<u64>, checks: 
     // As in the test loop, the countries with no relay in this list are left
     // out, so that the pool stays when one of them loses its relays for a while.
     let constraints = mullvad::constraints().ok();
-    let (pool_countries, _) = crate::split_locations(relays, pool_countries);
+    let (pool_countries, _) = crate::pool::split_locations(relays, pool_countries);
     let pool = constraints.as_ref().and_then(|c| {
-        let (pool, name) = crate::pool_from(relays, &pool_countries, c).ok()?;
+        let (pool, name) = crate::pool::pool_from(relays, &pool_countries, c).ok()?;
         let hostnames: Vec<&str> = pool.iter().map(|r| r.hostname.as_str()).collect();
         Some(json!({"name": name, "relays": hostnames}))
     });

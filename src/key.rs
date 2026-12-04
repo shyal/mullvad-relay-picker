@@ -17,6 +17,10 @@ use std::path::{Path, PathBuf};
 
 const API_HOST: &str = "api.mullvad.net";
 
+/// The advice after tests with no handshake.
+pub const KEY_HINT: &str = "if no relay gives a handshake, the key of this program may be blocked or \
+                            removed from the Mullvad account: see \"When no relay answers your key\" in docs/setup.md";
+
 #[derive(Serialize, Deserialize)]
 pub struct Key {
     pub private_key: String,
@@ -264,7 +268,7 @@ fn no_tunnel(hostname: &str, error: &str, exe: &str, command: Command) -> Error 
 /// `error` with the advice that `advice` makes after it, for `command`. Plain
 /// `setup` (see `recover`) gets no advice: it does not run again outside
 /// Mullvad, nor make a key that the user did not ask for. Its error says that
-/// the next setup tries again (see `setup` in main.rs). On macOS, uninstall has
+/// the next setup tries again (see `install::setup`). On macOS, uninstall has
 /// taken the program out of the split tunnel list: its next run goes through
 /// the VPN with no tunnel, so the only advice is to run it again (see
 /// `leave_split_tunnel`), and `advice` does not run.

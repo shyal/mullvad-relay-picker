@@ -134,7 +134,7 @@ pub fn recheck(relays: &Relays) -> Recheck {
             api: check.api.clone(),
         },
     );
-    crate::log(match (&check.tunnel, &check.api) {
+    crate::watch::log(match (&check.tunnel, &check.api) {
         (None, None) => format!("works again? {name}: a request got through, and Mullvad's API answers"),
         (Some(e), _) => format!("works again? {name}: nothing gets through the tunnel ({e})"),
         (None, Some(e)) => format!("works again? {name}: the tunnel works, but Mullvad's API doesn't answer ({e})"),
