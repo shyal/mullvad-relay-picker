@@ -1,11 +1,12 @@
 # Architecture review
 
 This is a review of mullvad-relay-picker as it stood on 4 December 2026, at
-commit `96721b2` (v0.1.1). That's about 7,700 lines of Rust without the
-tests, a 2,535-line Swift menu bar app and a 450-line history page. I read
-all of the Rust, and the parts of the Swift app that run the test job, read
-its data, check the VPN, wait for it to work again and run flaky mode, then
-ran the unit tests (all 218 pass) and clippy (clean).
+commit `9060830` (v0.1.1). That's about 7,800 lines of Rust without the
+tests, a 2,586-line Swift menu bar app and a 450-line history page. I read
+all of the Rust, and the parts of the Swift app that choose the program and
+run the test job, read its data, check the VPN, wait for it to work again
+and run flaky mode, then ran the unit tests (all 219 pass) and clippy
+(clean).
 
 In short, the logic is careful, and well tested wherever it's pure, and the
 security thinking is better than in most projects this size. Since the first
@@ -25,14 +26,21 @@ program's own, with a lock that keeps it and the tests of `watch` from
 opening two tunnels with one key at one relay, and it has a flaky mode,
 which disconnects Mullvad while nothing gets through and the internet works
 directly, and reconnects it once that check passes again, with all of its
-rules in a `flaky` module, as a pure `decide` with tests of its own. Since
-the last refresh, `main.rs` has been split by job, as item 2 asked, so it's
-down to the command line and nothing reaches back up into it but the `Res`
-type. That leaves the module graph as the main thing about where code lives:
-`log` went to `watch` in the split, and since `relays`, `world`, `recheck`
-and `flaky` call it, nine modules are now in one cycle, besides the smaller
-ones between `key` and `tunnel`, `flaky` and `ui`, and `pool` and `world`
-(item 9). The two bugs I found in the earlier versions of this review (items
+rules in a `flaky` module, as a pure `decide` with tests of its own, and
+`main.rs` has been split by job, so it's down to the command line. Since the
+last refresh, there's a hardened install, which puts a copy of the program
+in a folder that only root can change, so that nothing of yours can swap in
+another program at the path that goes around the VPN, and after it `setup`
+takes the copies you can replace off the split tunnelling list and the app
+runs that copy, as long as it's the same as its own. That takes care of
+what `setup` used to warn everyone about, though it brings a new problem
+with it: after an update of the app, the job won't start until you run a
+`sudo` command, and if flaky mode had Mullvad off when you quit, nothing
+reconnects it in the meantime (item 20). The module graph is still the main thing about where
+code lives: `log` is in `watch`, and since `relays`, `world`, `recheck` and
+`flaky` call it, nine modules are in one cycle, besides the smaller ones
+between `key` and `tunnel`, `flaky` and `ui`, and `pool` and `world` (item
+9). The two bugs I found in the earlier versions of this review (items
 10 and 11) are both still there, though they're now easy to pin with a test,
 as are the two smaller problems with the menu (items 12 and 13), and so are
 the menu's `use`, which sets a relay without going through the traits (item
@@ -42,14 +50,15 @@ check a relay that Mullvad wouldn't connect to (item 16), the app's counting
 of misses and passes in Swift (item 17), flaky mode's reconnect, which in
 watch only, with Mullvad set to a location, may never come (item 18), and
 `flaky::step`, the function that runs `mullvad disconnect`, which goes around
-the traits with no test (item 19). The split moved code without changing
-what it does, so I found nothing new this time beyond the cycles.
+the traits with no test (item 19).
 
 ## The pieces
 
 There are two programs. The Rust program does all the work, and the Swift
-app is a thin shell around it, which starts `mullvad-relay-picker run`,
-reads its history page's data every minute and draws the menu. The one
+app is a thin shell around it, which starts `mullvad-relay-picker run`
+(from the hardened install in `/Library/Application Support` when there is
+one, and from its own bundle otherwise), reads its history page's data
+every minute and draws the menu. The one
 thing the app finds out for itself is whether anything gets through the
 VPN, since the program's own traffic goes around it, and while Mullvad is
 off it asks the program whether a tunnel would carry traffic again. With
@@ -81,7 +90,7 @@ flowchart LR
     dl["speed.cloudflare.com<br/>mensura.cdn-apple.com"]
 
     user --> app
-    app -- "starts, stops, restarts" --> picker
+    app -- "starts (the hardened copy if it's there,<br/>and only if it's the same as the app's own), stops, restarts" --> picker
     app -- "GET /data.json?since=2 h ago, every 60 s<br/>(and outside=1 after a missed check)" --> ui
     app -- "GET /recheck.json, every 5 min while Mullvad is off and you wait" --> ui
     app -- "GET /flaky.json with the misses in a row, every 60 s while flaky mode is on" --> ui
@@ -122,7 +131,7 @@ the VPN in the first place.
 | `measure.rs` | 457 | 13 | `Sample`, the score, the medians, the constants of a test, DNS packets, and the test of your direct connection |
 | `relays.rs` | 325 | 11 | Mullvad's relay list, read again when Mullvad changes it, matching locations, scouts and nearest cities |
 | `scan.rs` | 318 | 6 | `scan` and `test`, `find_best` with the ping rounds and the choice of candidates, `best` and `MIN_DOWN_RATIO`, `use_relay`, and the menu's `use_from_menu` |
-| `install.rs` | 275 | 4 | `setup` and `uninstall`, the split tunnel list, the check that nobody else can replace the program at its path, and `check_path` |
+| `install.rs` | 342 | 5 | `setup` and `uninstall`, the split tunnel list, the check that nobody else can replace the program at its path, the commands of the hardened install and the removal of the copies you can replace once it's done, and `check_path` |
 | `outside.rs` | 217 | 3 | What the program sees around the VPN, for the app's warning: the recent handshakes of the small tests, direct checks of `api.mullvad.net` and 1.1.1.1, and the pure `diagnose` |
 | `main.rs` | 210 | 0 | The command line, and `run_both`, which runs the `watch` and `ui` threads in one process |
 | `pool.rs` | 208 | 13 | The pool rules: `pool_from`, `split_locations`, `by_ping`, `ping_set`, `keep_set` and `healthy` |
@@ -561,6 +570,10 @@ sequenceDiagram
     participant P as mullvad-relay-picker
     participant M as mullvad command
 
+    Note over A: Job.choose: the copy in /Library/Application Support/MullvadRelayPicker<br/>if it's there, or else the program in the app's bundle
+    opt that copy is there but not the same file as the app's own
+        A->>U: "The relays are not tested", with the sudo install command<br/>and "Copy the Command", and the app tries again every 60 s
+    end
     A->>P: setup --no-new-key
     alt no key yet
         P-->>A: exit 3 (ASK_FIRST), with no change
@@ -568,12 +581,13 @@ sequenceDiagram
         U-->>A: Add the Device
         A->>U: macOS asks whether the app may send notifications
         A->>P: setup
-        P->>M: split-tunnel get, add if missing
+        P->>M: split-tunnel get, add if missing, take off copies that are gone
         P-->>A: exit 0
     else key is there
-        P->>M: split-tunnel get, add if missing
+        P->>M: split-tunnel get, add if missing, take off copies that are gone
         P-->>A: exit 0
     end
+    Note over P,M: run from a copy you can't replace, such as the hardened one, setup also takes<br/>the copies you can replace off the list, and run from one you can, it warns and gives the sudo commands
     A->>P: run --with-parent [--dry-run] [--countries ...]
     Note over P: the watch and ui threads start, and a third<br/>thread exits the process if the app goes away
     loop every 60 s, and whenever you open the menu
@@ -953,7 +967,12 @@ goes direct inside the VPN or through a tunnel with the old key, and errors
 out in any state it doesn't know). The local page defends against DNS
 rebinding and against other sites timing it. `setup` warns when you can
 replace the program at its path, since anything at that path bypasses the
-VPN. The direct checks that the app's warning asks for are a bare
+VPN, and since [#76](https://github.com/shyal/mullvad-relay-picker/pull/76)
+the warning gives the two `sudo install` lines of a hardened install, which
+needs root only for the copy (the program still runs as you), after which
+`setup` takes any copy you could replace off the list, and the app runs
+nothing else, not even its own program, as long as the hardened copy is
+there. The direct checks that the app's warning asks for are a bare
 `HEAD /`, with nothing about your account in them, and `recheck.json`,
 which opens a tunnel with your key, needs the same `X-Relay-Picker` header
 as `data.json`, so another site can't make the program open tunnels, and
@@ -1343,6 +1362,10 @@ decisions the app makes for itself, and each has a few edge cases, such as
 a check from before the waiting, but the app has no tests and CI only builds it, so a
 mistake in `record`, or in when `load` stops the waiting, would only show up
 on a real Mac with a VPN that fails.
+[#76](https://github.com/shyal/mullvad-relay-picker/pull/76) added one more
+decision, `Job.choose`, which picks the hardened copy over the app's own and
+stops when the two differ. It's small enough to check by reading, but it's
+where item 20 comes from.
 
 Flaky mode, from [#70](https://github.com/shyal/mullvad-relay-picker/pull/70),
 was done the way this item asked: what it acts on is decided in
@@ -1401,12 +1424,47 @@ the flaky event could go through `History`, and the recheck and the checks
 outside could be passed in as `decide` already takes them, so that a `World`
 of fakes runs whole steps the way the tests of `watch` do.
 
+### 20. After the hardened install, an update of the app stops the job, and flaky mode's reconnect with it
+
+[#76](https://github.com/shyal/mullvad-relay-picker/pull/76) has the app
+run the copy in `/Library/Application Support/MullvadRelayPicker` only when
+it's byte for byte the same as the program in the app's bundle, and when it
+isn't, `Job.start` stops with the `sudo install` command and tries again
+every minute, without falling back to its own program, which is right,
+since falling back would put a path you can replace back on the split
+tunnelling list. But every update of the app gives it a new program, and
+`widget/build.sh` installs one too, so after a hardened install every
+update leaves the job stopped until you've run that command, and nothing
+else runs in the meantime: no tests, no history page, and no flaky mode,
+since the program takes its steps when it answers `flaky.json`. Flaky mode keeps its state in
+`flaky.json` so that a restart while it has Mullvad off still reconnects
+it, but quitting the app only stops the job (`applicationWillTerminate`),
+so if flaky mode had Mullvad off when the app was updated, Mullvad stays off
+until you run the command or reconnect it by hand. The app doesn't say so
+either, since after a restart `Flaky.state` is empty until `flaky.json`
+answers, so the bar shows "The relays are not tested" and the command, not
+"VPN off (flaky)", and your traffic goes out from your own IP address while
+the menu only asks you to copy a command.
+
+Reconnecting doesn't need the split tunnelling list, only `mullvad
+connect`, so the app could read flaky mode's state with its own program
+when it can't start the job, for example with a small command that loads
+`flaky.json` and, when flaky mode has Mullvad off, reconnects it and writes
+the flaky event, or it could keep `off` from the last answer of
+`flaky.json` across a restart and run `mullvad connect` itself, as its
+Reconnect item already does. The same stop has a smaller effect on
+uninstall: `Job.picker` stays the app's own program, so `uninstall
+--from-app` leaves the hardened copy on the list, which it names among the
+copies that stay, but without the `sudo rm -r` that it gives when it runs
+from that copy, though that copy does no harm on the list while only root
+can change it.
+
 ## Scorecard
 
 | Area | Grade | Why | Issues to get it to A |
 |---|:-:|---|---|
-| Logic and correctness | B+ | Careful rules, well reasoned, and backed by tests for the pure parts, with the decision of each step now a named state and a pure function, the warning's reason worked out by a pure `diagnose`, flaky mode's rules in a pure `decide` of their own, and the two threads that open tunnels kept apart by `tunnel::alone`, but watch only can scan every two minutes (item 10), a scan that fails runs again at every step (item 11), with Mullvad set to a location the check for "works again" tests the last relay this program set, or none (item 16), and in watch only that can leave flaky mode unable to reconnect Mullvad at all (item 18) | None open: items 10, 11, 16 and 18 need an issue |
-| Security | A- | API calls never leak your IP, the direct checks carry nothing about your account, a hardened local page, where `recheck.json`, which opens a tunnel, and `flaky.json`, which can disconnect Mullvad, need the page's header as well, flaky mode only after a warning you confirm and never in lockdown mode, and a split release pipeline, but flaky mode can leave you off the VPN until you notice (item 18), and the direct connections are opened in four places and #45 doesn't allow one of them yet (item 15) | [#43](https://github.com/shyal/mullvad-relay-picker/issues/43), [#44](https://github.com/shyal/mullvad-relay-picker/issues/44) and [#45](https://github.com/shyal/mullvad-relay-picker/issues/45) go further, once #45 lists `api.mullvad.net`; item 18 needs an issue |
+| Logic and correctness | B+ | Careful rules, well reasoned, and backed by tests for the pure parts, with the decision of each step now a named state and a pure function, the warning's reason worked out by a pure `diagnose`, flaky mode's rules in a pure `decide` of their own, and the two threads that open tunnels kept apart by `tunnel::alone`, but watch only can scan every two minutes (item 10), a scan that fails runs again at every step (item 11), with Mullvad set to a location the check for "works again" tests the last relay this program set, or none (item 16), in watch only that can leave flaky mode unable to reconnect Mullvad at all (item 18), and after a hardened install an update of the app stops the job, and with it flaky mode's reconnect, until you run a `sudo` command (item 20) | None open: items 10, 11, 16, 18 and 20 need an issue |
+| Security | A- | API calls never leak your IP, the direct checks carry nothing about your account, a hardened local page, where `recheck.json`, which opens a tunnel, and `flaky.json`, which can disconnect Mullvad, need the page's header as well, flaky mode only after a warning you confirm and never in lockdown mode, since [#76](https://github.com/shyal/mullvad-relay-picker/pull/76) a hardened install that keeps the program on the split tunnelling list where only root can change it, and a split release pipeline, but flaky mode can leave you off the VPN until you notice (items 18 and 20), and the direct connections are opened in four places and #45 doesn't allow one of them yet (item 15) | [#44](https://github.com/shyal/mullvad-relay-picker/issues/44) and [#45](https://github.com/shyal/mullvad-relay-picker/issues/45) go further, once #45 lists `api.mullvad.net`; items 18 and 20 need an issue |
 | Build, CI and releases | A | Pinned actions, lints that fail the build, audit (also weekly), secret scanning, attestation, jobs that run only when their files change, and since [#64](https://github.com/shyal/mullvad-relay-picker/pull/64) a local build that replaces the app in `/Applications`, so an old one can't run again | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33) keeps it there |
 | Module structure | B- | Since [#71](https://github.com/shyal/mullvad-relay-picker/pull/71) `main.rs` is only the command line and each module has one job, the `key` ↔ `mullvad` cycle is gone, `world` cleanly separates `watch` and `scan` from Mullvad, the tunnels and the history, and `outside` depends on `store` alone, but `log` is in `watch` and four lower modules call it, which puts nine modules in one cycle, and `key` ↔ `tunnel`, `flaky` ↔ `ui` and `pool` ↔ `world` are cycles too (item 9) | [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) |
 | Testability of the orchestration | B+ | What each step of `watch` and of flaky mode does is decided in a pure, tested function, and since [#59](https://github.com/shyal/mullvad-relay-picker/pull/59) the tests, the switch and the scan that carry out `watch`'s decisions run against a fake Mullvad, tester and history, but the menu's switch (item 14), the check for "works again" (item 16) and `flaky::step`, which disconnects Mullvad (item 19), go around them with no test, the counting behind both of the app's own warnings is in Swift, which has no tests at all (item 17), and the coverage job still has no floor | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33); items 14, 16, 17 and 19 need an issue |
@@ -1418,8 +1476,8 @@ The plan for getting every row to an A, and the order to do it in, is in
 
 So the program does a hard thing well, and the problems that are left are
 the kind you can fix by moving code around, now that the traits are in and
-`main.rs` is split. I'd start with item 18, since it can leave you off the
-VPN with nothing that reconnects you, and then items 10 and 11, since
+`main.rs` is split. I'd start with items 18 and 20, since each can leave
+you off the VPN with nothing that reconnects you, and then items 10 and 11, since
 they're the others that cost you something while the app runs and both are
 now a small change to `decide` with a test to go with it. Moving `log`,
 `by_ping`, `lines` and the `Key` type (item 9) is the easiest way to raise
