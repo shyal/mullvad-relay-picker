@@ -186,6 +186,44 @@ To try the warning without breaking anything, start the app with
 `--probe` and an address that never answers, for example
 `--probe https://10.255.255.1/`.
 
+### When Mullvad works again
+
+Once you've disconnected, nothing would tell you when the VPN works again,
+so whenever Mullvad is off the menu offers "Tell me when Mullvad works
+again", which "Disconnect Mullvad" turns on by itself. While it's on, the app
+asks the program every 5 minutes whether a tunnel through Mullvad would carry
+traffic. The program opens a tunnel of its own to the relay Mullvad would
+connect to (the relay set in Mullvad, or if Mullvad is set to a location, the
+relay the program set last), sends the same `HEAD` request to
+`speed.cloudflare.com` through it that the app sends through the VPN, and
+asks `api.mullvad.net` directly. A handshake on its own isn't enough, since
+on 4 December 2026 the relays answered handshakes while nothing got through,
+and one tunnel every 5 minutes keeps the program's key well below the rate
+that gets it blocked.
+
+While it waits, the menu says how it's going, for example "Mullvad off:
+checking every 5 min, last check 14:05, nothing gets through yet", with the
+reason under it. When two checks in a row pass, macOS shows one notification,
+"Mullvad works again", whose Reconnect button runs `mullvad connect`, the
+menu bar says "works again" in green, and the menu offers Reconnect too.
+After you reconnect, the check of
+[When nothing gets through](#when-nothing-gets-through) takes over, and if
+nothing gets through after all, its warning comes back as usual. That matters
+because the program's tunnel uses its own key, not that of the Mullvad app's
+device, so a pass shows that the relay and the way to it work, but not that
+the app's device does.
+
+The waiting stops when Mullvad connects, however that happens, when you
+untick it, or after 24 hours. Each check goes in the history as a `recheck`
+event (see [Events](files.md#events)) and in the log, and "Diagnostics…" lists
+those of the last two hours. To run one by hand, ask the program's page for
+`recheck.json` with the same header as the data; a second request within 4
+minutes gets the same check back rather than another tunnel:
+
+```
+curl -H 'X-Relay-Picker: 1' http://127.0.0.1:8765/recheck.json
+```
+
 The pictures use made-up data for someone in Singapore, and the desktop
 around the menu bar is drawn. To regenerate them, see
 [Pictures](development.md#pictures).

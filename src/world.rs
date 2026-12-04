@@ -127,12 +127,14 @@ impl Tester for Tunnels {
     }
 
     fn light(&self, relay: &Relay, dns: Ipv4Addr) -> Option<f64> {
+        let _alone = tunnel::alone();
         Tunnel::open(&self.key, relay, dns)
             .ok()
             .map(|mut tunnel| tunnel.light())
     }
 
     fn full(&self, relay: &Relay, dns: Ipv4Addr, usual: Option<f64>) -> Res<Sample> {
+        let _alone = tunnel::alone();
         Ok(Tunnel::open(&self.key, relay, dns)?.sample(&relay.hostname, &self.tls, usual))
     }
 

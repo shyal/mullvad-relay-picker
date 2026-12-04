@@ -111,6 +111,12 @@ own IP address rather than through Mullvad:
   through the VPN has just failed, or when you open "Diagnostics…", and at
   most once every 50 seconds (see
   [When nothing gets through](usage.md#when-nothing-gets-through)).
+- **The checks of "Tell me when Mullvad works again"**: while it waits, with
+  Mullvad off, one test tunnel every 5 minutes, with one `HEAD` request to
+  `speed.cloudflare.com` inside it, along with the same direct requests to
+  `api.mullvad.net` and `1.1.1.1` as the warning (see
+  [When Mullvad works again](usage.md#when-mullvad-works-again)). With the VPN
+  off, all your traffic leaves from your own address anyway.
 
 The relay list comes from the Mullvad app's cache on disk, so fetching it
 sends nothing.
@@ -120,7 +126,8 @@ IP address, so Mullvad's API never sees your account number come from it.
 The one request to the API that does leave from your address is the bare
 `HEAD` request of the warning check above, which has no account number in it,
 and someone watching your line only sees that connection when the VPN has
-just failed the check, or when you open Diagnostics. The test
+just failed the check, when you open Diagnostics, or while the menu bar app
+waits, with the VPN off, for Mullvad to work again. The test
 handshakes are different: each one carries the public key of the program's
 device, which is tied to your account, from your IP address to the relay
 being tested. It's encrypted on the wire, but Mullvad's relays can see it.

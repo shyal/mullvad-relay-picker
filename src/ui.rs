@@ -4,11 +4,12 @@
 //! It has two addresses: `/` is the page, `/data.json` is the data of the page.
 //! `/data.json?since=<Unix time>` has only the recent events: see `recent`.
 //! `/data.json?outside=1` also checks Mullvad's API and the internet directly:
-//! see `crate::outside`.
+//! see `crate::outside`. `/recheck.json` is the check of the menu bar app's
+//! "Tell me when Mullvad works again": see `crate::recheck`.
 
 use crate::measure::{higher_median, lower_median, weighted_lower_median, Sample};
 use crate::relays::{Live, Relays};
-use crate::{mullvad, outside, store, Res};
+use crate::{mullvad, outside, recheck, store, Res};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
@@ -73,7 +74,8 @@ connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; f
 /// that opened it its handle on the window.
 ///
 /// A browser without these headers (Safari before 16.4) sends no `Origin` on an
-/// image either. So data.json also needs the header `X-Relay-Picker: 1`: an
+/// image either. So data.json (and recheck.json, which opens a test tunnel)
+/// also needs the header `X-Relay-Picker: 1`: an
 /// image or a `no-cors` fetch cannot send it, and a fetch with it from another
 /// site first asks with `OPTIONS`, which gets no reply. The page and the menu
 /// bar app send it. A request for data.json that passes the other checks but
@@ -105,6 +107,11 @@ fn answer(mut stream: TcpStream, live: &Live, countries: &[String]) -> std::io::
                 ),
                 Err(()) => ("400 Bad Request", "text/plain", BAD_SINCE.to_owned()),
             },
+            "/recheck.json" => (
+                "200 OK",
+                "application/json",
+                recheck::recheck(&live.current()).json().to_string(),
+            ),
             _ => ("404 Not Found", "text/plain", "not found".to_owned()),
         }
     } else if lacks_header(&head, port) {
@@ -212,7 +219,7 @@ fn allowed(head: &str, port: u16) -> bool {
     host_ok(head, port)
         && match path(head) {
             "/" => site_ok(head, port) || navigation(head),
-            "/data.json" => site_ok(head, port) && has_header(head),
+            "/data.json" | "/recheck.json" => site_ok(head, port) && has_header(head),
             _ => site_ok(head, port),
         }
 }
@@ -222,10 +229,14 @@ fn has_header(head: &str) -> bool {
     matches!(header(head, "x-relay-picker"), Ok(Some("1")))
 }
 
-/// True if the request is for data.json from this computer and not from another
-/// site, but without the header of the page: it gets `400` and `NEEDS_HEADER`.
+/// True if the request is for data.json or recheck.json from this computer and
+/// not from another site, but without the header of the page: it gets `400` and
+/// `NEEDS_HEADER`.
 fn lacks_header(head: &str, port: u16) -> bool {
-    host_ok(head, port) && site_ok(head, port) && path(head) == "/data.json" && !has_header(head)
+    host_ok(head, port)
+        && site_ok(head, port)
+        && matches!(path(head), "/data.json" | "/recheck.json")
+        && !has_header(head)
 }
 
 /// True if the browser opens the request as the page of a tab: a link or a
@@ -776,6 +787,14 @@ mod tests {
             "/data.json",
             "X-Relay-Picker: 1\r\nOrigin: https://evil.example\r\n"
         ));
+        // recheck.json, which opens a test tunnel, needs it too.
+        assert!(allow("/recheck.json", "X-Relay-Picker: 1\r\n"));
+        assert!(!allow("/recheck.json", ""));
+        assert!(!allow(
+            "/recheck.json",
+            "X-Relay-Picker: 1\r\nSec-Fetch-Site: cross-site\r\n"
+        ));
+        assert!(!allow("/recheck.json", &format!("{NAVIGATE}X-Relay-Picker: 1\r\n")));
         // The page and a 404 do not need it.
         assert!(allow("/", ""));
         assert!(allow("/other", ""));
@@ -801,6 +820,7 @@ mod tests {
             8765
         ));
         assert!(!lacks_header("GET / HTTP/1.1\r\nHost: 127.0.0.1:8765", 8765));
+        assert!(lacks_header("GET /recheck.json HTTP/1.1\r\nHost: 127.0.0.1:8765", 8765));
     }
 
     #[test]
