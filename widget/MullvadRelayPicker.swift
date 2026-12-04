@@ -33,6 +33,15 @@
 // offers to disconnect Mullvad or try another relay, and macOS shows one
 // notification. "Diagnostics…" shows the checks behind it.
 //
+// "Disconnect Mullvad" there also turns on "Tell me when Mullvad works again",
+// which the menu offers whenever Mullvad is off (`WorksAgain`): every 5 minutes
+// the program opens a tunnel of its own to the relay Mullvad would connect to,
+// sends a request through it, and asks Mullvad's API directly
+// (`/recheck.json`: `src/recheck.rs`). After two passes in a row, macOS shows
+// one notification with a Reconnect button, and the menu offers Reconnect too.
+// The waiting stops when Mullvad connects, when the user turns it off, or after
+// 24 hours.
+//
 // `--data <address>` reads the data from a different address and starts no job.
 // `--probe <address>` checks the VPN with that address: see `probeURL`.
 // `--dry-run` starts the job with `--dry-run` at this launch, whatever the menu saved.
@@ -114,6 +123,11 @@ struct Event {
     let ms: Double?
     let from: String?
     let by: String?
+    /// A `recheck` (see `WorksAgain`): both answered, and why the request
+    /// through the tunnel, or Mullvad's API, didn't (`nil`: it answered).
+    var works: Bool? = nil
+    var tunnel: String? = nil
+    var api: String? = nil
 }
 
 struct History {
@@ -189,7 +203,8 @@ struct History {
         outside = (d["outside"] as? [String: Any]).map(Outside.init)
         for row in d["events"] as? [[String: Any]] ?? [] {
             guard let relay = row["relay"] as? String, let at = row["at"] as? Double, let kind = row["kind"] as? String else { continue }
-            events.append(Event(relay: relay, at: at, kind: kind, ms: row["ms"] as? Double, from: row["from"] as? String, by: row["by"] as? String))
+            events.append(Event(relay: relay, at: at, kind: kind, ms: row["ms"] as? Double, from: row["from"] as? String, by: row["by"] as? String,
+                                works: row["works"] as? Bool, tunnel: row["tunnel"] as? String, api: row["api"] as? String))
         }
     }
 
@@ -971,6 +986,157 @@ final class TunnelCheck {
     }
 }
 
+// MARK: - Tell me when Mullvad works again
+
+/// Seconds between two checks while "Tell me when Mullvad works again" is on.
+let recheckSeconds = 5.0 * 60
+/// The notification comes after this many passes in a row.
+let passesForWorksAgain = 2
+/// The waiting stops by itself after this many seconds.
+let recheckLimitSeconds = 24.0 * 3600
+/// When the waiting began, saved so that it outlives a restart of the app.
+let worksAgainSinceKey = "worksAgainSince"
+/// The category of the notification, which has the Reconnect button.
+let worksAgainCategory = "works-again"
+let reconnectAction = "reconnect"
+
+/// The check of the program for "Tell me when Mullvad works again", at the
+/// address of the data with the path `/recheck.json`. `nil` when the data
+/// isn't read over HTTP (`--data file://…`): then there is no program to ask.
+func recheckRequest() -> URLRequest? {
+    guard dataURL.scheme == "http" || dataURL.scheme == "https",
+          var parts = URLComponents(url: dataURL, resolvingAgainstBaseURL: false) else { return nil }
+    parts.path = "/recheck.json"
+    parts.query = nil
+    guard let url = parts.url else { return nil }
+    var request = URLRequest(url: url)
+    // The check waits for a test of the job that has a tunnel open, which can
+    // take a minute, then needs up to half a minute of its own.
+    request.timeoutInterval = 150
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    request.setValue("1", forHTTPHeaderField: "X-Relay-Picker")
+    return request
+}
+
+/// One check of the program (see `src/recheck.rs`).
+struct Recheck {
+    let at: Double
+    let relay: String?
+    let works: Bool
+    /// Why the request through the program's tunnel got no answer. `nil`: it got one.
+    let tunnel: String?
+    /// Why Mullvad's API didn't answer directly. `nil`: it answered.
+    let api: String?
+
+    init?(json: Any) {
+        guard let d = json as? [String: Any], let at = d["at"] as? Double, let works = d["works"] as? Bool else { return nil }
+        self.at = at
+        self.works = works
+        relay = d["relay"] as? String
+        tunnel = d["tunnel"] as? String
+        api = d["api"] as? String
+    }
+
+    /// Why it didn't pass, in words. `nil` if it passed.
+    var reason: String? {
+        if let tunnel = tunnel { return "Through a tunnel to \(relay ?? "no relay"): \(tunnel)" }
+        if let api = api { return "The tunnel works, but api.mullvad.net doesn't answer: \(api)" }
+        return nil
+    }
+}
+
+/// "Tell me when Mullvad works again": while it's on and Mullvad is off, the
+/// program checks every `recheckSeconds` whether a tunnel through Mullvad
+/// carries traffic, and after `passesForWorksAgain` passes in a row the app
+/// says so. All functions run on the main thread.
+final class WorksAgain {
+    /// When the waiting began. `nil`: it's off.
+    private(set) var since: Double? {
+        get { UserDefaults.standard.object(forKey: worksAgainSinceKey) as? Double }
+        set { UserDefaults.standard.set(newValue, forKey: worksAgainSinceKey) }
+    }
+    /// The newest check since the waiting began.
+    private(set) var last: Recheck?
+    /// The passes in a row.
+    private(set) var passes = 0
+    /// The notification of the passes went out: see `record`.
+    var notified = false
+    /// When the app last asked, by its own clock: the program answers a second
+    /// request within 4 minutes with the same check.
+    private var askedAt: Double?
+    private var asking = false
+
+    var on: Bool { since != nil }
+    /// Mullvad works again: enough passes in a row.
+    var works: Bool { on && passes >= passesForWorksAgain }
+
+    func start(now: Double = nowSeconds()) {
+        since = now
+        last = nil
+        passes = 0
+        notified = false
+        askedAt = nil
+    }
+
+    func stop() {
+        since = nil
+        last = nil
+        passes = 0
+        notified = false
+    }
+
+    /// On for longer than `recheckLimitSeconds`.
+    func expired(now: Double = nowSeconds()) -> Bool {
+        since.map { now - $0 > recheckLimitSeconds } ?? false
+    }
+
+    /// On, with no check running, and none asked for in the last `recheckSeconds`.
+    func due(now: Double = nowSeconds()) -> Bool {
+        on && !asking && askedAt.map { now - $0 >= recheckSeconds - 5 } ?? true
+    }
+
+    /// Ask the program for a check, then call `done`.
+    func run(done: @escaping () -> Void) {
+        guard let request = recheckRequest() else { return }
+        asking = true
+        askedAt = nowSeconds()
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            let check = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap { Recheck(json: $0) }
+            DispatchQueue.main.async {
+                self.asking = false
+                if let check = check { self.record(check) }
+                done()
+            }
+        }.resume()
+    }
+
+    /// Count `check` if it's new and from this waiting: the program can answer
+    /// with a check from before. A miss starts the count again, and lets a later
+    /// pass notify again.
+    func record(_ check: Recheck) {
+        guard let since = since, check.at >= since - 1, check.at > (last?.at ?? 0) else { return }
+        last = check
+        if check.works {
+            passes += 1
+        } else {
+            passes = 0
+            notified = false
+        }
+    }
+}
+
+/// The line of the menu while "Tell me when Mullvad works again" is on.
+func worksAgainStatus(_ w: WorksAgain) -> String {
+    let clock = DateFormatter()
+    clock.dateFormat = "HH:mm"
+    let every = "Mullvad off: checking every \(Int(recheckSeconds / 60)) min"
+    guard let last = w.last else { return every + ", the first check within a minute" }
+    let time = clock.string(from: Date(timeIntervalSince1970: last.at))
+    if w.works { return "Mullvad works again: the last \(w.passes) checks got through, the newest at \(time)" }
+    if last.works { return every + ", last check \(time) got through, one more to be sure" }
+    return every + ", last check \(time), nothing gets through yet"
+}
+
 /// Why nothing gets through, as the program sees it from outside the VPN (see
 /// `Outside.diagnosis`), and what to do, for the menu and Diagnostics.
 func diagnosisText(_ outside: Outside?) -> String {
@@ -1016,7 +1182,8 @@ func daemonLogTail() -> String? {
 /// Everything Diagnostics shows, as plain text to copy: the state of Mullvad,
 /// the checks through the VPN, what the program sees outside it, and the
 /// daemon's newest errors.
-func diagnosticsText(_ h: History?, problem: String?, probes: [Probe], misses: Int, log: String?, now: Double = nowSeconds()) -> String {
+func diagnosticsText(_ h: History?, problem: String?, probes: [Probe], misses: Int, waiting: String? = nil, log: String?,
+                     now: Double = nowSeconds()) -> String {
     let clock = DateFormatter()
     clock.dateFormat = "HH:mm:ss"
     let time = { (at: Double) in clock.string(from: Date(timeIntervalSince1970: at)) }
@@ -1057,6 +1224,15 @@ func diagnosticsText(_ h: History?, problem: String?, probes: [Probe], misses: I
         lines.append("  not known: the test program sent nothing about it")
     }
 
+    lines += ["", "Works again? (the test program's own tunnel to the relay, and api.mullvad.net directly, every \(Int(recheckSeconds / 60)) min while Mullvad is off and the menu waits):"]
+    lines.append("  " + (waiting ?? "not waiting"))
+    let rechecks = (h?.events ?? []).filter { $0.kind == "recheck" }.suffix(probesKept)
+    if rechecks.isEmpty { lines.append("  no check in the last 2 hours") }
+    for r in rechecks.reversed() {
+        let why = [r.tunnel.map { "tunnel: \($0)" }, r.api.map { "api.mullvad.net: \($0)" }].compactMap { $0 }.joined(separator: "; ")
+        lines.append("  \(time(r.at))  \(r.relay)  " + (r.works == true ? "got through" : "nothing gets through (\(why))"))
+    }
+
     lines += ["", "Mullvad daemon log, newest errors (\(daemonLogPath)):"]
     if let log = log {
         let errors = daemonErrors(log)
@@ -1085,11 +1261,13 @@ func askToNotify() {
 }
 
 /// One notification. A new one with the same `id` replaces the old one.
-func notify(_ title: String, _ body: String, id: String) {
+/// `category`: its buttons (see `Bar.applicationDidFinishLaunching`).
+func notify(_ title: String, _ body: String, id: String, category: String? = nil) {
     guard canNotify else { return }
     let content = UNMutableNotificationContent()
     content.title = title
     content.body = body
+    if let category = category { content.categoryIdentifier = category }
     UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
 }
 
@@ -1097,13 +1275,20 @@ func notify(_ title: String, _ body: String, id: String) {
 
 /// The text in the bar and the graph next to it. With `noTraffic` (see
 /// `TunnelCheck`), the top line says that nothing gets through, in red, ahead
-/// of anything else. With `watchOnly`, it says so, or names the relay that the
-/// job would switch to.
-func barContent(_ history: History?, problem: String?, watchOnly: Bool, noTraffic: Bool = false, now: Double = nowSeconds()) -> BarContent {
+/// of anything else, and with `worksAgain` (see `WorksAgain`), that Mullvad
+/// works again, in green. With `watchOnly`, it says so, or names the relay that
+/// the job would switch to.
+func barContent(_ history: History?, problem: String?, watchOnly: Bool, noTraffic: Bool = false, worksAgain: Bool = false,
+                now: Double = nowSeconds()) -> BarContent {
     var content = barContent(history, problem: problem, now: now)
     if noTraffic {
         content.note = ("nothing gets through", .systemRed)
         content.label += ", Mullvad is connected but nothing gets through"
+        return content
+    }
+    if worksAgain {
+        content.note = ("works again", .systemGreen)
+        content.label += ", Mullvad works again"
         return content
     }
     guard watchOnly else { return content }
@@ -1247,6 +1432,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     let check = TunnelCheck()
     /// The notification of the warning that shows now went out: see `warn`.
     var warned = false
+    let worksAgain = WorksAgain()
+
+    /// Mullvad is off, as the data says now.
+    var mullvadOff: Bool {
+        problem == nil && history != nil && history?.connected == nil
+    }
+
+    /// "Tell me when Mullvad works again" can run: there is a program to ask.
+    var canRecheck: Bool {
+        recheckRequest() != nil && job?.uninstalling != true
+    }
 
     /// Mullvad is connected, but the last `missesForWarning` checks through the VPN had no answer.
     var noTraffic: Bool {
@@ -1269,10 +1465,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
-        if canNotify { UNUserNotificationCenter.current().delegate = self }
+        if canNotify {
+            UNUserNotificationCenter.current().delegate = self
+            let reconnect = UNNotificationAction(identifier: reconnectAction, title: "Reconnect", options: [])
+            UNUserNotificationCenter.current().setNotificationCategories([
+                UNNotificationCategory(identifier: worksAgainCategory, actions: [reconnect], intentIdentifiers: [], options: []),
+            ])
+        }
         let timer = Timer(timeInterval: refreshSeconds, repeats: true) { [weak self] _ in
             self?.load()
             self?.probe()
+            self?.recheck()
         }
         RunLoop.main.add(timer, forMode: .common)
         load()
@@ -1325,6 +1528,24 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             }
             menu.addItem(.separator())
         }
+        if mullvadOff && canRecheck {
+            if worksAgain.works {
+                let title = NSAttributedString(string: "Mullvad works again", attributes: [
+                    .font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.systemGreen])
+                menu.addItem(textRow(title, width: width))
+                menu.addItem(textRow(styled(worksAgainStatus(worksAgain) + ". The test program's tunnel uses its own key, so after you reconnect, the app checks that your own connection gets through too.", size: 11, dim: true), width: width))
+                menu.addItem(command("Reconnect", #selector(reconnectMullvad)))
+            } else if worksAgain.on {
+                menu.addItem(textRow(styled(worksAgainStatus(worksAgain), size: 11, weight: .semibold), width: width))
+                if let reason = worksAgain.last?.reason {
+                    menu.addItem(textRow(styled(reason, size: 11, dim: true), width: width))
+                }
+            }
+            let toggle = command("Tell me when Mullvad works again", #selector(toggleWorksAgain))
+            toggle.state = worksAgain.on ? .on : .off
+            menu.addItem(toggle)
+            menu.addItem(.separator())
+        }
         menuRows(history, problem: problem, watchOnly: job?.dryRun == true, width: width).forEach { menu.addItem($0) }
         menu.addItem(.separator())
         if job != nil, let h = history, !h.countries.isEmpty {
@@ -1357,12 +1578,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     /// Read the data. After a miss of the check through the VPN, or with
     /// `outside`, the program checks around the VPN too (see `dataRequest`).
     func load(outside: Bool = false, done: @escaping () -> Void = {}) {
+        let asked = nowSeconds()
         URLSession.shared.dataTask(with: dataRequest(outside: outside || check.misses > 0)) { data, _, error in
             let parsed = data.flatMap { try? JSONSerialization.jsonObject(with: $0) }.flatMap { History(json: $0) }
             DispatchQueue.main.async {
                 if let parsed = parsed {
                     self.history = parsed
                     self.problem = nil
+                    // Mullvad connected, by any route: the check through the VPN takes
+                    // over. Not on a read from before the waiting began, which can
+                    // still say connected after "Disconnect Mullvad".
+                    if parsed.connected != nil, let since = self.worksAgain.since, asked > since { self.worksAgain.stop() }
                 } else {
                     self.problem = error?.localizedDescription ?? "The data is not valid."
                 }
@@ -1406,7 +1632,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
 
     /// The picture in the bar. VoiceOver and the tooltip get the same data as text.
     func showBar() {
-        let content = barContent(history, problem: problem, watchOnly: job?.dryRun == true, noTraffic: noTraffic)
+        let content = barContent(history, problem: problem, watchOnly: job?.dryRun == true, noTraffic: noTraffic,
+                                 worksAgain: mullvadOff && worksAgain.works)
         item.button?.image = barImage(content)
         item.button?.toolTip = content.label
         item.button?.setAccessibilityLabel(content.label)
@@ -1420,9 +1647,47 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         NSWorkspace.shared.open(URL(fileURLWithPath: logPath))
     }
 
-    /// `mullvad disconnect`. Mullvad's own app connects it again.
+    /// `mullvad disconnect`, from the warning that nothing gets through. It
+    /// turns on "Tell me when Mullvad works again". Mullvad's own app, or
+    /// Reconnect, connects it again.
     @objc func disconnectMullvad() {
-        runTool("mullvad", ["disconnect"], failure: "Mullvad didn't disconnect")
+        runTool("mullvad", ["disconnect"], failure: "Mullvad didn't disconnect") { passed in
+            if passed && self.canRecheck && !self.worksAgain.on { self.worksAgain.start() }
+        }
+    }
+
+    /// `mullvad connect`, from the menu or the notification that Mullvad works again.
+    @objc func reconnectMullvad() {
+        runTool("mullvad", ["connect"], failure: "Mullvad didn't connect")
+    }
+
+    @objc func toggleWorksAgain() {
+        if worksAgain.on { worksAgain.stop() } else { worksAgain.start() }
+        showBar()
+        recheck()
+    }
+
+    /// While "Tell me when Mullvad works again" is on and Mullvad is off, a
+    /// check every `recheckSeconds`, and one notification once
+    /// `passesForWorksAgain` pass in a row. The waiting ends after
+    /// `recheckLimitSeconds` (and when Mullvad connects: see `load`).
+    func recheck() {
+        guard worksAgain.on else { return }
+        if worksAgain.expired() || !canRecheck {
+            worksAgain.stop()
+            return showBar()
+        }
+        guard mullvadOff, worksAgain.due() else { return }
+        worksAgain.run {
+            if self.worksAgain.works && !self.worksAgain.notified && self.mullvadOff {
+                self.worksAgain.notified = true
+                let relay = self.worksAgain.last?.relay.map { " to \($0)" } ?? ""
+                notify("Mullvad works again",
+                       "Two checks in a row got a request through a tunnel\(relay). Reconnect, and the app checks that your own connection gets through too.",
+                       id: "works-again", category: worksAgainCategory)
+            }
+            self.showBar()
+        }
     }
 
     /// The hidden `use` command of the program: Mullvad gets the relay that the
@@ -1434,7 +1699,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
 
     /// Run `tool` (a path, or a name on `toolPath`) off the main thread, then read
     /// the data again. On a failure, a dialog with `failure` and its last line.
-    func runTool(_ tool: String, _ arguments: [String], failure: String) {
+    /// `then` gets whether it passed, before the read.
+    func runTool(_ tool: String, _ arguments: [String], failure: String, then: @escaping (Bool) -> Void = { _ in }) {
         DispatchQueue.global().async {
             let process = Process()
             let pipe = Pipe()
@@ -1456,6 +1722,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             }
             DispatchQueue.main.async {
                 if !passed { _ = ask(failure, lastLine(output), buttons: ["OK"]) }
+                then(passed)
                 self.load()
             }
         }
@@ -1471,8 +1738,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
         load(outside: true) { group.leave() }
         group.notify(queue: .main) {
             self.warn()
+            let waiting = self.worksAgain.on ? worksAgainStatus(self.worksAgain) : nil
             let text = diagnosticsText(self.history, problem: self.problem, probes: self.check.probes,
-                                       misses: self.check.misses, log: daemonLogTail())
+                                       misses: self.check.misses, waiting: waiting, log: daemonLogTail())
             let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 620, height: 360))
             scroll.hasVerticalScroller = true
             scroll.borderType = .bezelBorder
@@ -1484,7 +1752,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
             scroll.documentView = view
             let alert = NSAlert()
             alert.messageText = "Diagnostics"
-            alert.informativeText = "The checks behind the warning that Mullvad is connected but nothing gets through."
+            alert.informativeText = "The checks behind the warning that Mullvad is connected but nothing gets through, and behind \"Tell me when Mullvad works again\"."
             alert.accessoryView = scroll
             alert.addButton(withTitle: "Copy All")
             alert.addButton(withTitle: "Close")
@@ -1501,6 +1769,15 @@ final class Bar: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifica
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
+    }
+
+    /// The Reconnect button of the notification that Mullvad works again.
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if response.actionIdentifier == reconnectAction {
+            DispatchQueue.main.async { self.reconnectMullvad() }
+        }
+        completionHandler()
     }
 
     /// "Countries", with a submenu: the country set in Mullvad, all countries, or the

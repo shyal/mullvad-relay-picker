@@ -105,6 +105,15 @@ pub enum Event {
         /// How many of them had no handshake.
         no_answer: u32,
     },
+    /// A check of the menu bar app's "Tell me when Mullvad works again", with
+    /// a tunnel to this relay: see `recheck`. `tunnel`: why the request through
+    /// the tunnel got no answer, null if it got one. `api`: the same for
+    /// `api.mullvad.net`, asked directly. `works`: both answered.
+    Recheck {
+        works: bool,
+        tunnel: Option<String>,
+        api: Option<String>,
+    },
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]

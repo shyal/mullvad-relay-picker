@@ -92,6 +92,11 @@ one line per event, each with its Unix time `at`, the `relay` and a `kind`:
 - `would_change`: with `--dry-run`, `scan` or `watch` would have switched
   Mullvad to this relay but didn't, with the same `from` and `by`.
 - `day`: the small tests of one relay on one day, described below.
+- `recheck`: a check of "Tell me when Mullvad works again" through a tunnel
+  to this relay (see [When Mullvad works again](usage.md#when-mullvad-works-again)).
+  `works` is true when the request through the tunnel got an answer and
+  `api.mullvad.net` answered directly, and otherwise `tunnel` or `api` (or
+  both) says why not, the other being `null`.
 
 `watch` adds a small test every two minutes, which comes to about 60 KB a
 day, so once a small test is more than 30 days old it's rolled into a `day`

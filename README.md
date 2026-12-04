@@ -94,7 +94,9 @@ picks look right, untick "Watch only" in the menu to let it switch.
 
 If Mullvad ever says it's connected while nothing actually gets through, the
 menu bar says so within two minutes, tells you what it thinks is wrong, and
-offers to disconnect or try another relay.
+offers to disconnect or try another relay. Once you've disconnected, it
+checks every 5 minutes and tells you when Mullvad works again, with a button
+to reconnect.
 
 From the terminal:
 

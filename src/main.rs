@@ -4,6 +4,7 @@ mod measure;
 mod mullvad;
 mod outside;
 mod ping;
+mod recheck;
 mod relays;
 mod store;
 mod tunnel;
@@ -2848,6 +2849,7 @@ mod tests {
                 store::Event::Change { .. } => Some("change"),
                 store::Event::WouldChange { .. } => Some("would_change"),
                 store::Event::Day { .. } => Some("day"),
+                store::Event::Recheck { .. } => Some("recheck"),
             };
             let events = self.history.events.borrow();
             events

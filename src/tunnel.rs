@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const WIREGUARD_PORT: u16 = 51820;
@@ -33,6 +33,18 @@ static TUNNEL_INDEX: AtomicU32 = AtomicU32::new(1);
 /// The most time for one HTTPS request through the tunnel, from the TCP connect
 /// to the end of the reply. The DNS lookup before it has its own `DNS_TIMEOUT`.
 const HTTPS_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Held by each test of `watch` and by each check of `recheck`, which run on
+/// different threads of `run`: two tunnels with the same key at the same relay
+/// take each other's replies, since the relay sends to the newest address it
+/// heard from.
+static ALONE: Mutex<()> = Mutex::new(());
+
+/// Wait until no other tunnel of this process is open, and keep it so until
+/// the guard is dropped.
+pub fn alone() -> MutexGuard<'static, ()> {
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The encrypted UDP link to the relay.
 struct Link {
