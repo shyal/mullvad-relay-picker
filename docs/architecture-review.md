@@ -1,11 +1,11 @@
 # Architecture review
 
 This is a review of mullvad-relay-picker as it stood on 4 December 2026, at
-commit `68bcb38` (v0.1.1). That's about 7,000 lines of Rust without the
-tests, a 2,120-line Swift menu bar app and a 450-line history page. I read
+commit `be4e4a1` (v0.1.1). That's about 7,600 lines of Rust without the
+tests, a 2,535-line Swift menu bar app and a 450-line history page. I read
 all of the Rust, and the parts of the Swift app that run the test job, read
-its data, check the VPN and wait for it to work again, then ran the unit
-tests (all 203 pass) and clippy (clean).
+its data, check the VPN, wait for it to work again and run flaky mode, then
+ran the unit tests (all 218 pass) and clippy (clean).
 
 In short, the logic is careful, and well tested wherever it's pure, and the
 security thinking is better than in most projects this size. Since the first
@@ -18,24 +18,31 @@ working it out again, and `watch` and `scan` now reach Mullvad, the tunnels
 and the history through three traits, so that whole steps, switch and scan
 included, run in `cargo test` against fakes, and the menu bar app checks
 that something gets through the VPN, and says why when nothing does, from
-what the `outside` module sees around it. Since the last refresh the app can
-also wait, with Mullvad off, until a tunnel through Mullvad carries traffic
-again, and tell you so, from a check that a new `recheck` module runs in a
-tunnel of the program's own, with a lock that keeps it and the tests of
-`watch` from opening two tunnels with one key at one relay. What's left is
-mostly about where things live rather than what they do: `main.rs` holds
-most of the program, and `world` and now `recheck` are the third and fourth
-modules that reach back up into it. The two bugs I found in the earlier
-versions of this review (items 10 and 11) are both still there, though
-they're now easy to pin with a test, as are the two smaller problems with
-the menu (items 12 and 13), the second of which the new check makes a
-little bigger, and so are the menu's `use`, which sets a relay without
-going through the traits (item 14), and the direct checks that the plan for
-them in #45 doesn't allow (item 15). This time I found two new things: the
-new check goes around the traits as well, and can check a relay that
-Mullvad wouldn't connect to (item 16), and the app's counting of misses and
-passes, which decides when both warnings appear, is written in Swift with
-no tests (item 17).
+what the `outside` module sees around it. The app can also wait, with
+Mullvad off, until a tunnel through Mullvad carries traffic again, and tell
+you so, from a check that the `recheck` module runs in a tunnel of the
+program's own, with a lock that keeps it and the tests of `watch` from
+opening two tunnels with one key at one relay, and since the last refresh it
+has a flaky mode, which disconnects Mullvad while nothing gets through and
+the internet works directly, and reconnects it once that check passes
+again, with all of its rules in a new `flaky` module, as a pure `decide`
+with tests of its own. What's left is mostly about where things live rather
+than what they do: `main.rs` holds most of the program, five modules now
+reach back up into it, `recheck` and `flaky` among them, and `flaky` and
+`ui` call each other. The two bugs I found in the earlier versions of this
+review (items 10 and 11) are both still there, though they're now easy to
+pin with a test, as are the two smaller problems with the menu (items 12
+and 13), the second of which `flaky.json` makes a little bigger again, and
+so are the menu's `use`, which sets a relay without going through the
+traits (item 14), the direct checks that the plan for them in #45 doesn't
+allow (item 15), the check for "works again", which goes around the traits
+too and can check a relay that Mullvad wouldn't connect to (item 16), and
+the app's counting of misses and passes in Swift (item 17), though flaky
+mode counts its own in Rust. This time I found two new things: flaky mode
+reconnects only on that same check, so in watch only, with Mullvad set to a
+location, it can disconnect Mullvad and never reconnect it by itself (item
+18), and `flaky::step`, the function that runs `mullvad disconnect`, goes
+around the traits with no test (item 19).
 
 ## The pieces
 
@@ -44,7 +51,9 @@ app is a thin shell around it, which starts `mullvad-relay-picker run`,
 reads its history page's data every minute and draws the menu. The one
 thing the app finds out for itself is whether anything gets through the
 VPN, since the program's own traffic goes around it, and while Mullvad is
-off it asks the program whether a tunnel would carry traffic again. The Rust
+off it asks the program whether a tunnel would carry traffic again. With
+flaky mode on, it passes what it found to the program once a minute, and the
+program decides whether to disconnect or reconnect Mullvad. The Rust
 program never talks to the Mullvad daemon directly: it runs the `mullvad`
 command and reads the relay list that the Mullvad app keeps on disk.
 
@@ -63,6 +72,7 @@ flowchart LR
         cache[("relays.json<br/>Mullvad's relay list")]
         hist[("samples.jsonl<br/>events.jsonl")]
         keyfile[("key.json")]
+        flakyfile[("flaky.json")]
         dlog[("daemon.log")]
     end
     relays["Mullvad relays<br/>(WireGuard, UDP 51820)"]
@@ -73,15 +83,17 @@ flowchart LR
     app -- "starts, stops, restarts" --> picker
     app -- "GET /data.json?since=2 h ago, every 60 s<br/>(and outside=1 after a missed check)" --> ui
     app -- "GET /recheck.json, every 5 min while Mullvad is off and you wait" --> ui
+    app -- "GET /flaky.json with the misses in a row, every 60 s while flaky mode is on" --> ui
     app -- "HEAD through the VPN, every 60 s while connected" --> dl
     app -- "disconnect, connect" --> cli
     app -. "newest errors, for Diagnostics" .-> dlog
     browser -- "GET / and /data.json" --> ui
     watch -- "status, relay get, relay set" --> cli --> daemon
-    ui -- "status, relay get" --> cli
+    ui -- "status, relay get, lockdown-mode get,<br/>and disconnect, connect for flaky mode" --> cli
+    ui -- "reads and writes" --> flakyfile
     watch -- "reads again when Mullvad changes it" --> cache
     watch -- "appends, rolls up after 30 days" --> hist
-    ui -- "reads all of it, appends recheck events" --> hist
+    ui -- "reads all of it, appends recheck and flaky events" --> hist
     watch -- "own tunnels, around the VPN" --> relays
     ui -- "one tunnel for each recheck" --> relays
     relays --> dl
@@ -102,9 +114,10 @@ the VPN in the first place.
 | `main.rs` | 2,162 | 52 | The command line, `setup` and `uninstall`, the pool, `scan`, the `watch` loop with its states, its pure `decide` and its rules for what goes in the log, the menu's `use`, and the result tables (the tests include the fakes of `world`'s traits) |
 | `tunnel.rs` | 832 | 22 | One WireGuard tunnel: handshake, DNS, round trips, HTTPS and the download test, and the `alone` lock that keeps two of them in this process from being open at once |
 | `key.rs` | 792 | 41 | The program's WireGuard key, and the Mullvad API calls that add and remove its device |
-| `ui.rs` | 638 | 24 | The local web server, `data.json` with what the app and the page show already worked out (`fill`), `another` relay for the menu included, and `recheck.json` |
-| `mullvad.rs` | 509 | 15 | The `mullvad` command, the error for output it can't read, and the file that remembers which relay this program set |
-| `store.rs` | 500 | 11 | The two history files, the roll-up of old small tests, and the cached reads |
+| `ui.rs` | 649 | 25 | The local web server, `data.json` with what the app and the page show already worked out (`fill`), `another` relay for the menu included, `recheck.json` and `flaky.json` |
+| `flaky.rs` | 604 | 13 | Flaky mode: the pure `decide`, which disconnects after two misses in a row when `outside::diagnose` says the internet works directly, and reconnects after two passes of `recheck` once the wait is over, the wait that doubles when a reconnect doesn't hold, the query and reply of `flaky.json`, and `step`, which runs `mullvad disconnect` or `connect` and keeps the state in `flaky.json` |
+| `mullvad.rs` | 537 | 16 | The `mullvad` command, with `connect`, `disconnect` and `lockdown-mode get` for flaky mode, the error for output it can't read, and the file that remembers which relay this program set |
+| `store.rs` | 520 | 11 | The two history files, the roll-up of old small tests, and the cached reads |
 | `measure.rs` | 457 | 13 | `Sample`, the score, the medians, the constants of a test, DNS packets, and the test of your direct connection |
 | `relays.rs` | 325 | 11 | Mullvad's relay list, read again when Mullvad changes it, matching locations, scouts and nearest cities |
 | `outside.rs` | 217 | 3 | What the program sees around the VPN, for the app's warning: the recent handshakes of the small tests, direct checks of `api.mullvad.net` and 1.1.1.1, and the pure `diagnose` |
@@ -114,7 +127,7 @@ the VPN in the first place.
 | `ping.rs` | 73 | 3 | TCP-connect ping to many relays at once |
 
 The dependency graph between them mostly points the right way, from the
-commands down to the adapters, but it has a cycle and four arrows that
+commands down to the adapters, but it has two cycles and five arrows that
 point back up to the top.
 
 ```mermaid
@@ -132,31 +145,37 @@ flowchart TD
     world["world.rs<br/>Vpn, Tester, History"]
     outside["outside.rs"]
     recheck["recheck.rs"]
+    flaky["flaky.rs"]
 
-    main --> ui & key & tunnel & mullvad & store & relays & measure & ping & error & world & outside & recheck
+    main --> ui & key & tunnel & mullvad & store & relays & measure & ping & error & world & outside & recheck & flaky
     key --> tunnel & relays & mullvad & error
     tunnel --> measure & relays & error
     tunnel -- "Key, key::decode" --> key
     mullvad --> store & error
     store --> measure
     ping --> measure
-    ui --> mullvad & store & relays & measure & outside & recheck
+    ui --> mullvad & store & relays & measure & outside & recheck & flaky
     outside --> store
     recheck --> key & tunnel & relays & mullvad & outside & store
+    flaky --> outside & recheck & relays & store & mullvad
     world --> key & tunnel & mullvad & store & relays & measure
     ui -- "crate::pool_from, split_locations, MIN_DOWN_RATIO" --> main
     relays -- "crate::log" --> main
     world -- "crate::check_path, by_ping, log" --> main
     recheck -- "crate::log" --> main
+    flaky -- "crate::log" --> main
+    flaky -- "ui::lines" --> ui
 
-    linkStyle 19 stroke:#d33,stroke-width:2px
-    linkStyle 43 stroke:#d33,stroke-width:2px
-    linkStyle 44 stroke:#d33,stroke-width:2px
-    linkStyle 45 stroke:#d33,stroke-width:2px
-    linkStyle 46 stroke:#d33,stroke-width:2px
+    linkStyle 20 stroke:#d33,stroke-width:2px
+    linkStyle 50 stroke:#d33,stroke-width:2px
+    linkStyle 51 stroke:#d33,stroke-width:2px
+    linkStyle 52 stroke:#d33,stroke-width:2px
+    linkStyle 53 stroke:#d33,stroke-width:2px
+    linkStyle 54 stroke:#d33,stroke-width:2px
+    linkStyle 55 stroke:#d33,stroke-width:2px
 ```
 
-The five red arrows are the ones to fix. `key` and `tunnel` call each other,
+The seven red arrows are the ones to fix. `key` and `tunnel` call each other,
 since `tunnel` needs the `Key` type and `key::decode` to open a tunnel while
 `key` needs a `Tunnel` to reach the API without your IP address (I missed this
 cycle in the first version of this review, which drew only the one arrow).
@@ -177,7 +196,12 @@ since
 [#68](https://github.com/shyal/mullvad-relay-picker/pull/68) doesn't go
 through `world`'s traits but calls `key`, `tunnel`, `mullvad`, `outside` and
 `store` itself (item 16), and it's the fourth module to reach up into the
-root, for `crate::log`.
+root, for `crate::log`. The `flaky` module of
+[#70](https://github.com/shyal/mullvad-relay-picker/pull/70) does the same
+with `mullvad`, `recheck`, `outside` and `store` (item 19), and it's the
+fifth to call `crate::log`. It also reads the events with `crate::ui::lines`
+while `ui` calls `flaky::step` to answer `flaky.json`, so the two depend on
+each other, which makes a second cycle (item 9).
 
 ## The main types
 
@@ -378,6 +402,7 @@ classDiagram
         WouldChange
         Day
         Recheck
+        Flaky
     }
     class Handshakes {
         +since
@@ -404,6 +429,39 @@ classDiagram
         +api: Option~String~
         +works() bool
         +json() Value
+    }
+    class FlakyState {
+        +off: Option~Off~
+        +reconnected: Option~Reconnected~
+        +last
+    }
+    class Off {
+        +since
+        +wait
+        +relay
+        +passes
+        +asked
+        +check: Option~Recheck~
+    }
+    class Input {
+        +on
+        +reconnect
+        +misses
+        +checked
+        +mullvad
+        +lockdown: Option~bool~
+    }
+    class FlakyDecision {
+        +state: FlakyState
+        +act
+        +held: Option~Held~
+    }
+    class Held {
+        <<enum>>
+        Lockdown
+        LockdownUnknown
+        NoInternet
+        Unknown
     }
 
     Relays "1" *-- "many" Relay
@@ -438,6 +496,13 @@ classDiagram
     Recheck ..> Tunnel : opens one, holding alone
     Recheck ..> Check : takes the API's
     Recheck ..> Event : written as
+    Input ..> FlakyDecision : decide(state, input, now, diagnose, check)
+    FlakyDecision --> FlakyState : next
+    FlakyDecision --> Held
+    FlakyState *-- Off
+    Off --> Recheck : the newest that counted
+    FlakyDecision ..> Diagnosis : asks for one after two misses
+    FlakyDecision ..> Event : a flaky event once it acts
 ```
 
 `Queue` is a nice touch: it's the `smoltcp` device, so `smoltcp` thinks it's
@@ -459,7 +524,16 @@ need no network either. `Recheck`, from
 result of one check of the menu's waiting, which passes only when both the
 request through the tunnel and the API answered (`works`), and its tests
 cover that rule, the choice of relay and the 4 minutes for which a check is
-reused, but not `recheck` itself, which runs them (item 16).
+reused, but not `recheck` itself, which runs them (item 16). Flaky mode, from
+[#70](https://github.com/shyal/mullvad-relay-picker/pull/70), is built like
+`watch`: its `State` (`FlakyState` above) is what `flaky.json` keeps, `Off`
+while it has Mullvad off, with the passes counted so far and the wait, and
+`decide` takes that state and an `Input` of what the app sent and what
+Mullvad says, and gives a `Decision` (`FlakyDecision` above) of the action,
+the state if it works and the state if it fails, and why it held back. The
+checks outside the VPN and the recheck come in as closures that it calls
+only when it needs them, so its tests can pass a closure that panics to
+show that a step made no check.
 
 ## How it runs
 
@@ -512,6 +586,9 @@ sequenceDiagram
 
     loop every 60 s while Mullvad is connected
         A->>C: HEAD through the VPN, 5 s timeout
+        opt flaky mode on
+            A->>P: GET /flaky.json with the misses in a row (see flaky mode below)
+        end
         alt answer
             Note over A: misses = 0, a warning clears with no notification
         else no answer
@@ -545,7 +622,7 @@ sequenceDiagram
     participant R as Relay, in a tunnel of the program's own
     participant O as api.mullvad.net, 1.1.1.1
 
-    Note over A: "Disconnect Mullvad" from the warning, or "Tell me when<br/>Mullvad works again" in the menu, starts the waiting
+    Note over A: "Disconnect Mullvad" from the warning, or "Tell me when<br/>Mullvad works again" in the menu, starts the waiting<br/>(the menu hides it while flaky mode has Mullvad off)
     loop every 5 min while Mullvad is off, for up to 24 h
         A->>P: GET /recheck.json with X-Relay-Picker: 1 (150 s timeout)
         alt a check under 4 min old
@@ -567,6 +644,51 @@ sequenceDiagram
         end
     end
     Note over A: Reconnect runs mullvad connect. The waiting stops when Mullvad<br/>connects by any route, when you untick it, or after 24 h
+```
+
+### Flaky mode
+
+Since [#70](https://github.com/shyal/mullvad-relay-picker/pull/70), flaky
+mode does both of those by itself, once you've turned it on in the menu and
+confirmed its warning. The app still does the checking through the VPN and
+sends the program its count of misses, and the program decides, runs the
+`mullvad` command and keeps what it knows in `flaky.json`, so that a restart
+while flaky mode has Mullvad off still reconnects it.
+
+```mermaid
+sequenceDiagram
+    participant A as Menu bar app (Flaky)
+    participant P as mullvad-relay-picker (ui thread, flaky::step)
+    participant M as mullvad command
+    participant O as api.mullvad.net, 1.1.1.1, and a relay<br/>in a tunnel of the program's own
+
+    loop every 60 s while flaky mode is on, after the check through the VPN
+        A->>P: GET /flaky.json?on=1&misses=n&checked=t with X-Relay-Picker: 1
+        P->>M: status -j, lockdown-mode get
+        Note over P: decide(state from flaky.json, input, now), a pure function
+        alt connected, 2 misses in a row, the newest under 3 min old and after the last reconnect
+            alt lockdown on, or it can't be read
+                Note over P: held: nothing done, and logged once
+            else
+                P->>O: the direct checks of outside, and diagnose<br/>with the handshakes in events.jsonl
+                alt tunnel, key or mullvad_api
+                    P->>M: disconnect
+                    Note over P: wait 5 min, or twice the last wait if this comes<br/>within 10 min of a reconnect, up to 1 h,<br/>and a flaky event in events.jsonl
+                else no_internet, or too little to tell
+                    Note over P: held: nothing done, and logged once
+                end
+            end
+        else off by flaky mode
+            P->>O: a recheck, at most every 5 min, as above
+            Note over P: a pass from after the disconnect adds one, a miss starts again
+            opt 2 passes in a row, and the wait is over
+                P->>M: connect, and a flaky event
+            end
+        end
+        P-->>A: off, held, last, lockdown and the rules
+        Note over A: "VPN off (flaky)" in red while it's off, and one notification<br/>for each disconnect or reconnect that flaky mode made by itself
+    end
+    Note over A,M: "Reconnect now" and turning flaky mode off send reconnect=1 or on=0, which reconnect at once.<br/>Mullvad connected some other way counts as a reconnect, and Mullvad off by your own hand is left alone
 ```
 
 ### One step of `watch`
@@ -747,10 +869,13 @@ flowchart TD
     H -- no --> X["close with no reply"]
     H -- yes --> P{"path"}
     P -- "/" --> S1{"same-origin or none,<br/>or a top-level navigation?"}
-    P -- "/data.json, /recheck.json" --> S2{"same-origin or none,<br/>and X-Relay-Picker: 1?"}
+    P -- "/data.json, /recheck.json, /flaky.json" --> S2{"same-origin or none,<br/>and X-Relay-Picker: 1?"}
     S1 -- yes --> OK["200 with CSP, nosniff,<br/>COOP and CORP headers"]
     S1 -- no --> X
     S2 -- "yes, /recheck.json" --> RC["recheck: a new check,<br/>or the last one if under 4 min old"] --> OK
+    S2 -- "yes, /flaky.json" --> FQ{"on=0 or 1, and misses, checked,<br/>reconnect at most once each?"}
+    FQ -- yes --> FS["flaky::step, which can run<br/>mullvad disconnect or connect"] --> OK
+    FQ -- no --> B3["400: what flaky.json takes"]
     S2 -- "yes, /data.json" --> Q{"no since, or since<br/>is a Unix time?"}
     Q -- yes --> O{"outside=1?"}
     O -- no --> OK
@@ -761,7 +886,7 @@ flowchart TD
 ```
 
 The server is about 180 lines of hand-written HTTP, and it's the right call
-here, since it answers three paths on localhost and pulling in a web framework
+here, since it answers four paths on localhost and pulling in a web framework
 would have doubled the dependency tree.
 
 ## What's good
@@ -781,10 +906,12 @@ this review were written the same way: `unlisted`, `scan_wait_line`,
 which the tests call with lines of their own, why nothing gets through
 the VPN, in `outside::handshakes` and `diagnose`, and which relay the
 menu's waiting checks and whether its check passed, in `relay_to_check` and
-`Recheck::works`. What isn't pure is now behind
+`Recheck::works`, and when flaky mode disconnects and reconnects, in
+`flaky::decide`, `wait` and `count`, with `parse_lockdown` for the setting
+that holds it back. What isn't pure is now behind
 `world`'s traits, so ten tests run whole steps of `watch` and `scan` against
 a fake Mullvad and made-up test results, and check what they select, what
-events they write and what they log. That's why 203 tests run in under half
+events they write and what they log. That's why 218 tests run in under half
 a second without touching the network.
 
 **It's careful about failure in the middle.** The key is written through a
@@ -799,7 +926,11 @@ which stops a bad Wi-Fi minute from making a good relay look slow. And since
 thread in `run` that opens tunnels, each test of `watch` and each check of
 `recheck` holds `tunnel::alone`, because two tunnels with one key at one
 relay would take each other's replies, and the test would then count the
-lost replies against the relay.
+lost replies against the relay. Flaky mode writes `flaky.json` through a
+temporary file and a rename as well, keeps the state of a disconnect only
+once `mullvad disconnect` has worked, and takes a lockdown setting it can't
+read for on, so that a new wording of `mullvad lockdown-mode get` never has
+it disconnect a Mac that blocks traffic outside the VPN.
 
 **The security thinking is real.** Calls that carry your account number
 never leave from your own IP address while the VPN is on (`Route` either
@@ -810,7 +941,11 @@ replace the program at its path, since anything at that path bypasses the
 VPN. The direct checks that the app's warning asks for are a bare
 `HEAD /`, with nothing about your account in them, and `recheck.json`,
 which opens a tunnel with your key, needs the same `X-Relay-Picker` header
-as `data.json`, so another site can't make the program open tunnels. On the
+as `data.json`, so another site can't make the program open tunnels, and
+neither can it make the program disconnect Mullvad, since `flaky.json` needs
+the header too. Flaky mode itself, which does take you off the VPN, is off
+until you've confirmed a warning that says so, stands aside while Mullvad's
+lockdown mode is on, and sends a notification each time it acts. On the
 release side, the job that compiles the dependencies never sees
 the signing keys, every action is pinned to a commit, and CI runs gitleaks
 and cargo-audit, with a weekly run of every job so that a new advisory
@@ -860,12 +995,14 @@ each request, and `fill` now parses each full test a second time, into a
 it counts and the newest answer however old. With 30 days of small tests kept as
 they are, that's about 1.7 MB of events parsed every minute once the app has
 run for a month, which costs a Mac little, but it's work that the cached
-reader in `store` already knows how to avoid. #34 is closed, so no open issue
-covers what's left.
+reader in `store` already knows how to avoid. Flaky mode's `diagnosis`, from
+[#70](https://github.com/shyal/mullvad-relay-picker/pull/70), reads all of
+`events.jsonl` once more, through `ui::lines`, though only after two misses
+in a row. #34 is closed, so no open issue covers what's left.
 
 ### 2. `main.rs` holds most of the program
 
-At 2,162 lines without its tests, up from 1,366 in the first version of this
+At 2,163 lines without its tests, up from 1,366 in the first version of this
 review, mostly from [#49](https://github.com/shyal/mullvad-relay-picker/pull/49)
 and then another 250 from the named states and `decide` of
 [#54](https://github.com/shyal/mullvad-relay-picker/pull/54) (the tests
@@ -896,6 +1033,8 @@ That's mostly moving code, with no change to what it does, and `ui.rs` and
 everything else. #54 and #59 make the `watch.rs` part easier, since
 `State`, `Look`, `Action` and `decide` already form a unit with their own
 tests, and the tests that run whole steps only need a `World` of fakes.
+[#71](https://github.com/shyal/mullvad-relay-picker/pull/71), open as I
+write this, makes that split for #30.
 
 ### 3. The switching logic can only be tested against a real Mullvad
 
@@ -984,15 +1123,22 @@ binary's root, and since [#57](https://github.com/shyal/mullvad-relay-picker/pul
 `world`, whose real `Vpn`, `Tester` and `History` call `crate::check_path`,
 `crate::by_ping` and `crate::log`, and
 [#68](https://github.com/shyal/mullvad-relay-picker/pull/68) a fourth,
-`recheck`, which writes its line to the log with `crate::log` too.
+`recheck`, which writes its line to the log with `crate::log` too, and
+[#70](https://github.com/shyal/mullvad-relay-picker/pull/70) a fifth,
+`flaky`, which logs each disconnect and reconnect, and each time it holds
+back. `flaky` also made a second cycle: `ui` calls `flaky::step` to answer
+`flaky.json`, and `flaky::diagnosis` reads the events with
+`crate::ui::lines`, a function that only reads a history file into JSON
+values.
 
 `Key` and `decode` are about WireGuard keys and the key file, not about the
 API, so a small module of their own, which `key` and `tunnel` both use,
-would break the cycle. It's the only cycle left, so that change also gives
-the "no cycle in the module graph" that
+would break the first cycle, and `lines` belongs in `store`, which `ui` and
+`flaky` both use already, which breaks the second. Those are the only two,
+so the two changes together give the "no cycle in the module graph" that
 [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) asks for.
-`log` could move to a small module of its own that `watch`, `relays` and
-`recheck` all use, or `Live::current` could
+`log` could move to a small module of its own that `watch`, `relays`,
+`recheck` and `flaky` all use, or `Live::current` could
 say whether the list changed and leave the line to its caller, which would
 also send that line through `History::log`, where the tests can see it,
 instead of straight to the standard output. `check_path` and `by_ping` go
@@ -1033,7 +1179,12 @@ only" ticked while Mullvad is off and set to a country gets a job that exits
 with that error, and the app starts it again every minute. A dry-run step
 with no relay should scan once and then wait until the setting or the state
 changes, as `Reason::ScanShown` already does for a relay, and the job could
-then start without the check.
+then start without the check. Flaky mode, from
+[#70](https://github.com/shyal/mullvad-relay-picker/pull/70), can now bring
+this about by itself: in watch only, after you've set Mullvad to a location
+while the job runs, a disconnect by flaky mode is all it takes, and every
+step of `watch` then scans until Mullvad is connected again, which item 18
+shows may not happen by itself.
 
 ### 11. A scan that fails runs again at the next step
 
@@ -1101,6 +1252,10 @@ would fail.
 `Recheck.init` drops a check whose `at` or `works` it can't read, so a
 rename there would leave the menu waiting for 24 hours with no notification,
 saying the first check comes within a minute, while every check passes.
+[#70](https://github.com/shyal/mullvad-relay-picker/pull/70) added
+`flaky.json`, which `FlakyState.init` drops whole when `rules` is missing,
+so a rename there would take "VPN off (flaky)" out of the bar, and the
+notifications of flaky mode with it, while flaky mode had Mullvad off.
 `widget/build.sh` already checks that `ASK_FIRST` and `askFirst` agree, and
 `docs/screenshots.sh` already serves the output of `fill-data` on the demo
 data to the app, so a check that runs the app's `--dump` on that data and
@@ -1140,7 +1295,12 @@ into an error, and with it the `mullvad_api` and `key` answers of
 `api.mullvad.net` on port 443 to its list and `outside.rs` to its places,
 and the one checked function it asks for would then cover all four. The
 check of `recheck` calls the same `outside::checks`, but only while Mullvad
-is off, which #45 leaves alone, so it doesn't change this. Each
+is off, which #45 leaves alone, so it doesn't change this. Flaky mode's
+`diagnosis` calls `outside::checks` while Mullvad is connected, so it adds
+no fifth place, but flaky mode now acts on the answer: with the API check
+refused as #45 is written, `diagnose` would say `mullvad_api` where it
+should say `tunnel` or `key`, so flaky mode would still disconnect, but give
+you the wrong reason. Each
 check also runs on a thread of its own, which is left to end by itself
 after the 5 seconds because `ureq`'s timeout doesn't cover the DNS lookup,
 so a resolver that hangs leaves a thread behind each time. `CHECK_AGAIN`
@@ -1162,7 +1322,9 @@ a tunnel that gets no reply. `Tester` already opens tunnels, and `Vpn` and
 `History` already give the selected relay and write events, so `recheck`
 could take a `World`, with one more method on `Tester` for a request through
 a tunnel, and then be tested with the fakes of
-[#59](https://github.com/shyal/mullvad-relay-picker/pull/59).
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59). Since
+[#70](https://github.com/shyal/mullvad-relay-picker/pull/70), flaky mode
+calls `recheck` too, and reconnects only on its passes.
 
 The choice of relay has a gap too. When Mullvad is set to a country, a city
 or any location, `relay_to_check` falls back to the relay this program set
@@ -1177,7 +1339,8 @@ reads as Mullvad still being down. Taking the relay from what Mullvad is set
 to, with `Relays::matching` on its constraints, and the last change or the
 best of the ranking when it's one of them, would check a relay Mullvad
 could really pick, and a check with no relay should say so in the menu
-rather than count as a miss.
+rather than count as a miss. With flaky mode, the same gap can keep Mullvad
+off until you notice (item 18).
 
 ### 17. The app counts the misses and passes of both warnings in Swift, with no tests
 
@@ -1192,35 +1355,86 @@ decisions the app makes for itself, and each has a few edge cases, such as
 a check from before the waiting, but the app has no tests and CI only builds it, so a
 mistake in `record`, or in when `load` stops the waiting, would only show up
 on a real Mac with a VPN that fails.
-[#66](https://github.com/shyal/mullvad-relay-picker/issues/66), flaky mode,
-would act on the same counts by disconnecting and reconnecting Mullvad, and
-asks for its thresholds to be in Rust, with the program deciding. Moving the
-counting into the program, as pure functions beside `diagnose` that take the
-app's probe results and the rechecks, would give both warnings tests and
-#66 a place to start, and the app would go back to drawing what `data.json`
-tells it.
+
+Flaky mode, from [#70](https://github.com/shyal/mullvad-relay-picker/pull/70),
+was done the way this item asked: what it acts on is decided in
+`flaky::decide` against `MISSES` and `PASSES`, the passes of the rechecks
+are counted in `flaky::count`, with tests, and the app reads the numbers
+from the `rules` of `flaky.json` instead of keeping its own. What's left is
+the app's own warnings. `TunnelCheck` still counts the misses in Swift, and
+flaky mode takes that count as the app sends it, and `WorksAgain` still
+counts the passes in Swift, by the same rule as `flaky::count` (a check from
+before the start, or one already counted, doesn't count, and a miss starts
+again), so that rule is now written twice, in two languages. Moving the
+app's counting into the program, beside `flaky::count`, would give both
+warnings tests and leave the app drawing what the program tells it.
+
+### 18. Flaky mode can disconnect Mullvad and never reconnect it
+
+`flaky::off` reconnects only after two passes of `recheck::recheck` in a
+row, and `recheck` picks its relay with `relay_to_check`, which takes the
+relay Mullvad is set to, or else the one this program set last (item 16).
+In watch only, nothing but "Try another relay" writes a `change`, so if this
+program has never set a relay and you set Mullvad to a country, a city or
+any location while the job runs, there's no relay to check: every check fails with "Mullvad is set to a
+location, not a relay", the count of passes stays at 0, and after flaky mode
+has disconnected Mullvad it never reconnects it. Your traffic then goes out
+from your own IP address until you notice and click "Reconnect now" or turn
+flaky mode off, while the menu says it reconnects once two checks in a row
+get through, with the last check's error after it, which is easy to read as
+a line that's still down, and `watch` scans at every step in the meantime
+(item 10). `Off` already keeps `relay`, the relay Mullvad was connected to
+when flaky mode disconnected it, which is the best guess at where
+`mullvad connect` will go, but nothing passes it to `recheck`. Checking that
+relay when the setting isn't one would fix it, and a check that has no relay
+to test should hold flaky mode back with a reason the menu shows, as
+`Held` does for a disconnect, rather than count as a miss. A test of
+`decide` can pin the second part, but the first, the choice of relay, is in
+`recheck`, which has no test (item 16).
+
+### 19. Flaky mode's `step` runs `mullvad disconnect` around the traits, with no test
+
+`flaky::decide` is pure and well tested, but `flaky::step`, which puts a
+step together, calls `mullvad::state`, `mullvad::lockdown`,
+`mullvad::disconnect` and `connect`, `recheck::recheck`, `outside::checks`
+and `store::event` directly, as `use_from_menu` (item 14) and `recheck`
+(item 16) do, so nothing tests the code that turns `decide`'s answer into
+`mullvad` commands: that Mullvad off with lockdown on counts as off, that a
+`mullvad disconnect` that fails leaves the state as it was, that the reason
+for holding back is logged once and not every minute, or what happens when
+`flaky.json` can't be read. That last case can keep Mullvad off, since
+`load` takes a file it can't
+parse for a new state, so a `flaky.json` written by another version of the
+program while flaky mode had Mullvad off would be read as Mullvad off by
+your own hand, which flaky mode leaves alone. This is the function whose
+mistakes cost the most, since it's the one that takes you off the VPN.
+`disconnect`, `connect` and `lockdown` could be three more methods of `Vpn`,
+the flaky event could go through `History`, and the recheck and the checks
+outside could be passed in as `decide` already takes them, so that a `World`
+of fakes runs whole steps the way the tests of `watch` do.
 
 ## Scorecard
 
 | Area | Grade | Why | Issues to get it to A |
 |---|:-:|---|---|
-| Logic and correctness | A- | Careful rules, well reasoned, and backed by tests for the pure parts, with the decision of each step now a named state and a pure function, the warning's reason worked out by a pure `diagnose`, and the two threads that open tunnels kept apart by `tunnel::alone`, but watch only can scan every two minutes (item 10), a scan that fails runs again at every step (item 11), and with Mullvad set to a location the check for "works again" tests the last relay this program set, or none (item 16) | None open: items 10, 11 and 16 need an issue |
-| Security | A | API calls never leak your IP, the direct checks carry nothing about your account, a hardened local page, where `recheck.json`, which opens a tunnel, needs the page's header as well, and a split release pipeline, though the direct connections are opened in four places and #45 doesn't allow one of them yet (item 15) | [#43](https://github.com/shyal/mullvad-relay-picker/issues/43), [#44](https://github.com/shyal/mullvad-relay-picker/issues/44) and [#45](https://github.com/shyal/mullvad-relay-picker/issues/45) go further, once #45 lists `api.mullvad.net` |
+| Logic and correctness | B+ | Careful rules, well reasoned, and backed by tests for the pure parts, with the decision of each step now a named state and a pure function, the warning's reason worked out by a pure `diagnose`, flaky mode's rules in a pure `decide` of their own, and the two threads that open tunnels kept apart by `tunnel::alone`, but watch only can scan every two minutes (item 10), a scan that fails runs again at every step (item 11), with Mullvad set to a location the check for "works again" tests the last relay this program set, or none (item 16), and in watch only that can leave flaky mode unable to reconnect Mullvad at all (item 18) | None open: items 10, 11, 16 and 18 need an issue |
+| Security | A- | API calls never leak your IP, the direct checks carry nothing about your account, a hardened local page, where `recheck.json`, which opens a tunnel, and `flaky.json`, which can disconnect Mullvad, need the page's header as well, flaky mode only after a warning you confirm and never in lockdown mode, and a split release pipeline, but flaky mode can leave you off the VPN until you notice (item 18), and the direct connections are opened in four places and #45 doesn't allow one of them yet (item 15) | [#43](https://github.com/shyal/mullvad-relay-picker/issues/43), [#44](https://github.com/shyal/mullvad-relay-picker/issues/44) and [#45](https://github.com/shyal/mullvad-relay-picker/issues/45) go further, once #45 lists `api.mullvad.net`; item 18 needs an issue |
 | Build, CI and releases | A | Pinned actions, lints that fail the build, audit (also weekly), secret scanning, attestation, jobs that run only when their files change, and since [#64](https://github.com/shyal/mullvad-relay-picker/pull/64) a local build that replaces the app in `/Applications`, so an old one can't run again | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33) keeps it there |
-| Module structure | C+ | The `key` ↔ `mullvad` cycle is gone, the `watch` code falls into clear parts, `world` cleanly separates it from Mullvad, the tunnels and the history, and `outside` depends on `store` alone, but `main.rs` is at 2,162 lines, `key` ↔ `tunnel` is still a cycle, and four modules reach into the root, `ui` and `world` for three things each, and `relays` and the new `recheck` for `log` | [#30](https://github.com/shyal/mullvad-relay-picker/issues/30), [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) |
-| Testability of the orchestration | B+ | What each step of `watch` does is decided in a pure, tested function, and since [#59](https://github.com/shyal/mullvad-relay-picker/pull/59) the tests, the switch and the scan that carry it out run against a fake Mullvad, tester and history, but the menu's switch (item 14) and now the check for "works again" (item 16) go around them with no test, the counting behind both of the app's warnings is in Swift, which has no tests at all (item 17), and the coverage job still has no floor | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33); items 14, 16 and 17 need an issue |
-| Storage and data flow | B | A `since` on `data.json`, a roll-up after 30 days, cached reads, and the ranking worked out in Rust, but every full test still goes to the app every minute though it reads only the newest one or two, each request parses both files whole, once more for the handshakes of `outside`, and the ranking, which "Try another relay" picks from, has no window (item 12) | None open: items 1 and 12 need an issue |
-| Consistency across Rust, Swift and JS | A- | Each rule of the relays is written once, in Rust, and the app and the page only draw what `data.json` gives them, but nothing checks that the app reads the fields the program sends, which #63 and #68 made bigger with `another`, `outside` and `recheck.json` (item 13), and the counts behind the warnings are worked out in the app (item 17) | None open: items 13 and 17 need an issue |
+| Module structure | C | The `key` ↔ `mullvad` cycle is gone, the `watch` code falls into clear parts, `world` cleanly separates it from Mullvad, the tunnels and the history, and `outside` depends on `store` alone, but `main.rs` is at 2,163 lines, `key` ↔ `tunnel` is still a cycle and the new `flaky` makes a second with `ui`, and five modules reach into the root, `ui` and `world` for three things each, and `relays`, `recheck` and `flaky` for `log` | [#30](https://github.com/shyal/mullvad-relay-picker/issues/30), [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) |
+| Testability of the orchestration | B+ | What each step of `watch` and of flaky mode does is decided in a pure, tested function, and since [#59](https://github.com/shyal/mullvad-relay-picker/pull/59) the tests, the switch and the scan that carry out `watch`'s decisions run against a fake Mullvad, tester and history, but the menu's switch (item 14), the check for "works again" (item 16) and `flaky::step`, which disconnects Mullvad (item 19), go around them with no test, the counting behind both of the app's own warnings is in Swift, which has no tests at all (item 17), and the coverage job still has no floor | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33); items 14, 16, 17 and 19 need an issue |
+| Storage and data flow | B | A `since` on `data.json`, a roll-up after 30 days, cached reads, and the ranking worked out in Rust, but every full test still goes to the app every minute though it reads only the newest one or two, each request parses both files whole, once more for the handshakes of `outside` (and again for flaky mode after two misses), and the ranking, which "Try another relay" picks from, has no window (item 12) | None open: items 1 and 12 need an issue |
+| Consistency across Rust, Swift and JS | B+ | Each rule of the relays is written once, in Rust, the app and the page only draw what `data.json` gives them, and the app takes flaky mode's numbers from `flaky.json`, but the rule for counting the passes of the rechecks is now written twice, in `flaky::count` and in the app's `WorksAgain`, the app still counts its own misses (item 17), and nothing checks that the app reads the fields the program sends, which #63, #68 and #70 made bigger with `another`, `outside`, `recheck.json` and `flaky.json` (item 13) | None open: items 13 and 17 need an issue |
 
 The plan for getting every row to an A, and the order to do it in, is in
 [#39](https://github.com/shyal/mullvad-relay-picker/issues/39).
 
 So the program does a hard thing well, and the problems that are left are
 the kind you can fix by moving code around, now that the traits are in. I'd
-start with items 10 and 11, since they're the only ones that cost you
-something while the app runs and both are now a small change to `decide`
-with a test to go with it, and then split `main.rs`, since the rest of the
-module work goes more easily once that's done. Items 14 and 16 fit into
-that split, since both come down to giving a `World` to code that doesn't
-take one yet, item 17 is best done together with #66, which needs the same
-counts in Rust anyway, and item 15 needs a change to the text of #45 first.
+start with item 18, since it can leave you off the VPN with nothing that
+reconnects you, and then items 10 and 11, since they're the others that
+cost you something while the app runs and both are now a small change to
+`decide` with a test to go with it, and then split `main.rs`, since the rest
+of the module work goes more easily once that's done. Items 14, 16 and 19
+fit into that split, since all three come down to giving a `World` to code
+that doesn't take one yet, item 17 now has `flaky::count` to move the app's
+counting next to, and item 15 needs a change to the text of #45 first.
