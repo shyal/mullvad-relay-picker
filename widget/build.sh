@@ -1,9 +1,12 @@
 #!/bin/sh
 # Builds the app into widget/build/MullvadRelayPicker.app: the menu bar item with the
-# mullvad-relay-picker program in it. It does not install the app and does not
-# start it. For that, see install.sh.
+# mullvad-relay-picker program in it. Then it quits every MullvadRelayPicker that
+# runs, puts the new app in /Applications in place of the old one, and opens it,
+# so that an old app can't run again. With CI set (as on GitHub Actions) it never
+# installs: a self-hosted runner can share the Mac with the app in use.
 #
 #   sh widget/build.sh              for this computer
+#   sh widget/build.sh --no-install build only, in widget/build
 #   sh widget/build.sh --universal  for Apple silicon and Intel in one app
 #   sh widget/build.sh --zip        also widget/build/MullvadRelayPicker-<version>-macos.zip
 #   sh widget/build.sh --icon       draw widget/MullvadRelayPicker.icns again, and stop
@@ -29,9 +32,11 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-universal=0 zip=0 notarize=0 prebuilt=0
+universal=0 zip=0 notarize=0 prebuilt=0 install=1
+[ -z "${CI:-}" ] || install=0
 for arg in "$@"; do
   case "$arg" in
+    --no-install) install=0 ;;
     --universal) universal=1 ;;
     --zip) zip=1 ;;
     --notarize) notarize=1 ;;
@@ -148,4 +153,34 @@ if [ "$zip" = 1 ]; then
   rm -f "$out"
   ditto -c -k --keepParent "$app" "$out"
   echo "built: $(pwd)/$out"
+fi
+
+if [ "$install" = 1 ]; then
+  target=/Applications/MullvadRelayPicker.app
+  me=$(id -u)
+  # A quit reaches one app of the bundle ID, so it goes out until none is left,
+  # the one in widget/build too. An app that runs an uninstall refuses to quit:
+  # the script then stops and leaves the old app where it is.
+  tries=0
+  while pgrep -U "$me" -x MullvadRelayPicker >/dev/null; do
+    [ "$tries" -lt 20 ] || {
+      echo "MullvadRelayPicker did not quit (an uninstall may be running in it), so $target is still the old app" >&2
+      exit 1
+    }
+    osascript -e 'with timeout of 5 seconds' -e 'quit app id "io.github.shyal.MullvadRelayPicker"' \
+      -e 'end timeout' >/dev/null 2>&1 || true
+    tries=$((tries + 1))
+    sleep 0.5
+  done
+  # Its test job ends a moment after the app, and frees the port of the
+  # history page for the new one.
+  tries=0
+  while pgrep -U "$me" -f 'MacOS/mullvad-relay-picker run --with-parent' >/dev/null && [ "$tries" -lt 20 ]; do
+    tries=$((tries + 1))
+    sleep 0.5
+  done
+  rm -rf "$target"
+  ditto "$app" "$target"
+  open "$target"
+  echo "installed: $target"
 fi

@@ -50,7 +50,7 @@ them.
 ```
 target/release/mullvad-relay-picker ui        # the history page, on http://127.0.0.1:8765
 target/release/mullvad-relay-picker run       # watch and ui together
-sh widget/build.sh                            # macOS: builds widget/build/MullvadRelayPicker.app
+sh widget/build.sh                            # macOS: builds the app and installs it in /Applications
 ```
 
 ### The history page

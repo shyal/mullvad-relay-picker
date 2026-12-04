@@ -5,7 +5,8 @@
 #   sh install.sh
 #
 # An app that is built on this computer opens with no warning from macOS.
-# A MullvadRelayPicker that runs is stopped first, and the old app is replaced.
+# widget/build.sh does the work: it quits every MullvadRelayPicker that runs and
+# replaces the old app.
 set -eu
 cd "$(dirname "$0")"
 
@@ -15,10 +16,3 @@ for tool in cargo swiftc; do
 done
 
 sh widget/build.sh
-
-target=/Applications/MullvadRelayPicker.app
-osascript -e 'quit app id "io.github.shyal.MullvadRelayPicker"' 2>/dev/null || true
-rm -rf "$target"
-ditto widget/build/MullvadRelayPicker.app "$target"
-open "$target"
-echo "installed: $target"
