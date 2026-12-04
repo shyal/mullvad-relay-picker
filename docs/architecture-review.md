@@ -1,11 +1,11 @@
 # Architecture review
 
 This is a review of mullvad-relay-picker as it stood on 4 December 2026, at
-commit `32b5403` (v0.1.1). That's about 6,800 lines of Rust without the
-tests, a 1,840-line Swift menu bar app and a 450-line history page. I read
+commit `68bcb38` (v0.1.1). That's about 7,000 lines of Rust without the
+tests, a 2,120-line Swift menu bar app and a 450-line history page. I read
 all of the Rust, and the parts of the Swift app that run the test job, read
-its data and check the VPN, then ran the unit tests (all 199 pass) and
-clippy (clean).
+its data, check the VPN and wait for it to work again, then ran the unit
+tests (all 203 pass) and clippy (clean).
 
 In short, the logic is careful, and well tested wherever it's pure, and the
 security thinking is better than in most projects this size. Since the first
@@ -16,19 +16,26 @@ its decision in a pure function that tests can call, the menu bar app and
 the history page draw what the Rust program works out for them instead of
 working it out again, and `watch` and `scan` now reach Mullvad, the tunnels
 and the history through three traits, so that whole steps, switch and scan
-included, run in `cargo test` against fakes. Since the last refresh the menu
-bar app also checks that something gets through the VPN, and says why when
-nothing does, from what a new `outside` module sees around it, and
-`widget/build.sh` installs the app it builds. What's left is mostly about
-where things live rather than what they do: `main.rs` holds even more of the
-program than it did, and the `world` module is a third one that reaches back
-up into it. The two bugs I found in the earlier versions of this review
-(items 10 and 11) are both still there, though they're now easy to pin with
-a test, as are the two smaller problems with the menu (items 12 and 13),
-which the new "Try another relay" makes a little worse, and this time I
-found two new things: the menu's `use` command sets a relay without going
-through the traits (item 14), and the new checks open direct connections
-that the plan for them in #45 doesn't allow (item 15).
+included, run in `cargo test` against fakes, and the menu bar app checks
+that something gets through the VPN, and says why when nothing does, from
+what the `outside` module sees around it. Since the last refresh the app can
+also wait, with Mullvad off, until a tunnel through Mullvad carries traffic
+again, and tell you so, from a check that a new `recheck` module runs in a
+tunnel of the program's own, with a lock that keeps it and the tests of
+`watch` from opening two tunnels with one key at one relay. What's left is
+mostly about where things live rather than what they do: `main.rs` holds
+most of the program, and `world` and now `recheck` are the third and fourth
+modules that reach back up into it. The two bugs I found in the earlier
+versions of this review (items 10 and 11) are both still there, though
+they're now easy to pin with a test, as are the two smaller problems with
+the menu (items 12 and 13), the second of which the new check makes a
+little bigger, and so are the menu's `use`, which sets a relay without
+going through the traits (item 14), and the direct checks that the plan for
+them in #45 doesn't allow (item 15). This time I found two new things: the
+new check goes around the traits as well, and can check a relay that
+Mullvad wouldn't connect to (item 16), and the app's counting of misses and
+passes, which decides when both warnings appear, is written in Swift with
+no tests (item 17).
 
 ## The pieces
 
@@ -36,7 +43,8 @@ There are two programs. The Rust program does all the work, and the Swift
 app is a thin shell around it, which starts `mullvad-relay-picker run`,
 reads its history page's data every minute and draws the menu. The one
 thing the app finds out for itself is whether anything gets through the
-VPN, since the program's own traffic goes around it. The Rust
+VPN, since the program's own traffic goes around it, and while Mullvad is
+off it asks the program whether a tunnel would carry traffic again. The Rust
 program never talks to the Mullvad daemon directly: it runs the `mullvad`
 command and reads the relay list that the Mullvad app keeps on disk.
 
@@ -64,18 +72,20 @@ flowchart LR
     user --> app
     app -- "starts, stops, restarts" --> picker
     app -- "GET /data.json?since=2 h ago, every 60 s<br/>(and outside=1 after a missed check)" --> ui
+    app -- "GET /recheck.json, every 5 min while Mullvad is off and you wait" --> ui
     app -- "HEAD through the VPN, every 60 s while connected" --> dl
-    app -- "disconnect" --> cli
+    app -- "disconnect, connect" --> cli
     app -. "newest errors, for Diagnostics" .-> dlog
     browser -- "GET / and /data.json" --> ui
     watch -- "status, relay get, relay set" --> cli --> daemon
     ui -- "status, relay get" --> cli
     watch -- "reads again when Mullvad changes it" --> cache
     watch -- "appends, rolls up after 30 days" --> hist
-    ui -- "reads all of it" --> hist
+    ui -- "reads all of it, appends recheck events" --> hist
     watch -- "own tunnels, around the VPN" --> relays
+    ui -- "one tunnel for each recheck" --> relays
     relays --> dl
-    picker -. "setup and uninstall, and a HEAD with outside=1" .-> api
+    picker -. "setup and uninstall, a HEAD with outside=1, and one with each recheck" .-> api
     picker -. "reads" .-> keyfile
 ```
 
@@ -89,21 +99,22 @@ the VPN in the first place.
 
 | Module | Lines (without tests) | Tests | What it does |
 |---|---:|---:|---|
-| `main.rs` | 2,161 | 52 | The command line, `setup` and `uninstall`, the pool, `scan`, the `watch` loop with its states, its pure `decide` and its rules for what goes in the log, the menu's `use`, and the result tables (the tests include the fakes of `world`'s traits) |
-| `tunnel.rs` | 820 | 22 | One WireGuard tunnel: handshake, DNS, round trips, HTTPS and the download test |
+| `main.rs` | 2,162 | 52 | The command line, `setup` and `uninstall`, the pool, `scan`, the `watch` loop with its states, its pure `decide` and its rules for what goes in the log, the menu's `use`, and the result tables (the tests include the fakes of `world`'s traits) |
+| `tunnel.rs` | 832 | 22 | One WireGuard tunnel: handshake, DNS, round trips, HTTPS and the download test, and the `alone` lock that keeps two of them in this process from being open at once |
 | `key.rs` | 792 | 41 | The program's WireGuard key, and the Mullvad API calls that add and remove its device |
-| `ui.rs` | 627 | 24 | The local web server, and `data.json` with what the app and the page show already worked out (`fill`), `another` relay for the menu included |
+| `ui.rs` | 638 | 24 | The local web server, `data.json` with what the app and the page show already worked out (`fill`), `another` relay for the menu included, and `recheck.json` |
 | `mullvad.rs` | 509 | 15 | The `mullvad` command, the error for output it can't read, and the file that remembers which relay this program set |
-| `store.rs` | 491 | 11 | The two history files, the roll-up of old small tests, and the cached reads |
+| `store.rs` | 500 | 11 | The two history files, the roll-up of old small tests, and the cached reads |
 | `measure.rs` | 457 | 13 | `Sample`, the score, the medians, the constants of a test, DNS packets, and the test of your direct connection |
 | `relays.rs` | 325 | 11 | Mullvad's relay list, read again when Mullvad changes it, matching locations, scouts and nearest cities |
 | `outside.rs` | 217 | 3 | What the program sees around the VPN, for the app's warning: the recent handshakes of the small tests, direct checks of `api.mullvad.net` and 1.1.1.1, and the pure `diagnose` |
-| `world.rs` | 167 | 0 | The traits `Vpn`, `Tester` and `History` that `watch` and `scan` reach the outside through, and the real versions, which wrap `mullvad`, the ping, `Tunnel` and `store` |
+| `world.rs` | 169 | 0 | The traits `Vpn`, `Tester` and `History` that `watch` and `scan` reach the outside through, and the real versions, which wrap `mullvad`, the ping, `Tunnel` and `store` |
+| `recheck.rs` | 145 | 4 | The check behind "Tell me when Mullvad works again": a request through a tunnel of the program's own to the relay Mullvad would connect to, and `api.mullvad.net` asked directly, at most once in 4 minutes |
 | `error.rs` | 155 | 4 | `Command`, and the errors that callers tell apart |
 | `ping.rs` | 73 | 3 | TCP-connect ping to many relays at once |
 
 The dependency graph between them mostly points the right way, from the
-commands down to the adapters, but it has a cycle and three arrows that
+commands down to the adapters, but it has a cycle and four arrows that
 point back up to the top.
 
 ```mermaid
@@ -120,28 +131,32 @@ flowchart TD
     error["error.rs"]
     world["world.rs<br/>Vpn, Tester, History"]
     outside["outside.rs"]
+    recheck["recheck.rs"]
 
-    main --> ui & key & tunnel & mullvad & store & relays & measure & ping & error & world & outside
+    main --> ui & key & tunnel & mullvad & store & relays & measure & ping & error & world & outside & recheck
     key --> tunnel & relays & mullvad & error
     tunnel --> measure & relays & error
     tunnel -- "Key, key::decode" --> key
     mullvad --> store & error
     store --> measure
     ping --> measure
-    ui --> mullvad & store & relays & measure & outside
+    ui --> mullvad & store & relays & measure & outside & recheck
     outside --> store
+    recheck --> key & tunnel & relays & mullvad & outside & store
     world --> key & tunnel & mullvad & store & relays & measure
     ui -- "crate::pool_from, split_locations, MIN_DOWN_RATIO" --> main
     relays -- "crate::log" --> main
     world -- "crate::check_path, by_ping, log" --> main
+    recheck -- "crate::log" --> main
 
-    linkStyle 18 stroke:#d33,stroke-width:2px
-    linkStyle 35 stroke:#d33,stroke-width:2px
-    linkStyle 36 stroke:#d33,stroke-width:2px
-    linkStyle 37 stroke:#d33,stroke-width:2px
+    linkStyle 19 stroke:#d33,stroke-width:2px
+    linkStyle 43 stroke:#d33,stroke-width:2px
+    linkStyle 44 stroke:#d33,stroke-width:2px
+    linkStyle 45 stroke:#d33,stroke-width:2px
+    linkStyle 46 stroke:#d33,stroke-width:2px
 ```
 
-The four red arrows are the ones to fix. `key` and `tunnel` call each other,
+The five red arrows are the ones to fix. `key` and `tunnel` call each other,
 since `tunnel` needs the `Key` type and `key::decode` to open a tunnel while
 `key` needs a `Tunnel` to reach the API without your IP address (I missed this
 cycle in the first version of this review, which drew only the one arrow).
@@ -158,7 +173,11 @@ since
 [#53](https://github.com/shyal/mullvad-relay-picker/pull/53). The new
 `outside` module, from
 [#63](https://github.com/shyal/mullvad-relay-picker/pull/63), depends on
-`store` alone, and nothing reaches back up from it.
+`store` alone, and nothing reaches back up from it. The `recheck` module of
+[#68](https://github.com/shyal/mullvad-relay-picker/pull/68) doesn't go
+through `world`'s traits but calls `key`, `tunnel`, `mullvad`, `outside` and
+`store` itself (item 16), and it's the fourth module to reach up into the
+root, for `crate::log`.
 
 ## The main types
 
@@ -358,6 +377,7 @@ classDiagram
         Change
         WouldChange
         Day
+        Recheck
     }
     class Handshakes {
         +since
@@ -376,6 +396,14 @@ classDiagram
         MullvadApi
         Key
         Tunnel
+    }
+    class Recheck {
+        +at
+        +relay: Option~String~
+        +tunnel: Option~String~
+        +api: Option~String~
+        +works() bool
+        +json() Value
     }
 
     Relays "1" *-- "many" Relay
@@ -407,6 +435,9 @@ classDiagram
     Event ..> Handshakes : light and no_answer counted
     Handshakes ..> Diagnosis : diagnose(handshakes, api, internet)
     Check ..> Diagnosis
+    Recheck ..> Tunnel : opens one, holding alone
+    Recheck ..> Check : takes the API's
+    Recheck ..> Event : written as
 ```
 
 `Queue` is a nice touch: it's the `smoltcp` device, so `smoltcp` thinks it's
@@ -423,7 +454,12 @@ method of `Watch`, so it sees nothing but the state, the `Look` and three
 flags, which is what lets the tests call it with a made-up Mullvad.
 `outside::diagnose` is built the same way: it takes the `Handshakes` that
 `handshakes` counts in the events and the two direct `Check`s, so its tests
-need no network either.
+need no network either. `Recheck`, from
+[#68](https://github.com/shyal/mullvad-relay-picker/pull/68), is the
+result of one check of the menu's waiting, which passes only when both the
+request through the tunnel and the API answered (`works`), and its tests
+cover that rule, the choice of relay and the 4 minutes for which a check is
+reused, but not `recheck` itself, which runs them (item 16).
 
 ## How it runs
 
@@ -491,7 +527,46 @@ sequenceDiagram
             end
         end
     end
-    Note over A: "Disconnect Mullvad" runs mullvad disconnect, and "Try another relay"<br/>runs mullvad-relay-picker use with that relay, a change by "menu"
+    Note over A: "Disconnect Mullvad" runs mullvad disconnect and starts the waiting below,<br/>and "Try another relay" runs mullvad-relay-picker use with that relay, a change by "menu"
+```
+
+### Waiting for Mullvad to work again
+
+Since [#68](https://github.com/shyal/mullvad-relay-picker/pull/68), once
+Mullvad is off, the app can wait for a tunnel through it to carry traffic
+again. The program does the check, since only it can open a tunnel of its
+own, and the app counts the passes.
+
+```mermaid
+sequenceDiagram
+    participant A as Menu bar app (WorksAgain)
+    participant P as mullvad-relay-picker (ui thread)
+    participant M as mullvad command
+    participant R as Relay, in a tunnel of the program's own
+    participant O as api.mullvad.net, 1.1.1.1
+
+    Note over A: "Disconnect Mullvad" from the warning, or "Tell me when<br/>Mullvad works again" in the menu, starts the waiting
+    loop every 5 min while Mullvad is off, for up to 24 h
+        A->>P: GET /recheck.json with X-Relay-Picker: 1 (150 s timeout)
+        alt a check under 4 min old
+            P-->>A: that check again
+        else
+            P->>M: relay get
+            Note over P: the relay set in Mullvad, or else the one<br/>this program set last (store::last_change)
+            par
+                P->>O: HEAD each, directly (outside::checks)
+            and
+                Note over P: tunnel::alone waits for any test of watch
+                P->>R: handshake, then HEAD speed.cloudflare.com through it
+            end
+            Note over P: a recheck event in events.jsonl, and a line in the log
+            P-->>A: at, relay, works, and why the tunnel or the API didn't answer
+        end
+        opt the second pass in a row
+            Note over A: "works again" in green in the bar, one notification<br/>with a Reconnect button, and Reconnect in the menu
+        end
+    end
+    Note over A: Reconnect runs mullvad connect. The waiting stops when Mullvad<br/>connects by any route, when you untick it, or after 24 h
 ```
 
 ### One step of `watch`
@@ -532,7 +607,7 @@ sequenceDiagram
         W->>S: event change (would_change with --dry-run), and the step ends
     end
     W->>W: target = current relay, or every other step another one<br/>(always another one while Replacing)
-    W->>T: open a tunnel, small test (DNS + idle round trip)
+    W->>T: open a tunnel, holding tunnel::alone, small test (DNS + idle round trip)
     W->>S: event light or no_answer
     alt target under 0.8 of current (any that answers while Replacing),<br/>and not refused since the last ping
         W->>T: full test of target
@@ -672,10 +747,11 @@ flowchart TD
     H -- no --> X["close with no reply"]
     H -- yes --> P{"path"}
     P -- "/" --> S1{"same-origin or none,<br/>or a top-level navigation?"}
-    P -- "/data.json" --> S2{"same-origin or none,<br/>and X-Relay-Picker: 1?"}
+    P -- "/data.json, /recheck.json" --> S2{"same-origin or none,<br/>and X-Relay-Picker: 1?"}
     S1 -- yes --> OK["200 with CSP, nosniff,<br/>COOP and CORP headers"]
     S1 -- no --> X
-    S2 -- yes --> Q{"no since, or since<br/>is a Unix time?"}
+    S2 -- "yes, /recheck.json" --> RC["recheck: a new check,<br/>or the last one if under 4 min old"] --> OK
+    S2 -- "yes, /data.json" --> Q{"no since, or since<br/>is a Unix time?"}
     Q -- yes --> O{"outside=1?"}
     O -- no --> OK
     O -- yes --> C["the direct checks of outside,<br/>or the last ones if under 50 s old"] --> OK
@@ -684,8 +760,8 @@ flowchart TD
     S2 -- "from another site" --> X
 ```
 
-The server is about 170 lines of hand-written HTTP, and it's the right call
-here, since it answers two paths on localhost and pulling in a web framework
+The server is about 180 lines of hand-written HTTP, and it's the right call
+here, since it answers three paths on localhost and pulling in a web framework
 would have doubled the dependency tree.
 
 ## What's good
@@ -702,11 +778,13 @@ this review were written the same way: `unlisted`, `scan_wait_line`,
 `round_trips_on` for the ping, the decision of each step of `watch` in
 `decide` and `full_test_due`, and now what the menu and the page show, in
 `ranking`, `table` and `bar_speed`, which `ui::fill` runs on the history and
-which the tests call with lines of their own, and why nothing gets through
-the VPN, in `outside::handshakes` and `diagnose`. What isn't pure is now behind
+which the tests call with lines of their own, why nothing gets through
+the VPN, in `outside::handshakes` and `diagnose`, and which relay the
+menu's waiting checks and whether its check passed, in `relay_to_check` and
+`Recheck::works`. What isn't pure is now behind
 `world`'s traits, so ten tests run whole steps of `watch` and `scan` against
 a fake Mullvad and made-up test results, and check what they select, what
-events they write and what they log. That's why 199 tests run in under half
+events they write and what they log. That's why 203 tests run in under half
 a second without touching the network.
 
 **It's careful about failure in the middle.** The key is written through a
@@ -716,7 +794,12 @@ after `relay set`, so a stop between the two loses nothing. The roll-up of
 the history writes its new file the same way, and holds a lock from its read
 to its rename so that an event appended in between isn't lost. `watch` also
 refuses to test anything when fewer than half of the relays answer a ping,
-which stops a bad Wi-Fi minute from making a good relay look slow.
+which stops a bad Wi-Fi minute from making a good relay look slow. And since
+[#68](https://github.com/shyal/mullvad-relay-picker/pull/68) put a second
+thread in `run` that opens tunnels, each test of `watch` and each check of
+`recheck` holds `tunnel::alone`, because two tunnels with one key at one
+relay would take each other's replies, and the test would then count the
+lost replies against the relay.
 
 **The security thinking is real.** Calls that carry your account number
 never leave from your own IP address while the VPN is on (`Route` either
@@ -724,8 +807,11 @@ goes direct inside the VPN or through a tunnel with the old key, and errors
 out in any state it doesn't know). The local page defends against DNS
 rebinding and against other sites timing it. `setup` warns when you can
 replace the program at its path, since anything at that path bypasses the
-VPN. The direct checks that the app's new warning asks for are a bare
-`HEAD /`, with nothing about your account in them. On the release side, the job that compiles the dependencies never sees
+VPN. The direct checks that the app's warning asks for are a bare
+`HEAD /`, with nothing about your account in them, and `recheck.json`,
+which opens a tunnel with your key, needs the same `X-Relay-Picker` header
+as `data.json`, so another site can't make the program open tunnels. On the
+release side, the job that compiles the dependencies never sees
 the signing keys, every action is pinned to a commit, and CI runs gitleaks
 and cargo-audit, with a weekly run of every job so that a new advisory
 shows up even when `Cargo.lock` hasn't changed.
@@ -733,7 +819,8 @@ shows up even when `Cargo.lock` hasn't changed.
 **It keeps the dependencies small.** There are 12 direct dependencies and
 about 120 crates in a macOS build, with no async runtime, and threads only where they
 help (the ping fan-out, the direct downloads, the two direct checks of
-`outside`, and one thread per page request).
+`outside`, which a check of `recheck` runs beside its tunnel, and one thread
+per page request).
 
 **The code has limits on it.** `Cargo.toml` turns on clippy's complexity
 lints and `clippy.toml` sets them tight (cognitive complexity 15, 80 lines,
@@ -778,7 +865,7 @@ covers what's left.
 
 ### 2. `main.rs` holds most of the program
 
-At 2,161 lines without its tests, up from 1,366 in the first version of this
+At 2,162 lines without its tests, up from 1,366 in the first version of this
 review, mostly from [#49](https://github.com/shyal/mullvad-relay-picker/pull/49)
 and then another 250 from the named states and `decide` of
 [#54](https://github.com/shyal/mullvad-relay-picker/pull/54) (the tests
@@ -895,14 +982,17 @@ binary's root, and since [#57](https://github.com/shyal/mullvad-relay-picker/pul
 `ui` reaches for `MIN_DOWN_RATIO` there as well.
 [#59](https://github.com/shyal/mullvad-relay-picker/pull/59) added a third,
 `world`, whose real `Vpn`, `Tester` and `History` call `crate::check_path`,
-`crate::by_ping` and `crate::log`.
+`crate::by_ping` and `crate::log`, and
+[#68](https://github.com/shyal/mullvad-relay-picker/pull/68) a fourth,
+`recheck`, which writes its line to the log with `crate::log` too.
 
 `Key` and `decode` are about WireGuard keys and the key file, not about the
 API, so a small module of their own, which `key` and `tunnel` both use,
 would break the cycle. It's the only cycle left, so that change also gives
 the "no cycle in the module graph" that
 [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) asks for.
-`log` could move to wherever item 2 puts `watch`, or `Live::current` could
+`log` could move to a small module of its own that `watch`, `relays` and
+`recheck` all use, or `Live::current` could
 say whether the list changed and leave the line to its caller, which would
 also send that line through `History::log`, where the tests can see it,
 instead of straight to the standard output. `check_path` and `by_ping` go
@@ -1006,6 +1096,11 @@ contract bigger, with `another` and the whole of `outside`, which
 `Outside.init` reads with the same `as?` and defaults, so a renamed
 `diagnosis` would leave the warning with its catch-all text and nothing
 would fail.
+[#68](https://github.com/shyal/mullvad-relay-picker/pull/68) added
+`recheck.json` and the `works`, `tunnel` and `api` of its events, and
+`Recheck.init` drops a check whose `at` or `works` it can't read, so a
+rename there would leave the menu waiting for 24 hours with no notification,
+saying the first check comes within a minute, while every check passes.
 `widget/build.sh` already checks that `ASK_FIRST` and `askFirst` agree, and
 `docs/screenshots.sh` already serves the output of `fill-data` on the demo
 data to the app, so a check that runs the app's `--dump` on that data and
@@ -1043,24 +1138,79 @@ that open such connections. Done as written, it would turn the API check
 into an error, and with it the `mullvad_api` and `key` answers of
 `diagnose`, which both depend on whether the API answers. #45 should add
 `api.mullvad.net` on port 443 to its list and `outside.rs` to its places,
-and the one checked function it asks for would then cover all four. Each
+and the one checked function it asks for would then cover all four. The
+check of `recheck` calls the same `outside::checks`, but only while Mullvad
+is off, which #45 leaves alone, so it doesn't change this. Each
 check also runs on a thread of its own, which is left to end by itself
 after the 5 seconds because `ureq`'s timeout doesn't cover the DNS lookup,
 so a resolver that hangs leaves a thread behind each time. `CHECK_AGAIN`
 keeps that to one pair every 50 seconds, which is harmless, but it's one
 more reason to want these connections in one place.
 
+### 16. The check for "works again" goes around the traits, and can check the wrong relay
+
+`recheck::recheck`, from
+[#68](https://github.com/shyal/mullvad-relay-picker/pull/68), reads the
+selected relay with `mullvad::selected_relay` and the last change with
+`store::last_change`, loads the key, opens the `Tunnel`, calls
+`outside::checks`, and writes its event with `store::event` and its line
+with `crate::log`, all directly, much as `use_from_menu` does (item 14). Its
+pure parts have tests, but the function that puts them together has none,
+so nothing checks that a reused check writes no second event, or what a
+check with no relay to test says, and a test can't give it a fake Mullvad or
+a tunnel that gets no reply. `Tester` already opens tunnels, and `Vpn` and
+`History` already give the selected relay and write events, so `recheck`
+could take a `World`, with one more method on `Tester` for a request through
+a tunnel, and then be tested with the fakes of
+[#59](https://github.com/shyal/mullvad-relay-picker/pull/59).
+
+The choice of relay has a gap too. When Mullvad is set to a country, a city
+or any location, `relay_to_check` falls back to the relay this program set
+last, however long ago and wherever it is, so after you've set Mullvad to
+another country by hand, the check tests a relay that Mullvad won't connect
+to, and a pass there says little about the one you'll get. When this
+program has never set a relay, as in watch only, where only "Try another
+relay" writes a `change`, and Mullvad is set to a location, there's nothing
+to check, so every check fails with "Mullvad is set to a location, not a
+relay", and the menu says "nothing gets through yet" for 24 hours, which
+reads as Mullvad still being down. Taking the relay from what Mullvad is set
+to, with `Relays::matching` on its constraints, and the last change or the
+best of the ranking when it's one of them, would check a relay Mullvad
+could really pick, and a check with no relay should say so in the menu
+rather than count as a miss.
+
+### 17. The app counts the misses and passes of both warnings in Swift, with no tests
+
+The warning that nothing gets through and the waiting for Mullvad to work
+again both come down to counts that the app keeps. `TunnelCheck` counts the
+misses in a row, checks again after 30 seconds on the first and warns on the
+second, and `WorksAgain` counts the passes in a row, ignores a check from
+before the waiting began or one it has already counted, notifies once on the
+second pass, gives up after 24 hours, and stops when Mullvad connects, but
+only on a read that began after the waiting did. These are the only
+decisions the app makes for itself, and each has a few edge cases, such as
+a check from before the waiting, but the app has no tests and CI only builds it, so a
+mistake in `record`, or in when `load` stops the waiting, would only show up
+on a real Mac with a VPN that fails.
+[#66](https://github.com/shyal/mullvad-relay-picker/issues/66), flaky mode,
+would act on the same counts by disconnecting and reconnecting Mullvad, and
+asks for its thresholds to be in Rust, with the program deciding. Moving the
+counting into the program, as pure functions beside `diagnose` that take the
+app's probe results and the rechecks, would give both warnings tests and
+#66 a place to start, and the app would go back to drawing what `data.json`
+tells it.
+
 ## Scorecard
 
 | Area | Grade | Why | Issues to get it to A |
 |---|:-:|---|---|
-| Logic and correctness | A- | Careful rules, well reasoned, and backed by tests for the pure parts, with the decision of each step now a named state and a pure function, and the new warning's reason worked out by a pure `diagnose`, but watch only can scan every two minutes (item 10), and a scan that fails runs again at every step (item 11) | None open: items 10 and 11 need an issue |
-| Security | A | API calls never leak your IP, the new direct checks carry nothing about your account, a hardened local page, and a split release pipeline, though the direct connections are now opened in four places and #45 doesn't allow one of them yet (item 15) | [#43](https://github.com/shyal/mullvad-relay-picker/issues/43), [#44](https://github.com/shyal/mullvad-relay-picker/issues/44) and [#45](https://github.com/shyal/mullvad-relay-picker/issues/45) go further, once #45 lists `api.mullvad.net` |
+| Logic and correctness | A- | Careful rules, well reasoned, and backed by tests for the pure parts, with the decision of each step now a named state and a pure function, the warning's reason worked out by a pure `diagnose`, and the two threads that open tunnels kept apart by `tunnel::alone`, but watch only can scan every two minutes (item 10), a scan that fails runs again at every step (item 11), and with Mullvad set to a location the check for "works again" tests the last relay this program set, or none (item 16) | None open: items 10, 11 and 16 need an issue |
+| Security | A | API calls never leak your IP, the direct checks carry nothing about your account, a hardened local page, where `recheck.json`, which opens a tunnel, needs the page's header as well, and a split release pipeline, though the direct connections are opened in four places and #45 doesn't allow one of them yet (item 15) | [#43](https://github.com/shyal/mullvad-relay-picker/issues/43), [#44](https://github.com/shyal/mullvad-relay-picker/issues/44) and [#45](https://github.com/shyal/mullvad-relay-picker/issues/45) go further, once #45 lists `api.mullvad.net` |
 | Build, CI and releases | A | Pinned actions, lints that fail the build, audit (also weekly), secret scanning, attestation, jobs that run only when their files change, and since [#64](https://github.com/shyal/mullvad-relay-picker/pull/64) a local build that replaces the app in `/Applications`, so an old one can't run again | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33) keeps it there |
-| Module structure | C+ | The `key` ↔ `mullvad` cycle is gone, the `watch` code falls into clear parts, and `world` cleanly separates it from Mullvad, the tunnels and the history, and the new `outside` depends on `store` alone, but `main.rs` is up to 2,161 lines, `key` ↔ `tunnel` is still a cycle, and three modules reach into the root, `ui` and `world` for three things each | [#30](https://github.com/shyal/mullvad-relay-picker/issues/30), [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) |
-| Testability of the orchestration | A- | What each step of `watch` does is decided in a pure, tested function, and since [#59](https://github.com/shyal/mullvad-relay-picker/pull/59) the tests, the switch and the scan that carry it out run against a fake Mullvad, tester and history, but the menu's switch goes around them with no test (item 14), and the coverage job still has no floor | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33); item 14 needs an issue |
-| Storage and data flow | B | A `since` on `data.json`, a roll-up after 30 days, cached reads, and the ranking worked out in Rust, but every full test still goes to the app every minute though it reads only the newest one or two, each request parses both files whole, now once more for the handshakes of `outside`, and the ranking, which "Try another relay" now picks from, has no window (item 12) | None open: items 1 and 12 need an issue |
-| Consistency across Rust, Swift and JS | A- | Each rule is written once, in Rust, and the app and the page only draw what `data.json` gives them, but nothing checks that the app reads the fields the program sends, and #63 added `another` and `outside` to them (item 13) | None open: item 13 needs an issue |
+| Module structure | C+ | The `key` ↔ `mullvad` cycle is gone, the `watch` code falls into clear parts, `world` cleanly separates it from Mullvad, the tunnels and the history, and `outside` depends on `store` alone, but `main.rs` is at 2,162 lines, `key` ↔ `tunnel` is still a cycle, and four modules reach into the root, `ui` and `world` for three things each, and `relays` and the new `recheck` for `log` | [#30](https://github.com/shyal/mullvad-relay-picker/issues/30), [#31](https://github.com/shyal/mullvad-relay-picker/issues/31) |
+| Testability of the orchestration | B+ | What each step of `watch` does is decided in a pure, tested function, and since [#59](https://github.com/shyal/mullvad-relay-picker/pull/59) the tests, the switch and the scan that carry it out run against a fake Mullvad, tester and history, but the menu's switch (item 14) and now the check for "works again" (item 16) go around them with no test, the counting behind both of the app's warnings is in Swift, which has no tests at all (item 17), and the coverage job still has no floor | [#33](https://github.com/shyal/mullvad-relay-picker/issues/33); items 14, 16 and 17 need an issue |
+| Storage and data flow | B | A `since` on `data.json`, a roll-up after 30 days, cached reads, and the ranking worked out in Rust, but every full test still goes to the app every minute though it reads only the newest one or two, each request parses both files whole, once more for the handshakes of `outside`, and the ranking, which "Try another relay" picks from, has no window (item 12) | None open: items 1 and 12 need an issue |
+| Consistency across Rust, Swift and JS | A- | Each rule of the relays is written once, in Rust, and the app and the page only draw what `data.json` gives them, but nothing checks that the app reads the fields the program sends, which #63 and #68 made bigger with `another`, `outside` and `recheck.json` (item 13), and the counts behind the warnings are worked out in the app (item 17) | None open: items 13 and 17 need an issue |
 
 The plan for getting every row to an A, and the order to do it in, is in
 [#39](https://github.com/shyal/mullvad-relay-picker/issues/39).
@@ -1070,5 +1220,7 @@ the kind you can fix by moving code around, now that the traits are in. I'd
 start with items 10 and 11, since they're the only ones that cost you
 something while the app runs and both are now a small change to `decide`
 with a test to go with it, and then split `main.rs`, since the rest of the
-module work goes more easily once that's done. Item 14 fits into that
-split, and item 15 needs a change to the text of #45 first.
+module work goes more easily once that's done. Items 14 and 16 fit into
+that split, since both come down to giving a `World` to code that doesn't
+take one yet, item 17 is best done together with #66, which needs the same
+counts in Rust anyway, and item 15 needs a change to the text of #45 first.
