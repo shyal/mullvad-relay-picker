@@ -133,7 +133,7 @@ ul.events .kind { display: inline-flex; align-items: center; gap: 6px; }
 
   <section class="card">
     <div>
-      <h2>Relay changes and refused relays</h2>
+      <h2>Relay changes, refused relays and flaky mode</h2>
       <p class="sub">Newest first.</p>
     </div>
     <ul class="events" id="events"></ul>
@@ -409,14 +409,18 @@ function render() {
   /* Changes, the changes that --dry-run only showed, and refused relays. A status
      color always has a mark and a word. */
   const list = $("events"); list.replaceChildren();
-  const notable = events.filter(e => e.kind === "change" || e.kind === "would_change" || e.kind === "refused").reverse().slice(0, 60);
-  if (!notable.length) list.append(el("li", "empty", "No relay change and no refused relay in this time range."));
+  const notable = events.filter(e => e.kind === "change" || e.kind === "would_change" || e.kind === "refused" || e.kind === "flaky").reverse().slice(0, 60);
+  if (!notable.length) list.append(el("li", "empty", "No relay change, no refused relay and nothing from flaky mode in this time range."));
   for (const e of notable) {
     const li = el("li"); const kind = el("span", "kind"); const dot = el("span", "dot");
     const would = e.kind === "would_change";
-    dot.style.background = css(e.kind === "change" ? "--good" : would ? "--ink-2" : "--warning");
-    kind.append(dot, document.createTextNode(e.kind === "change" ? "Changed" : would ? "Would change" : "Refused"));
-    const text = e.kind === "change" || would ? (e.from || "?") + " to " + e.relay + ", by " + e.by + (would ? " with --dry-run. Mullvad was not changed." : "")
+    /* Flaky mode of the menu bar app: a disconnect puts your traffic off the VPN. */
+    const off = e.kind === "flaky" && e.action === "disconnect", on = e.kind === "flaky" && !off;
+    dot.style.background = css(e.kind === "change" || on ? "--good" : would ? "--ink-2" : off ? "--series-2" : "--warning");
+    kind.append(dot, document.createTextNode(e.kind === "change" ? "Changed" : would ? "Would change" : off ? "Disconnected" : on ? "Reconnected" : "Refused"));
+    const text = e.kind === "flaky" ? (off ? "Flaky mode disconnected Mullvad from " + e.relay + ": " : "Flaky mode reconnected Mullvad: ") + e.reason + "."
+        + (off ? " Traffic went out without the VPN until it reconnected." : "")
+      : e.kind === "change" || would ? (e.from || "?") + " to " + e.relay + ", by " + e.by + (would ? " with --dry-run. Mullvad was not changed." : "")
       : e.relay + " scored " + fmt(e.score) + " ms in the full test. The current relay " + e.current + " scored " + fmt(e.current_score) + " ms.";
     li.append(el("span", "when", stamp(e.at)), kind, el("span", null, text)); list.append(li);
   }

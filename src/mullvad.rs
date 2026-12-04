@@ -68,6 +68,34 @@ pub fn state() -> Res<State> {
     parse_state(&run(&["status", "-j"])?)
 }
 
+/// `mullvad connect`, for flaky mode (see `flaky`). It returns once Mullvad
+/// has the command, not once the tunnel is up.
+pub fn connect() -> Res<()> {
+    run(&["connect"]).map(drop)
+}
+
+/// `mullvad disconnect`, for flaky mode (see `flaky`).
+pub fn disconnect() -> Res<()> {
+    run(&["disconnect"]).map(drop)
+}
+
+/// True if Mullvad's "Block traffic when the VPN is disconnected" (lockdown
+/// mode) is on, from `mullvad lockdown-mode get`.
+pub fn lockdown() -> Res<bool> {
+    parse_lockdown(&run(&["lockdown-mode", "get"])?)
+}
+
+/// `mullvad lockdown-mode get`, as "Block traffic when the VPN is
+/// disconnected: off". Anything but a last word of "on" or "off" is an error,
+/// so that a new wording is never taken for off.
+fn parse_lockdown(text: &str) -> Res<bool> {
+    match text.trim().rsplit([':', ' ']).next() {
+        Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        _ => Err(format!("cannot read mullvad lockdown-mode get, which says \"{}\"", text.trim()).into()),
+    }
+}
+
 /// `mullvad status -j`. Off counts as off only with `locked_down` false: a
 /// state that this program does not know is never taken for off, and off with
 /// `locked_down` true or missing counts as locked down. The text of
@@ -519,6 +547,14 @@ mod tests {
             ["/Applications/A.app/Contents/MacOS/a", "/x/mullvad-relay-picker"]
         );
         assert!(parse_paths("Split tunneling state: off\n").is_empty());
+    }
+
+    #[test]
+    fn lockdown_mode_is_on_or_off_and_nothing_else() {
+        assert!(parse_lockdown("Block traffic when the VPN is disconnected: on\n").unwrap());
+        assert!(!parse_lockdown("Block traffic when the VPN is disconnected: off\n").unwrap());
+        assert!(parse_lockdown("").is_err());
+        assert!(parse_lockdown("Block traffic when the VPN is disconnected: maybe").is_err());
     }
 
     #[test]

@@ -30,7 +30,7 @@ const CHECK_AGAIN: u64 = 4 * 60;
 const HOST: &str = "speed.cloudflare.com";
 
 /// One check, and how it went.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Recheck {
     /// Unix time.
     pub at: u64,

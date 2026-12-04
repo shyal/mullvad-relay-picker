@@ -92,12 +92,14 @@ first launch), it asks before adding a device to your Mullvad account (see
 setup. The same question has a "Start in watch only" box, ticked by default,
 so that for a start it only shows which relay it would switch to and leaves
 Mullvad's relay alone. Once you've said yes, macOS asks whether the app may
-send notifications, which it only uses for two things: to tell you when
-Mullvad says it's connected but nothing gets through (see
-[When nothing gets through](usage.md#when-nothing-gets-through)), and, once
-you've disconnected, when it works again (see
-[When Mullvad works again](usage.md#when-mullvad-works-again)). If you say
-no, both still show in the menu bar. If setup fails, the menu shows the error, and testing stays paused
+send notifications, which it only uses to tell you when Mullvad says it's
+connected but nothing gets through (see
+[When nothing gets through](usage.md#when-nothing-gets-through)), when it
+works again once you've disconnected (see
+[When Mullvad works again](usage.md#when-mullvad-works-again)), and, if you
+turn on flaky mode, each time it disconnects or reconnects Mullvad (see
+[Flaky mode](usage.md#flaky-mode)). If you say no, all of these still show in
+the menu bar. If setup fails, the menu shows the error, and testing stays paused
 until you click "Try again" (which asks again) or restart the app.
 
 After that it tests relays in the background, the same way `watch` does, and
@@ -111,11 +113,15 @@ The menu also has:
 - **Start at login**
 - **Show the log**, which opens `~/Library/Logs/MullvadRelayPicker.log`
 - **Diagnostics…**, which shows the checks behind the warning that nothing
-  gets through, and those of "Tell me when Mullvad works again", with a
-  button that copies them all
+  gets through, those of "Tell me when Mullvad works again", and what flaky
+  mode has done, with a button that copies them all
 - **Tell me when Mullvad works again**, while Mullvad is off, which checks
   every 5 minutes and sends a notification with a Reconnect button once a
   tunnel through Mullvad carries traffic again
+- **Flaky mode**, off until you turn it on and confirm its warning, which
+  disconnects Mullvad by itself while nothing gets through and reconnects it
+  once it works again, with a notification each time (see
+  [Flaky mode](usage.md#flaky-mode))
 - **Countries**, which sets where it's allowed to switch to. By default
   that's only the country you've picked in Mullvad. Tick more countries to
   add them, or choose "All countries". With a lot of relays to choose from

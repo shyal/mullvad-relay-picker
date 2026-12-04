@@ -1,4 +1,5 @@
 mod error;
+mod flaky;
 mod key;
 mod measure;
 mod mullvad;
@@ -2850,6 +2851,7 @@ mod tests {
                 store::Event::WouldChange { .. } => Some("would_change"),
                 store::Event::Day { .. } => Some("day"),
                 store::Event::Recheck { .. } => Some("recheck"),
+                store::Event::Flaky { .. } => Some("flaky"),
             };
             let events = self.history.events.borrow();
             events

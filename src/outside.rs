@@ -165,7 +165,7 @@ pub enum Diagnosis {
 }
 
 impl Diagnosis {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Diagnosis::NoInternet => "no_internet",
             Diagnosis::MullvadApi => "mullvad_api",
