@@ -224,8 +224,16 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Coverage of the unit tests
         # The unit tests do not run the tunnel code: it needs a Mullvad account
-        # and real relays. So the total is low. This step prints the numbers.
-        # It has no floor yet: the floor comes from the first measured value.
+        # and real relays, so tunnel.rs stays low. This step prints the
+        # numbers, and fails when the lines covered drop below the floor. The
+        # floor is the 78.90% this job measured at 9060830, rounded down, so
+        # a test whose timing varies a little does not fail it. When a change
+        # adds tests, raise the floor to the new number, rounded down.
+        # cargo llvm-cov says nothing when the floor stops it, so the step
+        # says it: the number compared is the Cover of Lines in the TOTAL row.
         run: |
           cargo llvm-cov --version
-          cargo llvm-cov --locked --summary-only
+          cargo llvm-cov --locked --summary-only --fail-under-lines 78 || {
+            echo "::error::a test failed, or the lines covered (TOTAL, Lines, Cover) are below the floor of 78%"
+            exit 1
+          }
