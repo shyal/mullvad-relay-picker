@@ -19,7 +19,7 @@ const PARALLEL: usize = 48;
 
 /// Round trip in ms to each address that answered: the lowest of the tries.
 pub fn round_trips(addresses: &[Ipv4Addr]) -> HashMap<Ipv4Addr, f64> {
-    round_trips_on(addresses, &PORTS, &round_trip)
+    round_trips_on(addresses, &PORTS, &|address, port| round_trip(address, port, TIMEOUT))
 }
 
 /// Like `round_trips`, with the ports and the connect for one try passed in,
@@ -61,10 +61,11 @@ fn try_all(
     }
 }
 
-/// An accepted connect and a refused connect each take one round trip.
-fn round_trip(address: Ipv4Addr, port: u16) -> Option<f64> {
+/// An accepted connect and a refused connect each take one round trip. No
+/// answer within `timeout` is `None`.
+fn round_trip(address: Ipv4Addr, port: u16, timeout: Duration) -> Option<f64> {
     let start = Instant::now();
-    match TcpStream::connect_timeout(&SocketAddr::from((address, port)), TIMEOUT) {
+    match TcpStream::connect_timeout(&SocketAddr::from((address, port)), timeout) {
         Ok(_) => Some(ms(start.elapsed())),
         Err(e) if e.kind() == ErrorKind::ConnectionRefused => Some(ms(start.elapsed())),
         Err(_) => None,
@@ -90,9 +91,18 @@ mod tests {
     fn a_listener_answers_and_so_does_a_closed_port() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let open = listener.local_addr().unwrap().port();
-        assert!(round_trip(Ipv4Addr::LOCALHOST, open).is_some());
+        assert!(round_trip(Ipv4Addr::LOCALHOST, open, TIMEOUT).is_some());
         // The refusal comes back from the address, so it is a round trip too.
-        assert!(round_trip(Ipv4Addr::LOCALHOST, closed_port()).is_some());
+        assert!(round_trip(Ipv4Addr::LOCALHOST, closed_port(), TIMEOUT).is_some());
+    }
+
+    #[test]
+    fn an_address_that_never_answers_is_none() {
+        // 192.0.2.1 is kept for documentation, so nothing answers it. A
+        // network that drops the packet times out, and one with no route to
+        // it fails at once: neither is an answer.
+        let silent = Ipv4Addr::new(192, 0, 2, 1);
+        assert_eq!(round_trip(silent, 443, Duration::from_millis(50)), None);
     }
 
     #[test]
@@ -109,7 +119,7 @@ mod tests {
             if address == silent {
                 None
             } else {
-                round_trip(address, port)
+                round_trip(address, port, TIMEOUT)
             }
         };
         let best = round_trips_on(&[Ipv4Addr::LOCALHOST, silent], &ports, &connect);
